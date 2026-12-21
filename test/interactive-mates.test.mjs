@@ -307,6 +307,61 @@ test('Herdr blocked is actionable once per episode, never permission to send or 
   assert.ok(!port.calls.some(a => a.includes('send-keys') || a.includes('--dangerously-skip-permissions')))
 })
 
+// Real execFile rejection shape and streams, never the installed Herdr binary.
+async function cliFailure(code, exit = 1) {
+  const body = JSON.stringify({ id: 'req-1', error: { code, message: 'fixture diagnostic' } })
+  const error = await promisify(execFile)(process.execPath, ['-e',
+    'console.error(process.argv[1]); process.exitCode = Number(process.argv[2])', body, String(exit)], { env: {} }).catch(e => e)
+  assert.equal(error.code, exit)
+  assert.equal(error.stdout, '')
+  assert.equal(error.stderr.trim(), body)
+  return error
+}
+
+test('Herdr prompt: only exit 1 with an unambiguous agent_blocked stderr proves zero input; preserve every other rejection', async () => {
+  const port = terminal()
+  const tab = await port.surface.openTab({ workspaceLabel: 'test', tabLabel: 'test', cwd: '/tmp', command: ['agy'] })
+  const prompt = () => port.surface.prompt(tab, 'hello')
+  const blocked = await cliFailure('agent_blocked')
+  port.onPrompt = () => { throw blocked }
+  assert.equal(await prompt(), 'blocked')
+  const envelope = JSON.parse(blocked.stderr)
+  const mixed = JSON.stringify({ ...envelope, result: { type: 'agent_prompted' } })
+  const ambiguous = [
+    { code: 'ETIMEDOUT' }, { killed: true }, { signal: 'SIGTERM' }, { timedOut: true },
+    { stderr: '' }, { stderr: '  ' }, { stderr: '{' }, { stderr: 'null' }, { stderr: 'agent_blocked' },
+    { stderr: JSON.stringify({ error: envelope.error }) }, { stderr: JSON.stringify({ id: 'x', error: { code: 'agent_blocked' } }) },
+    { stderr: mixed }, { stdout: mixed }, { stdout: blocked.stderr, stderr: '' },
+  ].map(fields => Object.assign(new Error('original rejection'), { code: 1, stdout: '', stderr: blocked.stderr }, fields))
+  for (const error of [await cliFailure('agent_not_found'), await cliFailure('agent_blocked', 2), ...ambiguous]) {
+    port.onPrompt = () => { throw error }
+    await assert.rejects(prompt(), caught => caught === error, 'original execFile diagnostic must survive')
+  }
+  port.onPrompt = () => ({ stdout: blocked.stderr, stderr: '' }) // old, incorrect exit-0 substitute
+  await assert.rejects(prompt(), /DELIVERY_UNCERTAIN/)
+})
+
+test('other Herdr exit-1 errors retain the original diagnostic and hold the ambiguous batch across the next wake', async t => {
+  const { port, tool, view, tell, mate, wire } = await lab(t)
+  const error = await cliFailure('agent_not_found')
+  port.onPrompt = () => { throw error }
+  const first = await tool('dispatch', { trackId })
+  assert.equal(first.followUp.status, 'repair')
+  const held = await view()
+  const [batch] = held.deliveries
+  assert.equal(batch.status, 'unknown')
+  assert.equal(batch.reconcile, true)
+  assert.equal(batch.reason, String(error))
+  assert.match(first.followUp.reason, /agent_not_found/)
+  assert.deepEqual(held.inbox.map(i => i.detail.notice.kind), ['repair-required'])
+  port.onPrompt = undefined
+  ok(await tell())
+  const next = await until(async () => (await view()).deliveries.find(b => b.status === 'accepted'))
+  assert.deepEqual(ok(await wire(mate(), 'mailbox.review', { batchId: next.batchId })).items.map(i => i._tag), ['Tell'])
+  assert.ok((await view()).deliveries.some(b => b.batchId === batch.batchId && b.reconcile))
+  assert.equal(port.prompts.length, 1)
+})
+
 test('Herdr explicitly rejects the first prompt as blocked: no phantom receipt; queue resumes once after human intervention', async t => {
   const { port, tool, tell, view, wire, mate } = await lab(t)
   port.blockPrompt = true

@@ -51,6 +51,17 @@ function defaultRunner(session?: string): HerdrRunner {
     return { stdout, stderr }
   }
 }
+// Herdr 22: only a server rejection (exit 1, error_response on stderr) can prove zero input.
+function blockedBeforeInput(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const { code, killed, signal, timedOut, stdout, stderr } = error as Record<string, unknown>
+  if (code !== 1 || killed || signal || timedOut || stdout !== '' || typeof stderr !== 'string') return false
+  try {
+    const reply = JSON.parse(stderr)
+    return typeof reply?.id === 'string' && !('result' in reply) && reply.error?.code === 'agent_blocked' &&
+      typeof reply.error.message === 'string'
+  } catch { return false }
+}
 export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner): HerdrSurface {
   const enabled = config.terminal === 'herdr'
   const run = runner ?? defaultRunner(config.herdrSession)
@@ -154,17 +165,13 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
       const health = await inspect(tab)
       if (health === 'blocked' || health === 'busy') return health
       check(health === 'idle', 'NOT_IDLE')
-      // Herdr 22 explicitly guarantees agent_blocked is returned *before* input. A timeout,
-      // unstructured CLI error or mismatched receipt is not that guarantee: never auto-replay it.
-      const result = await run(['agent', 'prompt', tab.name, text]).catch((e: unknown) => {
-        if (e && typeof e === 'object' && 'stdout' in e && typeof e.stdout === 'string') {
-          const failure = JSON.parse(e.stdout)
-          if (!failure.result && failure.error?.code === 'agent_blocked') return { stdout: e.stdout }
-        }
-        throw e
-      })
+      let result
+      try { result = await run(['agent', 'prompt', tab.name, text]) }
+      catch (e) {
+        if (blockedBeforeInput(e)) return 'blocked'
+        throw e // Preserve the original execFile failure for reconciliation, never auto-replay it.
+      }
       const { result: receipt, error } = JSON.parse(result.stdout)
-      if (!receipt && error?.code === 'agent_blocked') return 'blocked'
       check(!error && receipt?.type === 'agent_prompted' && receipt.agent?.name === tab.name && matches(receipt.agent, tab), 'DELIVERY_UNCERTAIN')
       return undefined
     },

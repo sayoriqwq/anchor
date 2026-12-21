@@ -42,8 +42,10 @@ export function terminal() {
       assert.ok(agents.some(a => a.name === name && a.agent_status === 'idle'))
       if (port.blockPrompt) {
         agents.find(a => a.name === name).agent_status = 'blocked'
-        return { stdout: JSON.stringify({ error: { code: 'agent_blocked', message: 'dialog' } }), stderr: '' }
+        const stderr = JSON.stringify({ id: 'req-1', error: { code: 'agent_blocked', message: 'dialog' } })
+        throw Object.assign(new Error(stderr), { code: 1, stdout: '', stderr, killed: false, signal: null })
       }
+      if (port.onPrompt) return port.onPrompt()
       if (port.failPrompt) throw Error('uncertain prompt')
       port.prompts.push(args[3])
       return reply({ type: 'agent_prompted', agent: agents.find(a => a.name === name) })
