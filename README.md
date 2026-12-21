@@ -10,12 +10,13 @@ Status: **Launch-ready product build on `feat/anchor`** (not globally linked or 
 Once `anchor` is on `PATH` (or via `./bin/anchor` in this repo), daily work requires **zero environment variables and zero stdin-JSON**:
 
 ```fish
-# 1. Configure model presets, default roles, and optional terminal surface (saved 0600 in ~/.config/anchor/config.json)
-anchor config preset set fm --model deepseek/deepseek-chat --thinking medium --tools coding
-anchor config preset set mate --model openai/gpt-4.1 --thinking high --tools readonly
+# 1. Configure model presets (interactive pi & agy Mates, or headless pi SDK), default roles, and optional terminal surface
+anchor config preset set fm --host pi --model deepseek/deepseek-chat --thinking medium --tools coding
+anchor config preset set pi-mate --host pi --model deepseek/deepseek-chat --mode interactive --thinking high
+anchor config preset set agy-mate --host agy --model gemini-neon --effort xhigh
 anchor config role set firstmate fm
-anchor config role set mate mate
-anchor config network on                     # opt-in live model network for managed Pi Mates
+anchor config role set mate pi-mate
+anchor config network on                     # opt-in live model network for headless managed Pi Mates
 anchor config surface set --terminal none    # or --terminal herdr [--herdr-session NAME]
 
 # 2. Initialize current workspace (auto-starts local daemon in ~/.local/state/anchor, registers @alias)
@@ -44,6 +45,10 @@ Enforced statically on both `src/` and compiled `dist/` by [scripts/boundaries.m
   - **Focus Widget** ([src/pi/index.ts](src/pi/index.ts)): `/anchor focus [topic|clear]`, persisted via non-LLM custom entry, strictly isolated from background SSE/Inbox updates.
   - **Zero-Model `/branch`** ([src/surface/branch.ts](src/surface/branch.ts)): `/branch [--keep] <topic>` forks the current Pi JSONL into `.anchor/sessions/branches/` with `Context-Only` origin pointer, confirms before trimming when no container is enabled, cleans up on cancel, writes zero Track events, and never acquires a lease.
   - **Firstmate Local 5s Auto-Background** ([src/surface/background.ts](src/surface/background.ts)): `anchor_bash` tool runs locally in Firstmate's real `cwd`/env (never in Daemon), detaches after 5s, delivers exit via local `followUp` when online or unprivileged Wire `notice.emit` into Anchor Inbox when offline/rotated.
+  - **Interactive `pi` & `agy` Mates** ([src/surface/mate.ts](src/surface/mate.ts)):
+    - Interactive `pi` Mate reuses real user `~/.pi/agent` auth/models (unless `piAgentDir` is explicitly overridden), loads scoped `interactive-mate` `anchor_*` tools in Pi Mate mode (`ANCHOR_ROLE=mate`), sends live presence heartbeats, and resumes exact JSONL via `pi --session <file>`.
+    - Interactive `agy` Mate reuses real local `agy` CLI & auth (`--dangerously-skip-permissions`, `--model`, `--effort`, `--conversation <id>`), persists its authoritative conversation reference via `ConversationService/CreateConversation` or explicit `anchor session set <trackId> --conversation "$ANTIGRAVITY_CONVERSATION_ID"` — **never probing Herdr for `agentSessionId`** (immune to subagent UUID overwrite).
+    - When `surface.terminal: "herdr"` is explicitly enabled, opens an independent single-pane tab in the Track's workspace with `--no-focus`; when `"none"`, runs locally or prints exact launch command with zero Herdr probes.
   - **Optional Herdr Surface** ([src/surface/herdr.ts](src/surface/herdr.ts)): strictly opt-in (`surface.terminal: "herdr"`). When `"none"` (default), performs **zero probes and zero spawns**. When enabled, provides desktop/Herdr edge nudges (`--sound request|done`) and non-focus-stealing single-pane tabs.
 
 ## CLI Reference
@@ -60,10 +65,11 @@ Every daily command discovers the workspace from `cwd` (or `-w ROOT` / `-w @alia
   - `anchor track status <id> <active|parked|done> [--reason "..."]` · `anchor track lifetime <id> <one_shot|standing>`
   - `anchor track retire <id> --reason "..." [--review none|digested:...|drifts:id1,id2|skipped:...] [--transfer-to firstmate|mate:id --transfer-where ...]`
   - `anchor phase close <id> --summary "..." --evidence "..." [--cleanup "..."] [--review ...]`
-  - `anchor dispatch <id> [--preset P] [--model M] [--thinking L]` · `anchor resume|suspend|revoke|cleanup ...`
+  - `anchor dispatch <id> [--preset P] [--host pi|agy] [--model M] [--thinking L|--effort E] [--interactive|--headless] [--dry-run]`
+  - `anchor handover <id> --basis "..." [--preset P] [--host pi|agy|...] [--interactive|--headless|--managed] [--dry-run]`
+  - `anchor resume <id> [--conversation ID] [--basis "..."] [--dry-run]` · `anchor suspend|revoke|cleanup ...`
   - `anchor attach <id> --host <host> --model <model> [--key-file PATH]` (auto-provisions a `0600` key file and prints the companion `anchor confirm` command)
-  - `anchor handover <id> --basis "..." [--managed --preset P | --host H --model M]`
-  - `anchor confirm --echo '<json>' --handle '<session-ref>'`
+  - `anchor confirm --echo '<json>' --handle '<session-ref>'` · `anchor session set|get <trackId> [--conversation ID]`
 - **Collaboration, Drift, Mailbox & Notice**:
   - `anchor report <id> -m "..." --evidence "..." [--waiting-for ...] [--next ...]`
   - `anchor pending open <id> -m "..." [--evidence ...] [--kind decision --basis "..." --option "A::costA" --option "B::costB"]`
@@ -87,7 +93,7 @@ Requires Node 26 and pnpm 12 (`effect-tsgo` 0.74.1 + `tsc@7.0.2`).
 
 ```fish
 pnpm install --frozen-lockfile
-pnpm verify                  # static boundaries (src & dist) + effect-tsgo + tsc + 39 isolated tests
+pnpm verify                  # static boundaries (src & dist) + effect-tsgo + tsc + 42 isolated tests
 pnpm dogfood -- --smoke      # 5-stage isolated live smoke (config, Pi 1.10 loader, ergonomic CLI, Drift, managed SDK, open/stop)
 ```
 
@@ -102,15 +108,15 @@ pnpm dogfood -- --live --model openai/gpt-4.1 --tools readonly --auth /path/to/p
 This repository never mutates global paths or `~/.pi/agent/` during builds or tests. Once reviewed and merged to `main`, cut over globally with:
 
 ```fish
-# 1. Link global binary & package entry (replaces ~/.local/bin/sy via kit link when ready)
-ln -sfn /Users/sayori/workspace/projects/sayori/anchor ~/.local/share/sayori/anchor
-ln -sfn ~/.local/share/sayori/anchor/bin/anchor ~/.local/bin/anchor
+# 1. Link global entries via Kit (coexists peacefully with north / kit / sayori.run)
+kit link   # links ~/.local/share/sayori/anchor and ~/.local/bin/anchor
 
 # 2. Register Pi Firstmate extension via official Pi CLI (passive by default until `anchor open` or `/anchor connect`)
 pi install ~/.local/share/sayori/anchor
 
 # 3. Configure presets & verify environment
-anchor config preset set fm --model deepseek/deepseek-chat --thinking medium --tools coding
+anchor config preset set fm --host pi --model deepseek/deepseek-chat --thinking medium --tools coding
+anchor config preset set agy-mate --host agy --model gemini-neon --effort xhigh
 anchor config role set firstmate fm
 anchor doctor
 ```

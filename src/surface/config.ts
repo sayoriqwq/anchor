@@ -7,14 +7,22 @@ import { decode, Id, requireThat as check, Text } from '../wire/schema.js'
 import { assertPrivateDir, assertPrivateFile, socketPathFor } from '../client/wire.js'
 
 const opt = S.optionalKey
+export const HostKind = S.Literals(['pi', 'agy'])
+export type HostKind = typeof HostKind.Type
+export const LaunchMode = S.Literals(['interactive', 'headless'])
+export type LaunchMode = typeof LaunchMode.Type
 export const ThinkingLevel = S.Literals(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 export type ThinkingLevel = typeof ThinkingLevel.Type
+export const AgyEffortLevel = S.Literals(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+export type AgyEffortLevel = typeof AgyEffortLevel.Type
 export const ToolProfile = S.Literals(['anchor-only', 'readonly', 'coding'])
 export type ToolProfile = typeof ToolProfile.Type
 export const PresetConfig = S.Struct({
-  host: S.Literal('pi'),
+  host: HostKind,
   model: Text,
+  mode: opt(LaunchMode),
   thinking: opt(ThinkingLevel),
+  effort: opt(AgyEffortLevel),
   tools: opt(ToolProfile),
   piAgentDir: opt(Text),
 })
@@ -112,20 +120,52 @@ export function registerWorkspaceInConfig(name: string, root: string): void {
   const next: GlobalConfig = { ...cfg, workspaces: { ...cfg.workspaces, [id]: realpathSync(root) } }
   saveGlobalConfig(next)
 }
+export function mapThinkingToAgyEffort(
+  thinking?: ThinkingLevel,
+  effort?: AgyEffortLevel,
+): AgyEffortLevel | undefined {
+  if (effort !== undefined) return effort
+  if (thinking === undefined) return undefined
+  if (thinking === 'off') return 'none'
+  if (thinking === 'minimal') return 'low'
+  return thinking
+}
 export function resolveRolePreset(
   cfg: GlobalConfig,
   role: 'firstmate' | 'mate',
-  override?: { preset?: string; model?: string; thinking?: ThinkingLevel },
-): { preset?: string; model?: string; thinking?: ThinkingLevel; tools?: ToolProfile; piAgentDir?: string } {
+  override?: {
+    preset?: string
+    host?: HostKind
+    mode?: LaunchMode
+    model?: string
+    thinking?: ThinkingLevel
+    effort?: AgyEffortLevel
+  },
+): {
+  preset?: string
+  host?: HostKind
+  mode?: LaunchMode
+  model?: string
+  thinking?: ThinkingLevel
+  effort?: AgyEffortLevel
+  tools?: ToolProfile
+  piAgentDir?: string
+} {
   const presetName = override?.preset ?? cfg.roles[role]
   const p = presetName ? cfg.presets[presetName] : undefined
   if (override?.preset) check(p, 'PRESET_REQUIRED', `Unknown preset: ${override.preset}`)
+  const host = override?.host ?? p?.host
   const model = override?.model ?? p?.model
   const thinking = override?.thinking ?? p?.thinking
+  const effort = override?.effort ?? p?.effort ?? (host === 'agy' ? mapThinkingToAgyEffort(thinking) : undefined)
+  const mode = override?.mode ?? (host === 'agy' ? 'interactive' : p?.mode)
   return {
     ...(presetName !== undefined && { preset: presetName }),
+    ...(host !== undefined && { host }),
+    ...(mode !== undefined && { mode }),
     ...(model !== undefined && { model }),
     ...(thinking !== undefined && { thinking }),
+    ...(effort !== undefined && { effort }),
     ...(p?.tools !== undefined && { tools: p.tools }),
     ...(p?.piAgentDir !== undefined && { piAgentDir: p.piAgentDir }),
   }

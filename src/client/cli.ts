@@ -2,23 +2,31 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import * as S from 'effect/Schema'
-import { decode, fault, Fault, Read, requireThat as check, StatusResult, type Response } from '../wire/schema.js'
+import { decode, fault, Fault, Id, Read, requireThat as check, StatusResult, TrackId, type Response } from '../wire/schema.js'
 import { start } from './start.js'
 import { formatViewLines } from './view.js'
 import { call, digest, readSecretFile, status, watch, type Access } from './wire.js'
 import { buildFlagCommand, parseCliArgs, type CliValues } from '../surface/commands.js'
 import {
-  configFile, findInitializedWorkspace, loadGlobalConfig, registerWorkspaceInConfig, resolveRuntimeSocket,
-  resolveWorkspaceAddress, saveGlobalConfig, ThinkingLevel, ToolProfile,
+  AgyEffortLevel, configFile, findInitializedWorkspace, HostKind, LaunchMode, loadGlobalConfig,
+  registerWorkspaceInConfig, resolveRolePreset, resolveRuntimeSocket, resolveWorkspaceAddress,
+  saveGlobalConfig, ThinkingLevel, ToolProfile,
 } from '../surface/config.js'
 import { createHerdrSurface } from '../surface/herdr.js'
 import { openStation } from '../surface/launch.js'
+import {
+  launchInteractiveMate, readInteractiveSession, setAgyConversationId,
+} from '../surface/mate.js'
 import { runStandaloneOverlay } from '../surface/overlay.js'
 
 const isRead = S.is(Read)
 const isBlocked = S.is(S.Struct({ status: S.Literal('blocked') }))
 const parseStatus = decode(StatusResult)
+const parseId = decode(Id)
+const parseHost = decode(HostKind)
+const parseLaunchMode = decode(LaunchMode)
 const parseThinking = decode(ThinkingLevel)
+const parseEffort = decode(AgyEffortLevel)
 const parseToolProfile = decode(ToolProfile)
 
 function print(response: Response, opts: { pretty?: boolean; verb?: string; rawJson?: boolean; note?: string } = {}) {
@@ -41,11 +49,12 @@ function helpText() {
     'Anchor — Local human-attention & responsibility control plane',
     '',
     'Daily commands (zero env vars needed in an initialized workspace):',
-    '  anchor [open] [ROOT|@name] [-n|--new] [--track ID] [--preset P] [--model M]',
+    '  anchor [open] [ROOT|@name] [-n|--new] [--track ID] [--preset P] [--host pi|agy] [--model M] [--thinking L|--effort E]',
     '  anchor init [DIR] [--name NAME] [--nudge on|urgent-only|off] [--returns user|firstmate] [--herdr-session S|--no-herdr]',
     '  anchor view [--tui|-i] [--pretty|-p] [--json]      anchor watch [--pretty|-p]',
     '  anchor track open|status|lifetime|retire ...       anchor phase close <trackId> ...',
-    '  anchor dispatch|attach|handover|confirm|resume|suspend|revoke|cleanup ...',
+    '  anchor dispatch|handover|resume <trackId> [--preset P] [--host pi|agy] [--model M] [--thinking|--effort] [--interactive|--headless]',
+    '  anchor attach|confirm|suspend|revoke|cleanup ...   anchor session set|get <trackId> [--conversation ID]',
     '  anchor report|pending|return|accept|tell ...       anchor decision|approval|drift ...',
     '  anchor mailbox pull|ack|review|retry ...           anchor notice emit|ack ...',
     '  anchor history [trackId]                           anchor daemon start|status|stop',
@@ -68,11 +77,16 @@ async function handleConfig(args: readonly string[], v: CliValues) {
     return
   }
   if (sub === 'preset' && action === 'set') {
-    check(target && v.model, 'INVALID_FIELDS', 'Usage: anchor config preset set <name> --model <provider/model> [--thinking ...] [--tools ...] [--pi-agent-dir ...]')
+    check(target && v.model, 'INVALID_FIELDS', 'Usage: anchor config preset set <name> [--host pi|agy] --model <model> [--mode interactive|headless] [--thinking ...] [--effort ...] [--tools ...] [--pi-agent-dir ...]')
+    const host = v.host ? parseHost(v.host) : 'pi'
+    const mode = v.mode ? parseLaunchMode(v.mode) : undefined
+    check(!(host === 'agy' && mode === 'headless'), 'INVALID_FIELDS', 'agy host supports interactive mode only')
     const preset = {
-      host: 'pi' as const,
+      host,
       model: v.model,
+      ...(mode !== undefined ? { mode } : host === 'agy' && { mode: 'interactive' as const }),
       ...(v.thinking && { thinking: parseThinking(v.thinking) }),
+      ...(v.effort && { effort: parseEffort(v.effort) }),
       ...(v.tools && { tools: parseToolProfile(v.tools) }),
       ...(v['pi-agent-dir'] && { piAgentDir: resolve(v['pi-agent-dir']) }),
     }
@@ -221,12 +235,35 @@ async function main() {
       ...(values.track && { trackId: values.track }),
       ...(values.new && { takeoverNew: true }),
       ...(values.preset && { preset: values.preset }),
+      ...(values.host && { host: parseHost(values.host) }),
       ...(values.model && { model: values.model }),
       ...(values.thinking && { thinking: parseThinking(values.thinking) }),
+      ...(values.effort && { effort: parseEffort(values.effort) }),
+      ...(values.headless && { headless: true }),
+      ...(values.conversation && { conversationId: values.conversation }),
       ...(values['dry-run'] && { dryRun: true }),
     })
     console.log(values.json ? JSON.stringify(outcome) : outcome.message)
     return
+  }
+  if (head === 'session') {
+    const action = positionals[1]
+    const trackId = positionals[2] ?? values.track
+    const workspace = resolveWorkspaceAddress(values.workspace)
+    if (action === 'set') {
+      check(trackId && values.conversation, 'INVALID_FIELDS', 'Usage: anchor session set <trackId> --conversation <conversationId>')
+      const updated = setAgyConversationId(workspace, trackId, values.conversation)
+      console.log(values.json ? JSON.stringify(updated) : `Recorded agy conversationId ${updated.conversationId} for track "${updated.trackId}".`)
+      return
+    }
+    if (action === 'get') {
+      check(trackId, 'INVALID_FIELDS', 'Usage: anchor session get <trackId>')
+      const rec = readInteractiveSession(workspace, trackId)
+      check(rec, 'NO_SESSION_REFERENCE', `No interactive session record for track "${trackId}"`)
+      console.log(JSON.stringify(rec, null, 2))
+      return
+    }
+    throw fault('INVALID_FIELDS', 'Usage: anchor session set|get <trackId> [--conversation <id>]')
   }
 
   const file = process.env.ANCHOR_AUTH_FILE
@@ -251,6 +288,67 @@ async function main() {
   }
 
   const workspace = resolveWorkspaceAddress(values.workspace)
+  // Interactive pi / agy Mate dispatch, handover, and resume (flag-driven surface path; never intercepts stdin-JSON Wire mode)
+  const lifecycleKind = head === 'dispatch' || (head === 'assignment' && positionals[1] === 'dispatch')
+    ? 'dispatch'
+    : head === 'handover' || (head === 'assignment' && positionals[1] === 'handover')
+      ? 'handover'
+      : head === 'resume' || (head === 'assignment' && positionals[1] === 'resume')
+        ? 'resume'
+        : undefined
+  const lifecycleTrack = lifecycleKind
+    ? ((head === 'assignment' ? positionals[2] : positionals[1]) ?? values.track)
+    : undefined
+  if (lifecycleKind && lifecycleTrack && !values.headless && !values.managed) {
+    const cfg = loadGlobalConfig()
+    const explicitHost = values.host === 'pi' || values.host === 'agy' ? values.host : undefined
+    const unknownCompanionHost = Boolean(values.host && !explicitHost)
+    const presetObj = values.preset ? cfg.presets[values.preset] : undefined
+    const profile = unknownCompanionHost
+      ? undefined
+      : resolveRolePreset(cfg, 'mate', {
+          ...(values.preset && { preset: values.preset }),
+          ...(explicitHost && { host: explicitHost }),
+          ...(values.model && { model: values.model }),
+          ...(values.thinking && { thinking: parseThinking(values.thinking) }),
+          ...(values.effort && { effort: parseEffort(values.effort) }),
+        })
+    const existingInteractive = readInteractiveSession(workspace, lifecycleTrack)
+    const shouldLaunchInteractive = !unknownCompanionHost && (
+      lifecycleKind === 'resume'
+        ? Boolean(existingInteractive)
+        : Boolean(
+            values.interactive
+            || explicitHost === 'agy'
+            || profile?.host === 'agy'
+            || presetObj?.mode === 'interactive'
+            || profile?.mode === 'interactive'
+            || (lifecycleKind === 'dispatch' && (explicitHost === 'pi' || profile?.host === 'pi') && profile?.mode !== 'headless'),
+          )
+    )
+    if (shouldLaunchInteractive) {
+      const access = resolveAuthAccess(socketPath, runtime, explicit, `assignment.${lifecycleKind}`, values)
+      const outcome = await launchInteractiveMate({
+        kind: lifecycleKind,
+        trackId: TrackId.make(parseId(lifecycleTrack)),
+        workspace,
+        runtime,
+        access,
+        config: cfg,
+        ...(values.preset && { preset: values.preset }),
+        ...(explicitHost && { host: explicitHost }),
+        ...(values.model && { model: values.model }),
+        ...(values.thinking && { thinking: parseThinking(values.thinking) }),
+        ...(values.effort && { effort: parseEffort(values.effort) }),
+        ...(values['expected-gen'] !== undefined && { expectedGeneration: Number(values['expected-gen']) }),
+        ...(values.basis && { takeoverBasis: values.basis }),
+        ...(values.conversation && { conversationId: values.conversation }),
+        ...(values['dry-run'] && { dryRun: true }),
+      })
+      console.log(values.json ? JSON.stringify(outcome) : outcome.message)
+      return
+    }
+  }
   if (rawVerb === 'watch') {
     const access = resolveAuthAccess(socketPath, runtime, explicit, 'watch', values)
     await watch(access, workspace, r => print(r, { pretty: Boolean(values.pretty), verb: 'view', rawJson: Boolean(values.json) }))

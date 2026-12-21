@@ -12,6 +12,8 @@ import { tools } from '../client/tools.js'
 import { assertPrivateDir, assertPrivateFile, digest } from '../client/wire.js'
 
 const thinking = S.Literals(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const effort = S.Literals(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+const launchMode = S.Literals(['interactive', 'headless'])
 const toolProfile = S.Literals(['anchor-only', 'readonly', 'coding'])
 const presetEntry = S.Struct({
   name: Id, host: S.Literal('pi'), model: Text,
@@ -26,8 +28,10 @@ const settings = S.Struct({
 })
 const globalBridge = S.Struct({
   presets: S.Record(Id, S.Struct({
-    host: S.Literal('pi'), model: Text,
+    host: S.Literals(['pi', 'agy']), model: Text,
+    mode: S.optionalKey(launchMode),
     thinking: S.optionalKey(thinking),
+    effort: S.optionalKey(effort),
     tools: S.optionalKey(toolProfile),
     piAgentDir: S.optionalKey(Text),
   })),
@@ -66,11 +70,21 @@ function loadManagedConfig(runtime: string): typeof settings.Type | undefined {
   if (!existsSync(globalFile)) return undefined
   assertPrivateFile(globalFile, 'UNSAFE_MANAGED_CONFIG')
   const g = parseGlobalBridge(JSON.parse(readFileSync(globalFile, 'utf8')))
-  const list = Object.entries(g.presets).map(([name, p]) => ({ name, ...p }))
+  const list = Object.entries(g.presets)
+    .filter(([, p]) => p.host === 'pi')
+    .map(([name, p]) => ({
+      name,
+      host: 'pi' as const,
+      model: p.model,
+      ...(p.thinking !== undefined && { thinking: p.thinking }),
+      ...(p.tools !== undefined && { tools: p.tools }),
+      ...(p.piAgentDir !== undefined && { piAgentDir: p.piAgentDir }),
+    }))
   if (!list.length) return undefined
   const [head, ...tail] = list
+  const piNames = new Set(list.map(p => p.name))
   return {
-    ...(g.roles.mate && { mate: g.roles.mate }),
+    ...(g.roles.mate && piNames.has(g.roles.mate) && { mate: g.roles.mate }),
     ...(g.allowModelNetwork !== undefined && { allowModelNetwork: g.allowModelNetwork }),
     presets: [head!, ...tail],
   }
@@ -101,7 +115,12 @@ export function configured(runtime: string) {
       const presetConfig = profile.preset ? presets.get(profile.preset) : undefined
       const selectedTools = presetConfig?.tools ?? 'anchor-only'
       const customAgentDir = presetConfig?.piAgentDir
-      const agentDir = customAgentDir && isAbsolute(customAgentDir) ? customAgentDir : defaultAgentDir
+      const userPiDir = join(homedir(), '.pi', 'agent')
+      const agentDir = customAgentDir && isAbsolute(customAgentDir)
+        ? customAgentDir
+        : allowModelNetwork && !existsSync(join(defaultAgentDir, 'auth.json')) && existsSync(join(userPiDir, 'auth.json'))
+          ? userPiDir
+          : defaultAgentDir
       const modelsFile = join(agentDir, 'models.json')
       const runtime = await ModelRuntime.create({
         authPath: join(agentDir, 'auth.json'),

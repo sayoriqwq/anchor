@@ -8,6 +8,7 @@ const common = ['identity', 'view', 'operation.get', 'history', 'approval.list',
   'drift.list', 'drift.record', 'drift.status', 'mailbox.review', 'mailbox.ack']
 const byRole = {
   mate: ['report', 'return', 'pending.open', 'phase.close'],
+  'interactive-mate': ['report', 'return', 'pending.open', 'phase.close', 'mailbox.pull'],
   firstmate: ['track.open', 'track.status', 'track.lifetime', 'track.retire', 'retire.preview', 'assignment.attach',
     'assignment.dispatch', 'assignment.handover', 'assignment.resume', 'assignment.suspend', 'assignment.revoke',
     'assignment.cleanup', 'tell', 'pending.resolve', 'accept', 'notice.ack', 'mailbox.retry', 'mailbox.pull'],

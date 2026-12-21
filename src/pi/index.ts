@@ -1,4 +1,5 @@
 // North@3581870 architecture#client, surface.md — passive load, thin Wire client + full Tier-2 Pi surface.
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent'
@@ -6,7 +7,7 @@ import { requireThat as check } from '../wire/schema.js'
 import { awaitAdmission, deliveryBatchId, message } from '../client/message.js'
 import { invoke, tools } from '../client/tools.js'
 import { formatViewLines } from '../client/view.js'
-import { readSecretFile, socketPathFor } from '../client/wire.js'
+import { call, readSecretFile, socketPathFor } from '../client/wire.js'
 import { runAutoBackground } from '../surface/background.js'
 import { executeBranch } from '../surface/branch.js'
 import {
@@ -43,7 +44,91 @@ function savedFocus(ctx: ExtensionContext): string | undefined {
   }
   return topic
 }
+function resolveMateStation() {
+  const { ANCHOR_AUTH_FILE: keyFile, ANCHOR_RUNTIME: envDir, ANCHOR_WORKSPACE: envWs,
+    ANCHOR_GENERATION: gen, ANCHOR_TRACK: trackId } = process.env
+  check(keyFile && envDir && envWs && gen && trackId && isAbsolute(keyFile) && isAbsolute(envDir),
+    'EXPLICIT_ANCHOR_CONFIGURATION_REQUIRED')
+  return {
+    trackId,
+    generation: gen,
+    workspace: envWs,
+    access: { socketPath: socketPathFor(envDir), secret: readSecretFile(keyFile), generation: gen },
+  }
+}
+function registerMateExtension(pi: ExtensionAPI) {
+  let seq = 0
+  let focusTopic: string | undefined
+  const conn = () => {
+    const m = resolveMateStation()
+    return { workspace: m.workspace, access: m.access }
+  }
+  const heartbeat = (state: 'idle' | 'busy') => {
+    try {
+      const m = resolveMateStation()
+      seq += 1
+      void call(m.access, { workspace: m.workspace, opId: randomUUID(), command: { verb: 'heartbeat', seq, state } }).catch(() => undefined)
+    } catch { /* ignore when env missing or daemon temporarily down */ }
+  }
+  const renderFocus = (ctx: ExtensionContext) => {
+    if (!ctx.hasUI || typeof ctx.ui.setWidget !== 'function') return
+    ctx.ui.setWidget('anchor-focus', focusTopic ? [`Focus · ${focusTopic}`] : undefined)
+  }
+  for (const tool of tools('interactive-mate', () => conn())) pi.registerTool(tool)
+
+  pi.registerCommand('anchor', {
+    description: 'Anchor Mate: view | pull | focus [topic|clear]',
+    async handler(args, ctx) {
+      const action = args.trim()
+      if (action === 'pull') {
+        const reply = await invoke(conn(), 'mailbox.pull', {}, false)
+        check(reply.state === 'read', 'BAD_SNAPSHOT')
+        const res = reply.result as { queue?: unknown[]; steer?: unknown[] }
+        const msg = `Mailbox · queue=${res.queue?.length ?? 0}, steer=${res.steer?.length ?? 0}`
+        if (ctx.hasUI) ctx.ui.notify(msg, 'info')
+        return
+      }
+      if (action === 'view' || action === 'view widget' || action === 'view off') {
+        if (action === 'view off') {
+          if (ctx.hasUI && typeof ctx.ui.setWidget === 'function') ctx.ui.setWidget('anchor-view', undefined)
+          return
+        }
+        const reply = await invoke(conn(), 'view', {}, false)
+        check(reply.state === 'read', 'BAD_SNAPSHOT')
+        const lines = formatViewLines(reply.result)
+        if (ctx.hasUI && typeof ctx.ui.setWidget === 'function') ctx.ui.setWidget('anchor-view', lines)
+        if (ctx.hasUI) ctx.ui.notify(lines[0] ?? 'Anchor view updated', 'info')
+        return
+      }
+      if (action === 'focus' || action.startsWith('focus ')) {
+        const rest = action.slice(5).trim()
+        if (!rest) {
+          if (ctx.hasUI) ctx.ui.notify(focusTopic ? `Focus · ${focusTopic}` : 'Focus: (none)', 'info')
+          return
+        }
+        focusTopic = rest === 'clear' ? undefined : rest
+        if (typeof pi.appendEntry === 'function') pi.appendEntry(FOCUS_ENTRY, { topic: focusTopic ?? null })
+        renderFocus(ctx)
+        if (ctx.hasUI) ctx.ui.notify(focusTopic ? `Focus set · ${focusTopic}` : 'Focus cleared', 'info')
+        return
+      }
+      check(false, 'INVALID_FIELDS', 'Expected view, pull, or focus')
+    },
+  })
+  pi.on('session_start', (_event, ctx) => {
+    focusTopic = savedFocus(ctx)
+    renderFocus(ctx)
+    if (process.env.ANCHOR_AUTOCONNECT === '1') {
+      const m = resolveMateStation()
+      if (ctx.hasUI) ctx.ui.setStatus('anchor', `mate:${m.trackId}@g${m.generation}`)
+      heartbeat('idle')
+    }
+  })
+  pi.on('agent_start', () => heartbeat('busy'))
+  pi.on('agent_settled', () => heartbeat('idle'))
+}
 export default function anchor(pi: ExtensionAPI) {
+  if (process.env.ANCHOR_ROLE === 'mate') { registerMateExtension(pi); return }
   let client: Firstmate | undefined
   let epoch = 0
   let cancel = new AbortController()
