@@ -61,7 +61,8 @@ export type Audit = typeof Audit.Type
 
 const Offer = S.Struct({ ...host, echo: Echo, claim: Fingerprint, generation: Nat, issuer: Fingerprint, basis: opt(Text), branch: opt(S.Struct({ title: Text, session: Id })) })
 export type Offer = typeof Offer.Type
-const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { ...track, offerId: Id }), tag('Companion', track), tag('Managed', track)])
+const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { ...track, offerId: Id, branchSession: opt(Id) }),
+  tag('Companion', { ...track, branchSession: opt(Id) }), tag('Managed', track)])
 const contact = { daemonId: Id, claim: Fingerprint, generation: Generation, lastSeen: Nat, seq: Nat,
   state: S.Literals(['unknown', 'idle', 'busy', 'blocked']) }
 const Lease = S.Struct({ ...contact, holder: Id, host: Id, session: Text, released: S.Boolean })

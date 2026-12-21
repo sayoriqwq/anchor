@@ -1,6 +1,6 @@
 // North@3581870 projects/anchor/surface.md#branch — zero-model /branch session fork (zero ledger write, zero lease).
 import { chmodSync, rmSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { piPackagePath } from './config.js'
 import { assertPrivateDir } from '../client/wire.js'
 import { join } from 'node:path'
 import type { ExtensionCommandContext } from '@earendil-works/pi-coding-agent'
@@ -40,6 +40,9 @@ export async function executeBranch(input: {
   const currentFile = input.ctx.sessionManager.getSessionFile()
   if (!currentFile) return { ok: false, message: 'Cannot /branch: current Pi session is in-memory (not persisted).' }
 
+  const agentDir = process.env.PI_CODING_AGENT_DIR
+  // Check before copying or trimming the source conversation.
+  const pkg = input.herdr.enabled ? piPackagePath(agentDir) : undefined
   const root = assertPrivateDir(join(input.workspaceRoot ?? input.ctx.cwd, '.anchor'), 'UNSAFE_DIRECTORY', true)
   const sessions = assertPrivateDir(join(root, 'sessions'), 'UNSAFE_SESSION_DIRECTORY', true)
   const sessionsDir = assertPrivateDir(join(sessions, 'branches'), 'UNSAFE_SESSION_DIRECTORY', true)
@@ -95,14 +98,15 @@ export async function executeBranch(input: {
     }
   }
 
-  if (input.herdr.enabled) {
+  if (pkg) {
     const opened = await input.herdr.openTab({
       workspaceLabel: input.originStation && input.originStation !== 'firstmate' ? input.originStation : `~${topic.slice(0, 28)}`,
       tabLabel: `branch: ${topic.slice(0, 28)}`,
       cwd: input.ctx.cwd,
-      command: ['pi', '-e', fileURLToPath(new URL('../..', import.meta.url)), '--session', sessionFile],
+      command: ['pi', '-e', pkg, '--session', sessionFile],
       env: { ANCHOR_ROLE: 'discussion', ANCHOR_AUTOCONNECT: '0', ANCHOR_OPERATOR_FILE: '', ANCHOR_AUTH_FILE: '',
         ANCHOR_TRACK: '', ANCHOR_GENERATION: '', ANCHOR_RESOURCE: '', ANCHOR_TAKEOVER: '',
+        ...(agentDir && { PI_CODING_AGENT_DIR: agentDir }),
         ...(process.env.ANCHOR_RUNTIME && { ANCHOR_RUNTIME: process.env.ANCHOR_RUNTIME }),
         ...(process.env.ANCHOR_CONFIG_DIR && { ANCHOR_CONFIG_DIR: process.env.ANCHOR_CONFIG_DIR }) },
       display: `~${topic}`, focus: false,

@@ -54,8 +54,21 @@ export function inviteBranch(s: Scope, a: Actor, c: Extract<Write, { verb: 'bran
   check(a.role === 'operator', 'USER_REQUIRED')
   const { trackId, claim, title, session, model } = c
   check(!s.db.get('tracks', trackId), 'TRACK_EXISTS')
+  check(!s.db.all('keys').some(k => k._tag === 'Companion' && k.branchSession === session), 'STALE_BINDING')
+  // Only an unconfirmed invitation for this exact session may move. Never recycle a bound credential.
+  const key = s.db.get('keys', claim)
+  if (key?._tag === 'Invitation') {
+    const old = s.db.get('offers', key.trackId)
+    const own = old?.claim === claim && old.echo.offerId === key.offerId
+    check((own ? old.branch?.session : key.branchSession) === session, 'KEY_ALREADY_USED')
+    if (own) {
+      if (key.trackId === trackId && old.echo.daemonId === s.daemonId && old.model === model && old.branch?.title === title)
+        return { echo: old.echo }
+      s.db.remove('offers', key.trackId)
+    }
+  } else check(!key && claim !== s.operator, 'KEY_ALREADY_USED')
   const echo = { daemonId: s.daemonId, workspace: s.config.workspace, endpoint: s.endpoint, trackId, offerId: s.id() }
-  reserve(s, claim, { _tag: 'Invitation', trackId, offerId: echo.offerId })
+  s.db.put('keys', claim, { _tag: 'Invitation', trackId, offerId: echo.offerId, branchSession: session })
   s.db.put('offers', trackId, { host: 'pi', model, echo, claim, generation: 0, issuer: s.caller, branch: { title, session } })
   return { echo }
 }
@@ -68,6 +81,7 @@ export function confirm(s: Scope, c: Extract<Write, { verb: 'assignment.confirm'
   check(key?._tag === 'Invitation' && key.offerId === offerId && o && o.claim === s.caller && o.echo.offerId === offerId,
     'INVALID_INVITATION')
   if (o.branch) {
+    check(!db.all('keys').some(k => k._tag === 'Companion' && k.branchSession === o.branch?.session), 'STALE_BINDING')
     check(o.issuer === s.operator && c.resumeHandle === `pi:${o.branch.session}` && !db.get('tracks', trackId), 'SESSION_MISMATCH')
     const track = { trackId, title: o.branch.title, status: 'parked', lifetime: 'one_shot', generation: 0, retired: false } as const
     db.put('tracks', trackId, track)
@@ -86,7 +100,7 @@ export function confirm(s: Scope, c: Extract<Write, { verb: 'assignment.confirm'
   const eventId = record(s, trackId, from, o.basis ? { _tag: 'HandedOver', assignment, basis: o.basis } : { _tag: 'Attached', assignment })
   db.put('tracks', trackId, { ...t, generation })
   db.put('assignments', trackId, assignment)
-  db.put('keys', s.caller, { _tag: 'Companion', trackId })
+  db.put('keys', s.caller, { _tag: 'Companion', trackId, ...(o.branch && { branchSession: o.branch.session }) })
   s.companion.bind({ ...initial(s, s.caller, generation), trackId, resumeHandle: c.resumeHandle,
     ...(old && { resumeFrom: old.resumeHandle }) })
   db.remove('offers', trackId)

@@ -1,7 +1,7 @@
 // Real Pi package loader + offline SDK session and real UDS. The model stream and interactive UI are substitutes.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { createConnection, createServer } from 'node:net'
 import { join } from 'node:path'
@@ -163,6 +163,15 @@ test('discussion → return to origin and confirm in-place enrollment: real JSON
   await assert.rejects(branch('--promote discussion'), /USER_REQUIRED/)
   assert.equal((await view()).now.length, 1)
   ui.ctx.ui.confirm = async () => true
+  await assert.rejects(branch('--promote sample'), /TRACK_EXISTS/)
+  assert.equal((await view()).now.length, 1)
+  // Abandon the first invitation between its commit and the branch's session identity recheck.
+  const manager = ui.ctx.sessionManager
+  ui.ctx.model = { provider: 'openai', get id() { ui.ctx.sessionManager = { getSessionId: () => 'switched' }; return 'gpt-6.3-astra' } }
+  await assert.rejects(branch('--promote abandoned'), /ECHO_MISMATCH/)
+  ui.ctx.sessionManager = manager
+  ui.ctx.model = { provider: 'openai', id: 'gpt-6.3-astra' }
+  assert.equal((await view()).now.length, 1)
   await branch('--promote discussion')
   await waitFor(() => ui.active.has('anchor_report'))
   assert.ok(!ui.active.has('anchor_tell') && !ui.active.has('anchor_bash'))
@@ -178,6 +187,70 @@ test('discussion → return to origin and confirm in-place enrollment: real JSON
   await waitFor(() => ui.active.has('anchor_report'))
   assert.equal((await view()).lease.generation, 1)
   assert.deepEqual(ok(await r.wire(fm, 'history', { trackId: 'discussion' })).map(e => e.fact._tag), ['TrackOpened', 'Attached'])
+})
+
+test('branch invitations: changing target invalidates the previous echo; only one parked enrollment for this session', async t => {
+  const r = rig(t)
+  await r.setup()
+  const key = r.key()
+  const invite = (id, claim = key.claim) => r.wire(r.operator, 'branch.invite', { trackId: id, claim, title: 'Discussion', session: 'branch-1', model: 'offline' })
+  const confirm = (echo, session = 'branch-1') => r.wire(key, 'assignment.confirm', { echo, resumeHandle: `pi:${session}` })
+  const first = ok(await invite('idea')).echo
+  denied(await confirm(first, 'wrong'), 'SESSION_MISMATCH')
+  const second = ok(await invite('new-id')).echo
+  denied(await confirm(first), 'INVALID_INVITATION')
+  assert.deepEqual(ok(await invite('new-id')).echo, second)
+  assert.equal(ok(await confirm(second)).assignment.trackId, 'new-id')
+  denied(await invite('again', r.key().claim), 'STALE_BINDING')
+  assert.deepEqual(ok(await r.wire(r.operator, 'history', { trackId: 'idea' })), [])
+})
+
+async function enrolled(t) {
+  const r = rig(t)
+  setupPi(t, r)
+  const { fm } = await r.setup()
+  const ui = stub(r)
+  ui.ctx.model = { provider: 'mock', id: 'offline' }
+  ui.ctx.ui.confirm = async () => true
+  // A persisted marker and path are only context. The isolated Wire still requires a private credential.
+  ui.entries.push({ type: 'custom', customType: 'anchor.branch', data: { originSession: 'original', topic: 'idea' } })
+  ui.ctx.sessionManager.getSessionFile = () => join(r.root, '.anchor', 'sessions', 'branches', 'test-session.jsonl')
+  const start = () => ui.handlers.get('session_start')({ reason: 'resume' }, ui.ctx)
+  const stop = () => ui.handlers.get('session_shutdown')({}, ui.ctx)
+  const branch = args => ui.commands.get('branch').handler(args, ui.ctx)
+  t.after(stop)
+  await start(); await branch('--promote idea')
+  await waitFor(() => ui.active.has('anchor_report'))
+  return { ...r, ui, fm, start, stop, branch, view: async () => ok(await r.wire(fm, 'view')) }
+}
+
+for (const outcome of ['handover', 'revoke', 'retire']) test(`formerly enrolled Pi branch after ${outcome} reopens as historical, not free`, async t => {
+  const { ui, fm, start, stop, branch, view, wire, attach } = await enrolled(t)
+  await stop()
+  if (outcome === 'handover') await attach(fm, 1, 'idea')
+  else if (outcome === 'revoke') ok(await wire(fm, 'assignment.revoke', { trackId: 'idea', reason: 'end', expectedGeneration: 1 }))
+  else ok(await wire(fm, 'track.retire', { trackId: 'idea', reason: 'end', review: { _tag: 'None' }, remaining: { _tag: 'NoneRemaining' } }))
+  await start()
+  assert.match(ui.status.at(-1) ?? '', /historical/)
+  assert.equal(ui.handlers.get('before_agent_start')({ systemPrompt: 'base' }), undefined)
+  assert.deepEqual([...ui.active], ['read'])
+  await assert.rejects(branch('--return stale'), /FORBIDDEN/)
+  await assert.rejects(branch('--promote duplicate'), /FORBIDDEN/)
+  await assert.rejects(ui.command('connect'), /FORBIDDEN/)
+  assert.ok(!(await view()).now.some(t => t.trackId === 'duplicate'))
+})
+
+test('companion busy and settled in the same millisecond still converge to idle', async t => {
+  const { ui, view } = await enrolled(t)
+  const state = async () => (await view()).now.find(t => t.trackId === 'idea').presence.state
+  const original = Date.now, time = original() + 1
+  Date.now = () => time
+  try {
+    ui.ctx.busy = true; ui.handlers.get('agent_start')()
+    await waitFor(async () => await state() === 'busy')
+    ui.ctx.busy = false; ui.handlers.get('agent_settled')()
+    await waitFor(async () => await state() === 'idle')
+  } finally { Date.now = original }
 })
 
 test('Pi /takeover requests fresh context only when idle; replacement session gets the next lease, no replay of old prompt', async t => {
@@ -295,6 +368,33 @@ function replaceStream(t, ModelRuntime) {
   })
   return turns
 }
+
+test('Pi package preflight: real loader deduplicates a symlink but reports duplicate tools from a distinct checkout', async t => {
+  const r = rig(t)
+  const { DefaultResourceLoader, SettingsManager } = await import('@earendil-works/pi-coding-agent')
+  const { piPackagePath } = await import('../dist/surface/config.js')
+  const pkg = fileURLToPath(new URL('../', import.meta.url))
+  const alias = join(r.base, 'linked'), other = join(r.base, 'other'), agentDir = join(r.base, 'pi')
+  mkdirSync(agentDir)
+  symlinkSync(pkg, alias)
+  mkdirSync(join(other, 'dist', 'pi'), { recursive: true })
+  writeFileSync(join(other, 'package.json'), JSON.stringify({ name: 'anchor', type: 'module', pi: { extensions: ['./dist/pi/index.js'] } }))
+  writeFileSync(join(other, 'dist', 'pi', 'index.js'), `export {default} from ${JSON.stringify(join(pkg, 'dist/pi/index.js'))}`)
+  async function load(source) {
+    const settings = { packages: [source] }
+    writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings))
+    const loader = new DefaultResourceLoader({ cwd: r.root, agentDir, settingsManager: SettingsManager.inMemory(settings),
+      additionalExtensionPaths: [pkg], noContextFiles: true, noSkills: true, noThemes: true, noPromptTemplates: true })
+    await loader.reload()
+    return loader.getExtensions().extensions.filter(e => e.tools.has('anchor_view')).length
+  }
+  assert.equal(await load('../linked'), 1)
+  assert.equal(realpathSync(piPackagePath(agentDir)), realpathSync(pkg))
+  assert.equal(await load('../other'), 2)
+  assert.throws(() => piPackagePath(agentDir), /piAgentDir/)
+  assert.equal(realpathSync(piPackagePath(join(r.base, 'isolated'))), realpathSync(pkg))
+  assert.equal(existsSync(r.socketPath), false)
+})
 
 test('actual Pi loader, slash command and message hooks: one explicit coordination callback, no implicit consumption', async t => {
   const r = rig(t)

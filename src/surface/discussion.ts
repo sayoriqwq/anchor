@@ -46,13 +46,18 @@ export function receiveDiscussions(root: string, session: string, show: (message
 function branchKey(runtime: string, branch: Discussion) {
   return join(runtime, 'keys', `branch-${digest(`${branch.root}/${branch.session}`)}.key`)
 }
-export async function enrollment(branch: Discussion): Promise<MateConnection | undefined> {
+export async function enrollment(branch: Discussion): Promise<MateConnection | 'historical' | 'unavailable' | undefined> {
   const runtime = defaultRuntimeDir()
   const key = branchKey(runtime, branch)
   if (!existsSync(key)) return undefined
   const access = { socketPath: socketPathFor(runtime), generation: '1', secret: readSecretFile(key) }
   const identity = await call(access, { workspace: branch.root, command: { verb: 'identity' } })
-  if (identity.state !== 'read') return undefined
+  if (identity.state === 'rejected') {
+    // A reserved key is not an enrollment. An obsolete binding, however, is never a fresh discussion.
+    if (identity.code === 'UNCONFIRMED' || identity.code === 'UNBOUND') return undefined
+    if (identity.code === 'STALE_BINDING') return 'historical'
+  }
+  if (identity.state !== 'read') return 'unavailable'
   const id = identity.result as { station: { _tag: string; trackId: string }; generation: number }
   check(id.station._tag === 'Mate' && id.generation === 1, 'STALE_BINDING')
   return { trackId: id.station.trackId, generation: '1', workspace: branch.root, access }
@@ -62,6 +67,8 @@ export async function promote(branch: Discussion, ctx: ExtensionCommandContext, 
   const trackId = decode(Id)(name)
   check(ctx.hasUI && ctx.model && ctx.isIdle() && ctx.sessionManager.getSessionId() === branch.session, 'NOT_READY')
   check(await ctx.ui.confirm('Enroll this discussion?', `Create parked Track ${trackId} in ${branch.root} and bind this Pi session as its companion Mate?`), 'USER_REQUIRED')
+  const previous = await enrollment(branch)
+  check(!previous, previous === 'unavailable' ? 'WIRE_UNAVAILABLE' : 'STALE_BINDING', 'Reopen this session to reconcile its existing enrollment.')
   const runtime = defaultRuntimeDir()
   const socketPath = socketPathFor(runtime)
   const operator = { socketPath, secret: readSecretFile(join(runtime, 'operator.key')) }
@@ -76,15 +83,17 @@ export async function promote(branch: Discussion, ctx: ExtensionCommandContext, 
   const claim = digest(secret)
   const request = { verb: 'branch.invite', trackId, session: branch.session, claim, title: branch.topic,
     model: `${ctx.model.provider}/${ctx.model.id}` }
-  const invitation = await call(operator, { workspace, opId: `invite-${claim}`, command: request })
+  // Each explicit decision is a new operation. The daemon reuses the live echo for the same offer,
+  // or invalidates it atomically when the user changes the target before confirmation.
+  const invitation = await call(operator, { workspace, opId: randomUUID(), command: request })
   check(invitation.state === 'committed', 'INVALID_INVITATION', JSON.stringify(invitation))
   const echo = decode(Echo)((invitation.result as { echo: unknown }).echo)
   check(echo.endpoint === current.endpoint && echo.workspace === current.workspace && echo.daemonId === current.daemonId &&
     echo.trackId === trackId && ctx.sessionManager.getSessionId() === branch.session, 'ECHO_MISMATCH')
-  const result = await call({ socketPath, secret }, { workspace, opId: `enroll-${claim}`,
+  const result = await call({ socketPath, secret }, { workspace, opId: `enroll-${echo.offerId}`,
     command: { verb: 'assignment.confirm', echo, resumeHandle: `pi:${branch.session}` } })
   check(result.state === 'committed', 'UNCONFIRMED', JSON.stringify(result))
   const bound = await enrollment(branch)
-  check(bound, 'REPAIR_REQUIRED', 'Enrollment committed. Reopen this session; do not create a second Track.')
+  check(bound && typeof bound !== 'string' && bound.trackId === trackId, 'REPAIR_REQUIRED', 'Enrollment committed. Reopen this session; do not create a second Track.')
   return bound
 }

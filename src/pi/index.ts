@@ -48,6 +48,8 @@ export default function anchor(pi: ExtensionAPI) {
   let workspaceId: string | undefined
   let branch = false
   let online = false
+  let heartbeatSeq = 0
+  let companionPulse: ((state: 'idle' | 'busy') => void) | undefined
   let named = false
   let cancel = new AbortController()
   const mateLaunch = process.env.ANCHOR_ROLE === 'mate'
@@ -125,7 +127,7 @@ export default function anchor(pi: ExtensionAPI) {
   async function release(ctx?: ExtensionContext) {
     const old = client
     cancel.abort(); cancel = new AbortController()
-    online = false; client = undefined; mate = undefined; workspaceId = undefined
+    online = false; client = undefined; mate = undefined; workspaceId = undefined; companionPulse = undefined
     loadout()
     panel.clear(ctx)
     if (named) { displayRole(); named = false }
@@ -148,6 +150,16 @@ export default function anchor(pi: ExtensionAPI) {
     const resource = !branch && process.env.ANCHOR_RESOURCE
     const key = process.env.ANCHOR_AUTH_FILE
     const { signal } = cancel
+    if (!resource) {
+      const beat = (state: 'idle' | 'busy') => {
+        if (signal.aborted || !online) return
+        heartbeatSeq = Math.max(heartbeatSeq + 1, Date.now())
+        void invoke(m, 'heartbeat', { seq: heartbeatSeq, state }, true)
+      }
+      companionPulse = beat
+      const timer = setInterval(() => beat(ctx.isIdle() ? 'idle' : 'busy'), 20_000).unref()
+      signal.addEventListener('abort', () => clearInterval(timer), { once: true })
+    }
     const monitor = async () => {
       while (!signal.aborted) {
         try {
@@ -167,6 +179,7 @@ export default function anchor(pi: ExtensionAPI) {
                 writeFileSync(`${key}.online`, resource, { flag: 'wx', mode: 0o600 })
               }
               online = true
+              companionPulse?.(ctx.isIdle() ? 'idle' : 'busy')
             }
             panel.update(ctx, view)
           }, signal)
@@ -254,9 +267,19 @@ export default function anchor(pi: ExtensionAPI) {
     const discussion = ctxTools.start(ctx)
     branch = !!discussion || process.env.ANCHOR_ROLE === 'discussion'
     if (discussion) {
+      const { signal } = cancel
       const bound = await enrollment(discussion)
-      if (bound) attachMate(ctx, bound)
-      else name(`branch: ${discussion.topic}`, `~${discussion.topic}`)
+      if (signal.aborted) return
+      if (typeof bound === 'string') {
+        if (ctx.hasUI) {
+          ctx.ui.setStatus('anchor', `${bound} · read only`)
+          ctx.ui.notify(`Anchor enrollment ${bound}. No active station. Reconcile the original Track; do not promote again.`, 'warning')
+        }
+      } else if (bound) attachMate(ctx, bound)
+      else {
+        ctxTools.allowDiscussion(discussion)
+        name(`branch: ${discussion.topic}`, `~${discussion.topic}`)
+      }
       return
     }
     if (branch) return
@@ -274,7 +297,7 @@ export default function anchor(pi: ExtensionAPI) {
   })
   function pulse(state: 'idle' | 'busy') {
     client?.pulse()
-    if (mate && !process.env.ANCHOR_RESOURCE) void invoke(mate, 'heartbeat', { seq: Date.now(), state }, true)
+    companionPulse?.(state)
   }
   pi.on('agent_start', () => pulse('busy'))
   pi.on('agent_settled', () => pulse('idle'))

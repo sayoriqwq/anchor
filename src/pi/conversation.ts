@@ -67,7 +67,9 @@ export function conversation(pi: ExtensionAPI, station: () => { workspace: strin
           returnDiscussion(branch, args.slice(8).trim())
           if (current.hasUI) current.ui.notify('Conclusion queued for the source session (Context-Only).', 'info')
         } else {
-          const m = await promote(branch, current, args.slice(9).trim())
+          const source = branch
+          const m = await promote(source, current, args.slice(9).trim())
+          check(branch === source && current.sessionManager.getSessionId() === source.session, 'SESSION_CHANGED')
           enroll(current, m)
           branch = undefined
           current.ui.notify(`Enrolled as ${m.trackId} / mate · parked · pull and read the Brief.`, 'info')
@@ -88,15 +90,19 @@ export function conversation(pi: ExtensionAPI, station: () => { workspace: strin
     start(current: ExtensionContext) {
       clearInterval(timer); timer = undefined
       ctx = current
-      branch = discussion(current)
+      branch = undefined // Hold branch privileges until identity has ruled out an earlier enrollment.
+      const candidate = discussion(current)
       const entries = current.sessionManager.getEntries?.() ?? []
       const saved = entries.findLast(e => e.type === 'custom' && e.customType === focusKey)
       const value = saved?.type === 'custom' ? (saved.data as { topic?: unknown })?.topic : undefined
       topic = typeof value === 'string' ? value : undefined
       initialized = !!saved
       render()
-      if (branch) watch(branch.root)
-      return branch
+      return candidate
+    },
+    allowDiscussion(candidate: Discussion) {
+      branch = candidate
+      watch(candidate.root)
     },
     initial(title: string) { if (!initialized) setFocus(title) },
     focus(current: ExtensionContext, input: string) {
