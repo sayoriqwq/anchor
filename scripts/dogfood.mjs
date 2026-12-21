@@ -63,16 +63,14 @@ async function runSmoke() {
     daemonPid = doc.daemon.pid
     console.log(`[1/5] Global config, anchor init (${init.workspace}) & anchor doctor (pid=${daemonPid}, herdr=disabled) verified`)
 
-    // 2. Real Pi 1.10.0 Firstmate extension loaded via DefaultResourceLoader
-    const { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession } =
-      await import('@earendil-works/pi-coding-agent')
+    // 2. The loader reads host state even at import time. Give it the same allowlist as the CLI,
+    // never a merge with the invoking Mate's credentials, role, terminal, or package settings.
     const savedEnv = { ...process.env }
-    Object.assign(process.env, {
-      ANCHOR_RUNTIME: runtime, ANCHOR_CONFIG_DIR: configDir,
-      ANCHOR_OPERATOR_FILE: join(runtime, 'operator.key'),
-      ANCHOR_WORKSPACE: workspace, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: agentDir,
-    })
     try {
+      for (const k of Object.keys(process.env)) delete process.env[k]
+      Object.assign(process.env, baseEnv, { ANCHOR_OPERATOR_FILE: join(runtime, 'operator.key'), ANCHOR_WORKSPACE: workspace })
+      const { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession } =
+        await import('@earendil-works/pi-coding-agent')
       const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } })
       const loader = new DefaultResourceLoader({
         cwd: realpathSync(workspace), agentDir, settingsManager,
@@ -185,10 +183,8 @@ async function runSmoke() {
         await session.prompt('/anchor release')
       } finally { session.dispose() }
     } finally {
-      for (const k of ['ANCHOR_RUNTIME', 'ANCHOR_CONFIG_DIR', 'ANCHOR_OPERATOR_FILE', 'ANCHOR_WORKSPACE', 'PI_OFFLINE', 'PI_CODING_AGENT_DIR']) {
-        if (savedEnv[k] === undefined) delete process.env[k]
-        else process.env[k] = savedEnv[k]
-      }
+      for (const k of Object.keys(process.env)) delete process.env[k]
+      Object.assign(process.env, savedEnv)
     }
 
     // 5. `anchor open --dry-run` + `anchor daemon stop`
@@ -239,14 +235,11 @@ function runBootstrap(values) {
   }
 
   const env = {
-    ...process.env,
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(ANCHOR_|SY_|HERDR_)/.test(key))),
     ANCHOR_RUNTIME: runtime,
     ANCHOR_CONFIG_DIR: configDir,
     ...(live ? { ANCHOR_LIVE: '1' } : {}),
   }
-  delete env.HERDR_PANE_ID
-  delete env.SY_STATION
-  delete env.SY_WORKSPACE
 
   runJson(env, ['config', 'preset', 'set', 'default', '--model', model, '--tools', toolProfile])
   runJson(env, ['config', 'role', 'set', 'firstmate', 'default'])

@@ -23,6 +23,22 @@ function runJson(env, args, cwd) {
   return JSON.parse(out)
 }
 
+test('dogfood smoke ignores inherited mock Mate, provider, Pi and terminal environment before importing Pi', () => {
+  const home = mkdtempSync(join(tmpdir(), 'fake-mate-'))
+  const missing = join(home, 'must-not-touch')
+  try {
+    const out = execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/dogfood.mjs', import.meta.url)), '--smoke'], {
+      env: { HOME: home, TMPDIR: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, PI_OFFLINE: '1',
+        ANCHOR_ROLE: 'mate', ANCHOR_AUTOCONNECT: '1', ANCHOR_AUTH_FILE: missing, ANCHOR_WORLD: 'mock', ANCHOR_RUNTIME: missing,
+        ANCHOR_GENERATION: '8', ANCHOR_RESOURCE: 'dummy', ANCHOR_TRACK: 'dummy', HERDR_PANE_ID: 'dummy', HERDR_SOCKET_PATH: missing,
+        SY_WORKSPACE: missing, SY_STATION: 'dummy', OPENAI_API_KEY: 'not-a-real-key', PI_CODING_AGENT_DIR: missing },
+      encoding: 'utf8', timeout: 30_000,
+    })
+    assert.match(out, /ALL SMOKE CHECKS PASSED/)
+    assert.ok(!existsSync(missing))
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('ergonomic flag-driven CLI: zero stdin-JSON, cwd auto-discovery, companion key provisioning, drift, notice and doctor', async () => {
   const base = mkdtempSync(join(tmpdir(), 'cli-ergo-'))
   const runtime = join(base, 'rt')
