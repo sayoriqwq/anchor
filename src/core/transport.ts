@@ -16,7 +16,7 @@ export interface Mailbox {
 export type Profile = Omit<Extract<Assignment, { mode: 'managed' }>, 'trackId' | 'mode' | 'generation'>
 export type Launch = { resourceId: string; workspace: string; trackId: TrackId; generation: number;
   daemonId: string; profile: Profile; conversation?: string; previousTerminal?: string; title?: string } & ({ kind: 'new' } | { kind: 'resume'; resumeHandle: string })
-export type Observation = { state: 'idle' } | { state: 'busy'; turn?: string } | { state: 'unknown'; reason: string }
+export type Observation = { state: 'idle' } | { state: 'busy'; turn?: string } | { state: 'unknown'; reason: string; missing?: true }
 export type Packet = { batchId: string; items: readonly Item[] } & ({ mode: 'queue' } | { mode: 'steer'; turn: string })
 export interface Session {
   readonly evidence: Launch & { claim: string; resumeHandle: string; terminal?: string }
@@ -28,6 +28,8 @@ export interface Session {
   deliver(packet: Packet): Promise<{ status: Admission; reason?: string }>
   /** Only this attempt's newly owned resource, never the saved conversation. */
   release(): Promise<void>
+  /** Failed preparation only. May discard a newly created, never-committed local file. */
+  abandon?(): Promise<void>
 }
 export interface Managed {
   readonly mode: 'managed'

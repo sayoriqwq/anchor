@@ -30,10 +30,12 @@ export function terminal() {
       t.pane.agent = host
       agents.push({ ...t.pane, name, agent_status: 'idle', interactive_ready: true })
       await port.onReady?.(t, host)
+      return reply({ type: 'agent_started', agent: agents.at(-1), argv: port.wrongArgv ? [host, 'other'] : [host, ...t.argv] })
     } else if (noun === 'agent' && action === 'prompt') {
       assert.ok(agents.some(a => a.name === name && a.agent_status === 'idle'))
       if (port.failPrompt) throw Error('uncertain prompt')
       port.prompts.push(args[3])
+      return reply({ type: 'agent_prompted', agent: agents.find(a => a.name === name) })
     } else if (action === 'report-metadata') {
       const a = agents.find(a => a.pane_id === name)
       if (a) a.display_agent = args.includes('--display-agent') ? arg('--display-agent') : null

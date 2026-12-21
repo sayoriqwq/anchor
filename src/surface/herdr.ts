@@ -66,16 +66,19 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
     if (!enabled) return false
     try { await request(args); return true } catch { return false }
   }
+  function matches(p: Pane, tab: Tab) {
+    return p.workspace_id === tab.workspaceId && p.tab_id === tab.tabId && p.pane_id === tab.paneId &&
+      p.terminal_id === tab.terminalId && p.agent === tab.host
+  }
   async function inspect(tab: Tab): Promise<Health> {
     if (!enabled) return 'unknown'
     const s = await snapshot()
     const panes = s.panes.filter(p => p.tab_id === tab.tabId)
-    if (!panes.length && !s.panes.some(p => p.terminal_id === tab.terminalId)) return 'missing'
-    const match = (p: Pane) => p.workspace_id === tab.workspaceId && p.tab_id === tab.tabId &&
-      p.pane_id === tab.paneId && p.terminal_id === tab.terminalId && p.agent === tab.host
-    if (panes.length !== 1 || !match(panes[0]!)) return 'unknown'
-    const agent = s.agents.find(a => a.name === tab.name && match(a))
-    if (!agent || agent.launch_pending) return 'unknown'
+    const named = s.agents.filter(a => a.name === tab.name)
+    if (!panes.length && !named.length && !s.panes.some(p => p.terminal_id === tab.terminalId)) return 'missing'
+    if (panes.length !== 1 || !matches(panes[0]!, tab)) return 'unknown'
+    const agent = named[0]
+    if (!agent || named.length !== 1 || !matches(agent, tab) || agent.launch_pending) return 'unknown'
     if (agent.agent_status === 'working' || agent.agent_status === 'blocked') return 'busy'
     return agent.interactive_ready !== false && ['idle', 'done'].includes(agent.agent_status) ? 'idle' : 'unknown'
   }
@@ -103,7 +106,9 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
       try {
         const [host, ...argv] = spec.command
         check(host === 'pi' || host === 'agy', 'HOST_MISMATCH')
-        const ws = (await snapshot()).workspaces.find(w => w.label === spec.workspaceLabel)
+        const candidates = (await snapshot()).workspaces.filter(w => w.label === spec.workspaceLabel)
+        check(candidates.length <= 1, 'HOST_MISMATCH', 'Ambiguous Herdr workspace')
+        const ws = candidates[0]
         const target = ws ? ['tab', 'create', '--workspace', ws.workspace_id, '--label', spec.tabLabel]
           : ['workspace', 'create', '--label', spec.workspaceLabel]
         const env = Object.entries(spec.env ?? {}).flatMap(([k, v]) => ['--env', `${k}=${v}`])
@@ -115,7 +120,10 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
         const name = `anchor-${spec.resource ?? randomUUID()}`
         tab = { workspaceId, tabId, paneId, terminalId, name, host }
         if (!ws) await request(['tab', 'rename', tabId, spec.tabLabel])
-        await request(['agent', 'start', name, '--kind', host, '--pane', paneId, '--', ...argv])
+        // Herdr 22 checks this exact agent kind and terminal for interactive readiness before returning.
+        const started = await request(['agent', 'start', name, '--kind', host, '--pane', paneId, '--', ...argv])
+        check(started.type === 'agent_started' && started.agent && matches(started.agent, tab) &&
+          Array.isArray(started.argv) && argv.every((arg, i) => started.argv.at(i - argv.length) === arg), 'LAUNCH_MISMATCH')
         check(await inspect(tab) === 'idle', 'NOT_READY')
         check(await metadata(paneId, spec.display ?? spec.tabLabel), 'HOST_FAILURE', 'Cannot mark Herdr station')
         return { ok: true, ...tab }
@@ -136,13 +144,19 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
     },
     async prompt(tab, text) {
       check(await inspect(tab) === 'idle', 'NOT_IDLE')
-      await request(['agent', 'prompt', tab.name, text])
+      const receipt = await request(['agent', 'prompt', tab.name, text])
+      check(receipt.type === 'agent_prompted' && receipt.agent?.name === tab.name && matches(receipt.agent, tab), 'DELIVERY_UNCERTAIN')
     },
     focusTab: tabId => action(['tab', 'focus', tabId]),
     async focusStation(display, resource) {
       if (!enabled) return false
-      const candidates = (await snapshot()).agents.filter(a => a.display_agent === display && (!resource || a.name === `anchor-${resource}`))
-      return candidates.length === 1 && action(['tab', 'focus', candidates[0]!.tab_id])
+      const s = await snapshot()
+      const candidates = s.agents.filter(a => a.display_agent === display && (!resource || a.name === `anchor-${resource}`))
+      const a = candidates[0]
+      if (candidates.length !== 1 || !a || a.launch_pending || !a.agent) return false
+      const panes = s.panes.filter(p => p.tab_id === a.tab_id)
+      return panes.length === 1 && panes[0]?.terminal_id === a.terminal_id && panes[0].pane_id === a.pane_id &&
+        panes[0].agent === a.agent && action(['tab', 'focus', a.tab_id])
     },
   }
 }

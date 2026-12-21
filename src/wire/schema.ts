@@ -100,7 +100,7 @@ function verb<const V extends string, const F extends S.Struct.Fields>(name: V, 
   return S.Struct({ verb: S.Literal(name), ...fields })
 }
 export const Read = S.Union([
-  verb('session.get', track), verb('endpoint', {}), verb('view', {}), verb('history', { trackId: opt(TrackId) }),
+  verb('workspace.get', {}), verb('session.get', track), verb('endpoint', {}), verb('view', {}), verb('history', { trackId: opt(TrackId) }),
   verb('operation.get', { id: Id }), verb('mailbox.pull', {}), verb('identity', {}),
   verb('retire.preview', track), verb('decision.list', track), verb('approval.list', track),
   verb('drift.list', { trackId: opt(TrackId) }), verb('mailbox.review', { batchId: Id }),
@@ -109,6 +109,9 @@ export type Read = typeof Read.Type
 export const Write = S.Union([
   verb('session.set', { ...track, conversation: Id }),
   verb('workspace.init', { name: Id, nudge: opt(Nudge), returns: opt(Target) }),
+  verb('workspace.set', { nudge: opt(Nudge), returns: opt(Target) }),
+  verb('branch.invite', { ...track, title: Text, model: Text, session: Id, claim: Fingerprint }),
+  verb('assignment.refresh', { ...track, expectedGeneration: Generation }),
   verb('lease.acquire', { claim: Fingerprint, holder: Id, host: Id, session: Text, takeover: opt(Generation) }),
   verb('lease.release', {}), verb('nudge.calibrate', {}), verb('nudge.collect', {}),
   verb('heartbeat', { seq: Generation, state: S.Literals(['busy', 'idle', 'unknown']) }),

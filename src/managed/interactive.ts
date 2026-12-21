@@ -13,9 +13,20 @@ function keyPath(runtime: string, resource: string) {
   const dir = assertPrivateDir(join(runtime, 'keys'), 'UNSAFE_DIRECTORY', true)
   return join(dir, `mate-${decode(Id)(resource)}.key`)
 }
+async function waitForFile(file: string, description: string) {
+  for (let i = 0; i < 60; i++) {
+    if (existsSync(file)) {
+      assertPrivateFile(file, 'INVALID_SESSION')
+      return readFileSync(file, 'utf8')
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  check(false, 'NOT_READY', description)
+}
 function dropKey(file: string, claim: string) {
   if (!existsSync(file)) return
   check(digest(readSecretFile(file)) === claim, 'UNOWNED_HANDLE')
+  for (const path of [`${file}.online`, `${file}.ready`]) if (existsSync(path)) unlinkSync(path)
   unlinkSync(file)
 }
 export async function reconcileTerminal(runtime: string, surface: HerdrSurface, session: string, saved: string) {
@@ -41,7 +52,7 @@ function piFile(cwd: string, intent: Launch) {
   return file
 }
 export async function prepareTerminal(runtime: string, cwd: string, surface: HerdrSurface, endpoint: string,
-  preset: PresetConfig, intent: Launch): Promise<Session> {
+  preset: PresetConfig, intent: Launch, policy: () => 'enabled' | 'inspect-only' | 'disabled'): Promise<Session> {
   const { profile, resourceId: resource, generation, trackId } = intent
   const { host, model, thinking, effort } = profile
   check(surface.enabled, 'MANAGED_UNAVAILABLE', 'Interactive management requires opt-in Herdr; use attach + target confirm for manual relay.')
@@ -79,9 +90,7 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
     check(opened.ok, !opened.ok && opened.residual ? 'PREPARE_CLEANUP_REQUIRED' : 'NOT_READY', opened.ok ? undefined : opened.reason)
     tab = opened
     if (host === 'pi') {
-      check(existsSync(proof), 'NOT_READY', 'Pi did not load the Anchor Mate extension')
-      assertPrivateFile(proof, 'INVALID_SESSION')
-      const p = JSON.parse(readFileSync(proof, 'utf8'))
+      const p = JSON.parse(await waitForFile(proof, 'Pi did not load the Anchor Mate extension'))
       check(p.claim === claim && p.resource === resource && p.workspace === intent.workspace && p.trackId === trackId &&
         p.generation === generation && p.file === file && p.model === model && (!thinking || p.thinking === thinking), 'LAUNCH_MISMATCH')
     }
@@ -96,15 +105,29 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
   const resumeHandle = file ?? (id ? `agy:${id}` : `unregistered:${resource}`)
   let state: Observation = { state: 'idle' }
   let released = false
+  async function release() {
+    if (released) return
+    check(policy() !== 'disabled', 'PRESENCE_UNKNOWN')
+    await surface.release(owned)
+    dropKey(key, claim)
+    released = true
+  }
   return {
     evidence: { ...intent, resumeHandle, claim, terminal },
     observe: () => state,
     async refresh() {
-      const health = await surface.inspect(owned).catch(() => 'unknown')
-      state = health === 'idle' || health === 'busy' ? { state: health } : { state: 'unknown', reason: `Herdr ${owned.tabId}: ${health}` }
+      const health = policy() === 'disabled' ? 'unknown' : await surface.inspect(owned).catch(() => 'unknown')
+      state = health === 'idle' || health === 'busy' ? { state: health }
+        : { state: 'unknown', reason: `Herdr ${owned.tabId}: ${health}`, ...(health === 'missing' && { missing: true }) }
     },
     async deliver(packet) {
+      if (policy() !== 'enabled') return { status: 'rejected', reason: 'Terminal or model access disabled' }
       if (packet.mode === 'steer') return { status: 'rejected', reason: 'Herdr cannot address an exact active turn' }
+      // Pi's first authenticated snapshot activates the role loadout after commit. Do not race its arrival.
+      if (host === 'pi') {
+        const online = await waitForFile(`${key}.online`, 'Pi has not activated the bound Mate tools')
+        check(online === resource, 'STALE_BINDING')
+      }
       const text = [
         `Anchor Mate ${trackId} g${generation}. Context-Only batch; never an approval. Verify station and read this batch in full.`,
         host === 'pi' ? `Call anchor_identity, anchor_mailbox_review(batchId=${packet.batchId}), then anchor_mailbox_ack with all item IDs.`
@@ -114,11 +137,10 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
       await surface.prompt(owned, text)
       return { status: 'accepted' }
     },
-    async release() {
-      if (released) return
-      await surface.release(owned)
-      dropKey(key, claim)
-      released = true
+    async abandon() {
+      await release()
+      if (!saved && file && existsSync(file)) unlinkSync(file)
     },
+    release,
   }
 }

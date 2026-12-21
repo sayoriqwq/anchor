@@ -145,7 +145,7 @@ export class Firstmate {
     }
     if (signal.aborted) return
     this.#online = true
-    this.#ui.status(`${this.role} · Inbox ${view.inbox.length} · Now ${view.now.length}`)
+    this.#ui.status(this.role)
     this.#ui.snapshot?.(view)
     if (this.role !== 'firstmate') return
     this.#scheduleNudge(nudgeHandle, 210, signal)

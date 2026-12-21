@@ -9,15 +9,17 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { http } from '../dist/daemon/http.js'
 import { Workspaces } from '../dist/daemon/workspaces.js'
-import { configured } from '../dist/managed/drivers.js'
+import { configured, interactiveEnabled } from '../dist/managed/drivers.js'
 import { tools } from '../dist/client/tools.js'
 import { saveGlobalConfig } from '../dist/surface/config.js'
+import { openStation } from '../dist/surface/launch.js'
 import anchor from '../dist/pi/index.js'
 import { denied, ok, rig, trackId, report, judgment, question } from './rig.mjs'
 import { terminal } from './terminal.mjs'
 
 const profiles = { neon: { host: 'agy', model: 'gemini-neon', mode: 'interactive', effort: 'xhigh' },
-  astra: { host: 'pi', model: 'openai/gpt-6.3-astra', mode: 'interactive', thinking: 'max' } }
+  astra: { host: 'pi', model: 'openai/gpt-6.3-astra', mode: 'interactive', thinking: 'max' },
+  'gpt-astra': { host: 'pi', model: 'openai/gpt-6.3-astra', mode: 'interactive', thinking: 'high' } }
 const track = { trackId, title: '中文 (x)\n2) `do not run`', status: 'active', lifetime: 'standing' }
 const cfg = { presets: profiles, roles: { mate: 'neon' }, workspaces: {}, surface: { terminal: 'herdr' } }
 const resume = { trackId, expectedGeneration: 1, basis: 'checked' }
@@ -41,6 +43,7 @@ async function lab(t) {
     server.listen(r.socketPath); await once(server, 'listening')
   }
   async function close() {
+    for (const tab of port.tabs) await tab.shutdown?.()
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await ws.close()
   }
   await open()
@@ -61,9 +64,16 @@ function piReady(t, host) {
   const handlers = {}, original = { ...process.env }
   Object.assign(process.env, t.env)
   try {
-    anchor({ on: (name, handler) => { handlers[name] = handler }, registerTool() {}, registerCommand() {}, getThinkingLevel: () => 'max' })
-    return handlers.session_start({}, { hasUI: false, cwd: t.env.ANCHOR_WORKSPACE, isIdle: () => true,
-      model: { provider: 'openai', id: 'gpt-6.3-astra' }, sessionManager: { getSessionFile: () => t.env.ANCHOR_SESSION_FILE } })
+    const active = [], entries = [], commands = new Set()
+    const ctx = { hasUI: false, cwd: t.env.ANCHOR_WORKSPACE, isIdle: () => true,
+      model: { provider: 'openai', id: 'gpt-6.3-astra' }, sessionManager: { getSessionFile: () => t.env.ANCHOR_SESSION_FILE,
+        getEntries: () => entries, getSessionId: () => t.env.ANCHOR_RESOURCE } }
+    anchor({ on: (name, handler) => { handlers[name] = handler }, registerTool() {}, registerCommand: name => commands.add(name),
+      appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+      getActiveTools: () => active, setActiveTools: list => active.splice(0, active.length, ...list),
+      getThinkingLevel: () => t.argv[t.argv.indexOf('--thinking') + 1] })
+    Object.assign(t, { active, commands, entries, handlers, shutdown: () => handlers.session_shutdown({}, ctx) })
+    return handlers.session_start({}, ctx)
   } finally {
     for (const key in t.env) if (key in original) process.env[key] = original[key]; else delete process.env[key]
   }
@@ -74,6 +84,9 @@ test('managed terminal: no precommit success, cleanup on missing Pi proof or Fis
   port.failStart = true
   await assert.rejects(tool('dispatch', { trackId, preset: 'neon' }), /NOT_READY/)
   port.failStart = false
+  port.wrongArgv = true
+  await assert.rejects(tool('dispatch', { trackId, preset: 'neon' }), /NOT_READY/)
+  port.wrongArgv = false
   await assert.rejects(tool('dispatch', { trackId, preset: 'astra' }), /NOT_READY/)
   assert.deepEqual(readdirSync(join(runtime, 'keys')), [])
   assert.equal(port.panes.length, 0)
@@ -85,7 +98,7 @@ test('managed terminal: no precommit success, cleanup on missing Pi proof or Fis
   assert.equal(committed.followUp.status, 'repair')
   assert.equal((await view()).deliveries[0].reconcile, true)
   await tool('dispatch', { trackId, preset: 'neon', opId: 'once' })
-  assert.equal(port.tabs.length, 3)
+  assert.equal(port.tabs.length, 4)
   assert.equal(port.panes.length, 1)
 })
 
@@ -148,6 +161,112 @@ test('AGY tool dispatch, registration via Wire, callbacks, busy fence, exact res
   assert.ok(!port.calls.some(args => args.includes('run') || args.includes('--focus') || args.includes('--dangerously-skip-permissions')))
 })
 
+test('real Astra high preset → Max via Pi tool and CLI; AGY effort override, profile fence, same-station refresh', async t => {
+  const { port, view, tool, wire, mate, fm, root, runtime } = await lab(t)
+  port.onReady = piReady
+  const cmd = async (...args) => {
+    const env = { PATH: process.env.PATH, HOME: root, ANCHOR_RUNTIME: runtime, ANCHOR_AUTH_FILE: fm.file, ANCHOR_GENERATION: '1', PI_OFFLINE: '1' }
+    const result = await promisify(execFile)(process.execPath, ['bin/anchor', '-w', root, '--json', ...args], { env }).catch(e => e)
+    return JSON.parse(result.stdout)
+  }
+  const astra = { trackId, preset: 'gpt-astra', thinking: 'max' }
+  await assert.rejects(tool('dispatch', { ...astra, host: 'agy' }), /PRESET_CONFLICT/)
+  await assert.rejects(tool('dispatch', { ...astra, effort: 'max' }), /PRESET_CONFLICT/)
+  assert.equal(port.tabs.length, 0)
+  const launch = await tool('dispatch', astra)
+  assert.equal(launch.assignment.thinking, 'max')
+  const pi = port.tabs[0]
+  assert.deepEqual(pi.argv.slice(-4), ['--model', 'openai/gpt-6.3-astra', '--thinking', 'max'])
+  await until(() => pi.active.includes('anchor_report'))
+  assert.ok(pi.commands.has('branch') && pi.commands.has('crew') && !pi.active.includes('anchor_tell'))
+  assert.equal(pi.entries.find(e => e.customType === 'anchor.focus').data.topic, track.title)
+  assert.match(pi.handlers.before_agent_start({ systemPrompt: 'base' }).systemPrompt, /North@3581870.*sole Mate/s)
+  ok(await cmd('suspend', trackId, '--expected-gen', '1'))
+  denied(await cmd('resume', trackId, '--expected-gen', '1', '--thinking', 'high'), 'PRESET_CONFLICT')
+  const resumed = ok(await cmd('resume', trackId, '--expected-gen', '1'))
+  assert.equal(resumed.assignment.thinking, 'max')
+  assert.equal(port.tabs.at(-1).env.ANCHOR_SESSION_FILE, pi.env.ANCHOR_SESSION_FILE)
+  const agy = await tool('handover_managed', { trackId, preset: 'neon', effort: 'high', mode: 'managed', expectedGeneration: 1, takeoverBasis: 'explicit effort' })
+  assert.equal(agy.assignment.effort, 'high')
+  assert.deepEqual(port.tabs.at(-1).argv.slice(-2), ['--effort', 'high'])
+  ok(await cmd('suspend', trackId, '--expected-gen', '2'))
+  denied(await cmd('resume', trackId, '--expected-gen', '2', '--effort', 'xhigh'), 'PRESET_CONFLICT')
+  const switched = ok(await cmd('handover', trackId, '--preset', 'gpt-astra', '--thinking', 'max', '--expected-gen', '2', '--basis', 'Astra Max'))
+  assert.equal(switched.assignment.thinking, 'max')
+  const self = mate()
+  denied(await wire(fm, 'assignment.refresh', { trackId, expectedGeneration: 3 }), 'FORBIDDEN')
+  const fresh = ok(await wire(self, 'assignment.refresh', { trackId, expectedGeneration: 3 }))
+  assert.equal(fresh.assignment.generation, 4)
+  assert.equal((await view()).now[0].assignment.thinking, 'max')
+  assert.equal(port.panes.length, 1)
+  assert.notEqual(port.tabs.at(-1).env.ANCHOR_SESSION_FILE, port.tabs.at(-2).env.ANCHOR_SESSION_FILE)
+  const other = 'cli-max'
+  ok(await wire(fm, 'track.open', { ...track, trackId: other }))
+  const cliLaunch = ok(await cmd('dispatch', other, '--preset', 'gpt-astra', '--thinking', 'max'))
+  assert.equal(cliLaunch.assignment.thinking, 'max')
+  assert.equal(port.tabs.at(-1).argv.at(-1), 'max')
+})
+
+test('interactive opt-in is independent from headless SDK networking; explicit off and offline always win', () => {
+  const live = { ANCHOR_LIVE: '1' } // pure policy input; no env mutation or live process
+  assert.equal(interactiveEnabled(cfg, live), true)
+  assert.equal(interactiveEnabled({ ...cfg, allowModelNetwork: false }, live), false)
+  assert.equal(interactiveEnabled({ ...cfg, surface: { terminal: 'none' } }, live), false)
+  assert.equal(interactiveEnabled(cfg, { ...live, PI_OFFLINE: '1' }), false)
+  assert.equal(interactiveEnabled(cfg, { ANCHOR_LIVE: '0' }), false)
+})
+
+test('interactive phase boundary rotates only for new idle work, fences busy/disabled, retains cleanup failure for explicit retry', async t => {
+  const { port, view, tool, wire, fm, mate, tell } = await lab(t)
+  await tool('dispatch', { trackId })
+  const first = mate()
+  const ids = ok(await wire(first, 'mailbox.pull')).queue.map(i => i.id)
+  ok(await wire(first, 'mailbox.ack', { items: ids }))
+  ok(await wire(first, 'phase.close', { trackId, summary: 'phase', review: { _tag: 'None' }, evidence: 'tests', cleanup: 'ok' }))
+  assert.equal(port.tabs.length, 1)
+  port.agents[0].agent_status = 'working'
+  ok(await tell()); await delay(60)
+  assert.equal(port.prompts.length, 1)
+  denied(await wire(fm, 'assignment.handover', { mode: 'managed', trackId, expectedGeneration: 1, preset: 'neon', takeoverBasis: 'manual' }), 'MANAGED_BUSY')
+  port.agents[0].agent_status = 'idle'
+  ok(await tell())
+  await until(() => port.prompts.length === 2)
+  assert.equal(port.tabs.length, 2)
+  assert.equal(existsSync(first.file), false)
+  assert.equal((await view()).now[0].generation, 2)
+  const queue = ok(await wire(mate(), 'mailbox.pull')).queue
+  assert.deepEqual(queue.map(i => i._tag).sort(), ['Brief', 'Tell', 'Tell'])
+  ok(await wire(mate(), 'mailbox.ack', { items: queue.map(i => i.id) }))
+  saveGlobalConfig({ ...cfg, surface: { terminal: 'none' } })
+  const calls = port.calls.length
+  denied(await wire(fm, 'assignment.suspend', { trackId, expectedGeneration: 2 }), 'PRESENCE_UNKNOWN')
+  assert.equal(port.calls.length, calls)
+  saveGlobalConfig(cfg)
+  const file = mate().file
+  port.failClose = true
+  const retired = ok(await wire(fm, 'track.retire', { trackId, reason: 'finished', review: { _tag: 'None' }, remaining: { _tag: 'NoneRemaining' } }))
+  assert.equal(retired.followUp.status, 'repair')
+  const [{ resourceId }] = (await view()).cleanup
+  assert.equal(existsSync(file), true)
+  port.failClose = false
+  ok(await wire(fm, 'assignment.cleanup', { trackId, resourceId }))
+  assert.equal((await view()).cleanup.length, 0)
+  assert.equal(existsSync(file), false)
+  assert.equal(port.panes.length, 0)
+})
+
+test('registered AGY after graceful restart resumes only the saved conversation, never replays an unconfirmed batch', async t => {
+  const { port, view, tool, wire, mate, operator, restart } = await lab(t)
+  await tool('dispatch', { trackId })
+  ok(await wire(mate(), 'session.set', { trackId, conversation: 'real-conversation' }))
+  await restart()
+  assert.equal((await view()).now[0].connection, 'rebind-required')
+  ok(await wire(operator, 'assignment.resume', resume))
+  assert.deepEqual(port.tabs.at(-1).argv.slice(-2), ['--conversation', 'real-conversation'])
+  assert.equal(port.prompts.length, 1)
+  assert.equal((await view()).deliveries[0].reconcile, true)
+})
+
 test('managed loss and restart: no silent wake, no old live terminal duplication; missing handle fails closed', async t => {
   const { port, view, tool, operator, restart, wire, tell } = await lab(t)
   await tool('dispatch', { trackId })
@@ -182,6 +301,15 @@ test('real CLI and daemon: manual start, hot reload, disabled surface and disabl
     assert.equal(ok(await cli('view')).now[0].assignment, null)
     assert.match((await cli('--track', 'sample', '--host', 'agy', '--effort', 'xhigh', '--conversation', 'conv', '--dry-run')).message, /conv/)
   } finally { process.kill(pid, 'SIGTERM'); await delay(200) }
+})
+
+test('nonzero local Pi launch is not success', async t => {
+  const r = rig(t)
+  await r.setup()
+  process.env.ANCHOR_RUNTIME = r.runtime
+  process.env.ANCHOR_CONFIG_DIR = join(r.base, 'config')
+  t.after(() => { delete process.env.ANCHOR_RUNTIME; delete process.env.ANCHOR_CONFIG_DIR })
+  await assert.rejects(openStation({ workspace: r.root, runLocal: () => ({ status: 1 }) }), /Pi Firstmate failed/)
 })
 
 test('background job survives SIGKILL of actual parent: Bash grammar, complete log from byte zero, one unprivileged Notice', async t => {

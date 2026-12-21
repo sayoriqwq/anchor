@@ -43,7 +43,7 @@ function inspect(root, file, source) {
     if (!target.startsWith('.') || !target.endsWith('.js')) fail(target)
     const path = relative(resolve(root), resolve(root, dirname(file), target))
     if (['pi', 'managed'].includes(layer) && /^client\/(wire|tools|message|view)\.js$/.test(path)) return
-    if (layer === 'pi' && /^surface\/(config|herdr|overlay|branch|background)\.js$/.test(path)) return
+    if (layer === 'pi' && /^surface\/(config|herdr|overlay|branch|discussion|background)\.js$/.test(path)) return
     if (/^client\/cli\.(ts|js)$/.test(file) && path.startsWith('surface/')) return
     if (layer === 'managed' && path === 'core/transport.js' && typeOnly) return
     if (layer === 'client' && (path === 'client/cli.js' || (path === 'client/start.js' && !/^client\/cli\./.test(file)))) fail(target)

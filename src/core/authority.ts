@@ -29,6 +29,10 @@ export function current(db: Store, id: TrackId): Track {
   check(t && !t.retired, 'NO_ACTIVE_TRACK')
   return t
 }
+export function preferences(s: Scope) {
+  const { nudge, returns } = s.config
+  return s.db.get('baseline', 'root')?.preferences ?? { nudge, returns }
+}
 export const contactWindow = 60_000
 export function activeLease(s: Scope, lease: Row<'leases'> | undefined): lease is Row<'leases'> {
   return !!lease && !lease.released && lease.daemonId === s.daemonId && s.now - lease.lastSeen <= contactWindow
@@ -75,6 +79,7 @@ export function record(s: Scope, trackId: TrackId, from: Source, fact: Fact): Ev
 }
 export function presence(s: Scope, b?: Contact) {
   const stale = !b || b.daemonId !== s.daemonId || s.now - b.lastSeen > contactWindow || ('released' in b && b.released)
-  return { state: stale ? 'unknown' : 'suspended' in b && b.suspended ? 'suspended' : b.state,
+  // A current-daemon suspension does not age out like a heartbeat. A previous daemon is never live evidence.
+  return { state: b?.daemonId === s.daemonId && 'suspended' in b && b.suspended ? 'suspended' : stale ? 'unknown' : b.state,
     lastSeen: b?.lastSeen ?? null, observedAt: s.now }
 }

@@ -101,10 +101,10 @@ export function configured(runtime: string) {
     const preset = request.preset ?? defaultMate
     const p = preset && presets.get(preset)
     check(p, 'PRESET_REQUIRED')
-    check((!request.host || request.host === p.host) && (!request.model || request.model === p.model) &&
-      (!request.thinking || request.thinking === p.thinking), 'PRESET_CONFLICT')
+    check((!request.host || request.host === p.host) && (!request.model || request.model === p.model), 'PRESET_CONFLICT')
+    const level = request.thinking ? parseThinking(request.thinking) : p.thinking
     check(!request.effort && request.launchMode !== 'interactive', 'PRESET_CONFLICT')
-    return { host: p.host, model: p.model, preset: p.name, ...(p.thinking && { thinking: p.thinking }),
+    return { host: p.host, model: p.model, preset: p.name, ...(level && { thinking: level }),
       ...(request.launchMode && { launchMode: request.launchMode }) }
   }
   return (cwd: string, socketPath: string): Managed => ({

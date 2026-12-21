@@ -59,7 +59,8 @@ export async function runAutoBackground(input: AutoBackgroundInput): Promise<Bac
           resolve({ status: 'completed', exitCode: receipt.exitCode, signal: receipt.signal, output: receipt.tail, durationMs: receipt.durationMs })
           handled = true
         } else if (isActive()) { onActiveExit(receipt); handled = true }
-      } finally { if (child.connected) child.send(handled ? 'handled' : 'notice', () => {}) }
+      } catch { /* A disposed UI must not suppress the independent fallback receipt. */ }
+      finally { if (child.connected) child.send(handled ? 'handled' : 'notice', () => {}) }
     })
     child.send({ ...fields, jobId, logPath } satisfies Job, error => { if (error) reject(error) })
   })

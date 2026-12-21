@@ -24,7 +24,7 @@ const toFault = (e: unknown) => e instanceof Fault ? e : fault('HOST_FAILURE', r
 export function lifecycle(c: Write) {
   switch (c.verb) {
     case 'assignment.confirm': return c.echo.trackId
-    case 'assignment.attach': case 'assignment.dispatch': case 'assignment.handover': case 'assignment.revoke':
+    case 'assignment.refresh': case 'assignment.attach': case 'assignment.dispatch': case 'assignment.handover': case 'assignment.revoke':
     case 'assignment.cleanup': case 'assignment.suspend': case 'assignment.resume': case 'track.retire': return c.trackId
     default: return undefined
   }
@@ -98,9 +98,9 @@ export class Fleet {
   #session(b?: Binding) { return b?.resourceId && !b.suspended ? this.#sessions.get(b.resourceId) : undefined }
   #idle(b?: Binding, takeover = false) {
     if (!b?.resourceId || b.suspended || b.daemonId !== this.#scope().daemonId) return
-    const state = this.#session(b)?.observe().state
-    check(state !== 'busy', 'MANAGED_BUSY')
-    check(state === 'idle' || (takeover && state === 'unknown'), 'PRESENCE_UNKNOWN')
+    const observed = this.#session(b)?.observe()
+    check(observed?.state !== 'busy', 'MANAGED_BUSY')
+    check(observed?.state === 'idle' || (observed?.state === 'unknown' && (observed.missing || (takeover && !b.terminal))), 'PRESENCE_UNKNOWN')
   }
   #target(b: Binding): [CoreScope, Active] {
     const s = this.#scope({ caller: b.claim, generation: b.generation })
@@ -111,7 +111,7 @@ export class Fleet {
   #notice(id: TrackId, code: string, cause: unknown) {
     const s = this.#scope()
     const generation = this.#binding(id)?.generation ?? 0
-    const noticeId = `managed:${generation}:${code}:${createHash('sha256').update(id).digest('hex')}`
+    const noticeId = `managed:${generation}:${code}:${createHash('sha256').update(`${id}/${this.#binding(id)?.resourceId}`).digest('hex')}`
     if (s.db.get('alerts', noticeId)) return
     this.#db.transaction(() => s.db.put('alerts', noticeId, { id: s.id(), at: s.now, source: 'Notice',
       authority: 'Context-Only', acknowledged: false, notice: { noticeId, workspace: s.config.workspace, trackId: id,
@@ -158,7 +158,7 @@ export class Fleet {
   }
   async #abandon(prepared: Ready & { session: Session }) {
     const { intent, session } = prepared
-    try { await session.release() }
+    try { await (session.abandon ? session.abandon() : session.release()) }
     catch (e) {
       const { resourceId, generation, trackId, daemonId } = intent
       this.#sessions.set(resourceId, session)
@@ -174,7 +174,7 @@ export class Fleet {
       const s = this.#scope(auth)
       const { actor, prior } = preflight(s, call, intent)
       if (prior) return prior.result
-      if (c.verb !== 'assignment.confirm') supervisor(actor)
+      if (c.verb !== 'assignment.confirm' && c.verb !== 'assignment.refresh') supervisor(actor)
       const old = this.#binding(id)
       const takeover = c.verb === 'assignment.confirm' ? !!this.#db.get('offers', id)?.basis : c.verb === 'assignment.handover'
       if (starts(c)) {
@@ -195,7 +195,7 @@ export class Fleet {
       let result
       let follow: Follow | undefined
       try {
-        if (prepared) await this.#session(old)?.refresh?.()
+        if (prepared) await Promise.all([this.#session(old)?.refresh?.(), prepared.session.refresh?.()])
         if (changing) this.#idle(old, takeover)
         if (prepared) check(prepared.session.observe().state === 'idle', 'NOT_READY')
         result = this.#db.transaction(() => {
@@ -263,7 +263,7 @@ export class Fleet {
     const prepared = await this.#prepare(c, this.#scope())
     let release
     try {
-      await this.#session(b)?.refresh?.()
+      await Promise.all([this.#session(b)?.refresh?.(), prepared.session.refresh?.()])
       this.#idle(b)
       check(prepared.session.observe().state === 'idle', 'NOT_READY')
       release = this.#db.transaction(() => {
@@ -315,7 +315,8 @@ export class Fleet {
     }
     if (observation.state === 'unknown') {
       this.#notice(id, 'contact-lost', observation.reason)
-      throw fault('PRESENCE_UNKNOWN', observation.reason)
+      if (!lazy) throw fault('PRESENCE_UNKNOWN', observation.reason)
+      return
     }
     if (lazy && b.rotate && observation.state === 'idle' && this.#hasWork(b)) return this.#rotate(b)
     const who = { _tag: 'Mate', trackId: id } as const

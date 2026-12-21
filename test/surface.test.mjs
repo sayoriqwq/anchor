@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
@@ -12,7 +13,8 @@ import {
   resolveRolePreset, resolveWorkspaceAddress, saveGlobalConfig,
 } from '../dist/surface/config.js'
 import { createHerdrSurface } from '../dist/surface/herdr.js'
-import { createAnchorOverlay } from '../dist/surface/overlay.js'
+import { createAnchorOverlay, navigateStation } from '../dist/surface/overlay.js'
+import { crewBadge } from '../dist/pi/crew.js'
 import { configured } from '../dist/managed/pi.js'
 import { ok, rig } from './rig.mjs'
 import { terminal } from './terminal.mjs'
@@ -165,6 +167,48 @@ test('interactive TUI overlay: Inbox/Now ordering, keyboard navigation, refresh 
   overlay.handleInput('\x1b')
   assert.equal(closed, true)
   assert.ok(renders >= 5)
+})
+
+test('Pi TUI cell widths for CJK and emoji, badge counts, Enter navigates one verified tab or gives a relay', async () => {
+  const { visibleWidth } = createRequire(import.meta.resolve('@earendil-works/pi-coding-agent'))('@earendil-works/pi-tui')
+  const port = terminal()
+  const track = { trackId: 'demo', title: '中文宽字符：工作区 🍁 👩‍💻 é 恢复与交棒'.repeat(6), status: 'active', lifetime: 'standing',
+    resource: 'r1', connection: 'bound', assignment: { generation: 3, mode: 'managed', host: 'pi', launchMode: 'interactive' },
+    presence: { state: 'idle' }, progress: { report: { coverage: [{ scope: 'Outside', subject: '未授权部署', done: false }] } } }
+  const view = { workspace: 'w', daemonId: 'd', role: 'firstmate', degraded: null, station: { _tag: 'Firstmate' },
+    lease: null, inbox: [], now: [track], cleanup: [], deliveries: [] }
+  const read = async () => view
+  const ctx = { ui: { theme: { fg: (color, text) => `${color}:${text}` } } }
+  assert.equal(crewBadge(ctx, view), 'accent:◎ crew · error:1 alert')
+  const name = 'demo / mate'
+  const argv = ['--session', '/tmp/文 档 (x) `a`\n2) "$f"']
+  const tab = await port.surface.openTab({ workspaceLabel: 'demo', tabLabel: name, display: name, resource: 'r1',
+    command: ['pi', ...argv], cwd: '/tmp/space here' })
+  assert.deepEqual(port.tabs[0].argv, argv)
+  assert.equal(port.calls.some(a => a[1] === 'focus'), false)
+  const overlay = createAnchorOverlay({ initialView: view, requestRender() {}, onClose() {},
+    onSelectTrack: id => navigateStation(id, read, port.surface) })
+  assert.match(overlay.render(80).join('\n'), /Outside.*未授权部署/)
+  overlay.handleInput('\t')
+  for (const width of [3, 4, 17, 39, 79, 80, 81, 120]) {
+    for (const line of overlay.render(width)) assert.equal(visibleWidth(line), width, line)
+  }
+  overlay.handleInput('\r'); overlay.handleInput('\r'); await delay(15)
+  assert.deepEqual(port.calls.filter(a => a[1] === 'focus'), [['tab', 'focus', tab.tabId]])
+  track.presence.state = 'suspended'
+  let resumes = 0
+  await navigateStation('demo', read, port.surface, async g => { assert.equal(g, 3); resumes++; track.presence.state = 'idle' })
+  assert.equal(resumes, 1)
+  track.resource = 'stale'
+  assert.match(await navigateStation('demo', read, port.surface), /no verified tab/)
+  track.assignment.mode = 'companion'
+  assert.match(await navigateStation('demo', read, port.surface), /anchor mailbox pull/)
+  port.agents.push({ ...port.agents[0] })
+  assert.equal(await port.surface.inspect(tab), 'unknown')
+  await assert.rejects(port.surface.release(tab), /UNOWNED_HANDLE/)
+  port.agents.pop(); port.agents[0].name = 'replacement'
+  await assert.rejects(port.surface.release(tab), /UNOWNED_HANDLE/)
+  assert.equal(port.panes.length, 1)
 })
 
 test('zero-model /branch: forks real Pi JSONL, cleans temp copy on cancel, never mutates ledger', async () => {

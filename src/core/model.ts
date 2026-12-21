@@ -59,7 +59,7 @@ export type Source = typeof Source.Type
 export const Audit = S.Struct({ ...track, id: EventId, version: S.Literal('1.0.0'), at: Nat, source: Source, fact: Fact })
 export type Audit = typeof Audit.Type
 
-const Offer = S.Struct({ ...host, echo: Echo, claim: Fingerprint, generation: Nat, issuer: Fingerprint, basis: opt(Text) })
+const Offer = S.Struct({ ...host, echo: Echo, claim: Fingerprint, generation: Nat, issuer: Fingerprint, basis: opt(Text), branch: opt(S.Struct({ title: Text, session: Id })) })
 export type Offer = typeof Offer.Type
 const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { ...track, offerId: Id }), tag('Companion', track), tag('Managed', track)])
 const contact = { daemonId: Id, claim: Fingerprint, generation: Generation, lastSeen: Nat, seq: Nat,
@@ -69,7 +69,7 @@ const Binding = S.Struct({ ...contact, ...track, resumeHandle: Text, resumeFrom:
   resourceId: opt(Id), rotate: opt(Text), suspended: opt(S.Boolean) })
 export type Contact = typeof Binding.Type | typeof Lease.Type
 const Alert = S.Struct({ id: Id, notice: Notice, source: S.Literal('Notice'), authority: S.Literal('Context-Only'), at: Nat, acknowledged: S.Boolean })
-const Baseline = S.Struct({ generation: Generation, keys: S.Array(Id) })
+const Baseline = S.Struct({ generation: Nat, keys: S.Array(Id), preferences: opt(S.Struct({ nudge: Nudge, returns: Target })) })
 const Confirmation = S.Struct({ station: Station, generation: Generation, at: Nat })
 const Batch = S.Struct({ ...Confirmation.fields, batchId: Id, daemonId: Id, resourceId: opt(Id), mode: Delivery, items: S.NonEmptyArray(Id),
   status: S.Literals(['sending', 'accepted', 'rejected', 'unknown', 'confirmed', 'retry']), reason: opt(Text) })

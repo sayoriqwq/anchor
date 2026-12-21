@@ -6,6 +6,10 @@ type Obj = Record<string, unknown>
 const asObj = (x: unknown): Obj | undefined => (x && typeof x === 'object' && !Array.isArray(x) ? x as Obj : undefined)
 const str = (x: unknown, fallback = '?') => (typeof x === 'string' && x.length > 0 ? x : fallback)
 
+export function coverageLines(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.map(asObj).sort((a,b) => Number(b?.scope === 'Outside') - Number(a?.scope === 'Outside'))
+    .map(c => `${str(c?.scope)} · ${c?.done ? 'done' : 'open'} · ${str(c?.subject)}`) : []
+}
 export function formatViewLines(raw: unknown): string[] {
   const view = parseView(raw)
   const lines: string[] = []
@@ -31,6 +35,7 @@ export function formatViewLines(raw: unknown): string[] {
         lines.push(`  [${level}] Pending ${str(detail?.trackId)} (${str(detail?.pendingId)}): ${str(q?.message)}`)
       } else if (kind === 'Return') {
         lines.push(`  [${level}] Return ${str(detail?.trackId)} (${str(detail?.returnId)}): ${str(detail?.message)}`)
+        lines.push(...coverageLines(e?.coverage).map(c => `    ${c}`))
       } else if (kind === 'Notice') {
         const n = asObj(detail?.notice)
         lines.push(`  [${level}] Notice ${str(n?.kind)} (${str(n?.noticeId)}): ${str(n?.summary)} · ${str(n?.evidence)}`)
@@ -57,6 +62,7 @@ export function formatViewLines(raw: unknown): string[] {
         t.awaitingConfirmation ? 'awaiting-confirm' : '',
       ].filter(Boolean).join(', ')
       lines.push(`  [${str(t.status)}/${str(t.lifetime)}] ${str(t.trackId)} — ${str(t.title)} · ${assign} · ${str(p?.state)} · ${str(t.connection)}${extras ? ` · ${extras}` : ''}`)
+      lines.push(...coverageLines(prog?.coverage).map(c => `    ${c}`))
       if (prog?.message) lines.push(`    latest: ${str(prog.message)}${prog.next ? ` → ${str(prog.next)}` : ''}`)
     }
   }

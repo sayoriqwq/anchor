@@ -24,6 +24,8 @@ function daemonEnv(runtime: string): Record<string, string> {
   const live = process.env.ANCHOR_LIVE ?? (process.env.ANCHOR_RUNTIME ? '0' : '1')
   if (live !== '1' || process.env.PI_OFFLINE === '1') return { ...base, PI_OFFLINE: '1' }
   base.ANCHOR_LIVE = '1'
+  // A configured interactive terminal uses its own login. Provider secrets are not an implicit daemon grant.
+  if (process.env.ANCHOR_LIVE !== '1') return base
   for (const key of LIVE_ENV_ALLOWLIST) {
     const val = process.env[key]
     if (val) base[key] = val

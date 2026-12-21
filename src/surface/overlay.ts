@@ -1,6 +1,8 @@
 // North@3581870 projects/anchor/surface.md#view — interactive zero-model Inbox/Now overlay (Pi & standalone CLI).
 import { stripVTControlCharacters } from 'node:util'
 import { decode, ViewSummary } from '../wire/schema.js'
+import { coverageLines } from '../client/view.js'
+import type { HerdrSurface } from './herdr.js'
 
 const parseView = decode(ViewSummary)
 type Obj = Record<string, unknown>
@@ -39,13 +41,47 @@ export interface AnchorOverlayHandle {
 
 const plainTheme: OverlayTheme = { fg: (_c, t) => t, bold: t => t }
 
-function fit(text: string, width: number): string {
-  const clean = stripVTControlCharacters(text).replace(/\s+/g, ' ')
-  if (width <= 0) return ''
-  if (clean.length <= width) return clean.padEnd(width, ' ')
-  return width <= 1 ? clean.slice(0, width) : `${clean.slice(0, width - 1)}…`
+const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+function cells(g: string) {
+  if (/^[\p{Mark}\p{Control}\p{Default_Ignorable_Code_Point}]+$/u.test(g)) return 0
+  return /[\p{Emoji_Presentation}\uFE0F\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]/u.test(g) ? 2 : 1
 }
-function extractRows(rawView: unknown): { header: string; degraded?: string; inbox: OverlayRow[]; now: OverlayRow[] } {
+function fit(text: string, width: number): string {
+  if (width <= 0) return ''
+  const clean = stripVTControlCharacters(text).replace(/\s+/g, ' ').replace(/\p{Control}/gu, '')
+  let room = width
+  const out: string[] = []
+  for (const { segment } of segments.segment(clean)) {
+    const size = cells(segment)
+    if (room < size) {
+      if (!room) room += cells(out.pop()!)
+      out.push('…'); room--; break
+    }
+    if (size) out.push(segment)
+    room -= size
+  }
+  return out.join('') + ' '.repeat(room)
+}
+// Navigation is a user gesture, not approval. Only an exact, suspended managed session can be resumed here.
+export async function navigateStation(id: string, read: () => Promise<unknown>, surface: HerdrSurface,
+  resume?: (generation: number) => Promise<void>) {
+  const lookup = async () => parseView(await read()).now.map(asObj).find(t => t?.trackId === id)
+  let t = await lookup()
+  const a = asObj(t?.assignment)
+  if (!a) return `${id}: no assignment`
+  if (a.mode === 'companion') return `${id}: in the bound ${str(a.host)} session run anchor mailbox pull`
+  if (a.launchMode !== 'interactive') return `${id}: headless · anchor view --pretty`
+  if (!surface.enabled) return `${id}: Herdr disabled · anchor view --pretty`
+  if (t?.connection !== 'bound') return `${id}: reconcile the previous terminal before explicit resume`
+  if (asObj(t.presence)?.state === 'suspended') {
+    if (!resume) return `anchor resume ${id} --expected-gen ${String(a.generation)}`
+    await resume(Number(a.generation))
+    t = await lookup()
+  }
+  if (typeof t?.resource === 'string' && await surface.focusStation(`${id} / mate`, t.resource)) return undefined
+  return `${id}: no verified tab; check presence and delivery before resuming`
+}
+export function extractRows(rawView: unknown): { header: string; degraded?: string; inbox: OverlayRow[]; now: OverlayRow[] } {
   const view = parseView(rawView)
   const lease = asObj(view.lease)
   const leasePres = asObj(lease?.presence)
@@ -91,6 +127,7 @@ function extractRows(rawView: unknown): { header: string; degraded?: string; inb
           `Track: ${trackId} · Return: ${str(d?.returnId)}`,
           `Summary: ${str(d?.message)}`,
           `Report: ${str(d?.reportEventId)}`,
+          ...coverageLines(e?.coverage),
         ],
       })
     } else if (kind === 'Notice') {
@@ -126,6 +163,12 @@ function extractRows(rawView: unknown): { header: string; degraded?: string; inb
       ],
     })
   }
+  for (const item of view.cleanup) {
+    const c = asObj(item)
+    const trackId = str(c?.trackId)
+    inbox.push({ id: str(c?.resourceId), trackId, tag: 'Cleanup', summary: `${trackId}: ${str(c?.reason)}`,
+      meta: 'retained resource', details: [`Inspect owned resource ${str(c?.resourceId)} before cleanup.`, str(c?.reason)] })
+  }
   const statusOrder: Record<string, number> = { active: 0, done: 1, parked: 2 }
   const nowSorted = [...view.now].sort((x, y) => {
     const sx = str(asObj(x)?.status)
@@ -143,7 +186,7 @@ function extractRows(rawView: unknown): { header: string; degraded?: string; inb
     const assign = a ? `${str(a.mode)}/${str(a.host)} g${String(a.generation ?? '?')}` : 'unassigned'
     const waiting = Array.isArray(t.waiting) ? t.waiting.length : 0
     const review = Array.isArray(t.review) ? t.review.length : 0
-    if (a?.mode === 'managed' && (str(p?.state) === 'unhealthy' || str(t.connection) === 'degraded')) {
+    if (a?.mode === 'managed' && (['unhealthy', 'unknown'].includes(str(p?.state)) || ['degraded', 'rebind-required'].includes(str(t.connection)))) {
       inbox.push({
         id: `anomaly:${trackId}`,
         trackId,
@@ -157,6 +200,11 @@ function extractRows(rawView: unknown): { header: string; degraded?: string; inb
         ],
       })
     }
+    const outside = coverageLines(prog?.coverage).filter(c => c.startsWith('Outside · '))
+    if (outside.length && (asObj(t.progress)?.used !== true || review > 0)) {
+      inbox.push({ id: `outside:${trackId}`, trackId, tag: 'Outside', summary: `${trackId}: ${outside[0]}`,
+        meta: 'review scope', details: outside })
+    }
     now.push({
       id: trackId,
       trackId,
@@ -169,6 +217,7 @@ function extractRows(rawView: unknown): { header: string; degraded?: string; inb
         `Assignment: ${assign} · Connection: ${str(t.connection)} · Presence: ${str(p?.state, '?')}`,
         `Waiting: ${waiting} · Review: ${review}${t.awaitingConfirmation ? ' · awaiting companion confirmation' : ''}`,
         ...(prog?.message ? [`Latest report: ${str(prog.message)}`] : []),
+        ...coverageLines(prog?.coverage),
         ...(prog?.next ? [`Next: ${str(prog.next)}`] : []),
       ],
     })
@@ -184,6 +233,7 @@ export function createAnchorOverlay(options: AnchorOverlayOptions): AnchorOverla
   let tab: OverlayTab = model.inbox.length > 0 ? 'inbox' : 'now'
   let cursor = 0
   let banner = ''
+  let navigating = false
   const rows = () => (tab === 'inbox' ? model.inbox : model.now)
   const clamp = () => {
     const len = rows().length
@@ -223,17 +273,19 @@ export function createAnchorOverlay(options: AnchorOverlayOptions): AnchorOverla
       return
     }
     if (data === 'r') { triggerRefresh(); return }
-    if (data === '\r' || data === '\n') {
+    if (data === '\r' || data === '\n' || data === '\x1b[13u') {
       const selected = rows()[cursor]
-      if (!selected?.trackId || !options.onSelectTrack) return
+      if (!selected?.trackId || !options.onSelectTrack || navigating) return
+      navigating = true
       void Promise.resolve(options.onSelectTrack(selected.trackId)).then(
         msg => { if (msg) { banner = msg; options.requestRender() } },
         err => { banner = String(err); options.requestRender() },
-      )
+      ).finally(() => { navigating = false })
     }
   }
   function render(width: number): string[] {
-    const inner = Math.max(32, width - 4)
+    if (width < 4) return [fit('…', width)]
+    const inner = width - 4
     const rule = '─'.repeat(inner + 2)
     const box = (text: string) => `│ ${fit(text, inner)} │`
     const inboxTab = `[Inbox (${model.inbox.length})]`
@@ -246,7 +298,7 @@ export function createAnchorOverlay(options: AnchorOverlayOptions): AnchorOverla
       `┌${rule}┐`,
       `│ ${theme.bold(fit(options.title ?? model.header, inner))} │`,
       ...(model.degraded ? [box(`DEGRADED: ${model.degraded}`)] : []),
-      `│ ${tabBar}${' '.repeat(Math.max(0, inner - stripVTControlCharacters(tabBar).length))} │`,
+      inner < stripVTControlCharacters(tabBar).length ? box(tabBar) : `│ ${tabBar}${' '.repeat(inner - stripVTControlCharacters(tabBar).length)} │`,
       `├${rule}┤`,
     ]
     if (!list.length) {
@@ -270,7 +322,7 @@ export function createAnchorOverlay(options: AnchorOverlayOptions): AnchorOverla
       lines.push(box('Select an item to inspect details.'))
     }
     lines.push(`├${rule}┤`)
-    const footer = banner || 'Tab: switch  ↑/↓: select  Enter: focus  r: refresh  Esc/q: close'
+    const footer = banner || `Tab: switch  ↑/↓: select  ${options.onSelectTrack ? 'Enter: focus  ' : ''}r: refresh  Esc/q: close`
     lines.push(box(footer))
     lines.push(`└${rule}┘`)
     return lines
@@ -313,7 +365,7 @@ export function runStandaloneOverlay(options: {
     })
     function draw() {
       if (finished) return
-      const width = Math.min(110, Math.max(50, out.columns || 88))
+      const width = Math.min(110, Math.max(1, out.columns || 88))
       out.write('\x1b[2J\x1b[H' + overlay.render(width).join('\n') + '\n')
     }
     const onData = (buf: Buffer) => overlay.handleInput(buf.toString('utf8'))

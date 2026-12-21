@@ -7,14 +7,20 @@ import type { Launch, Profile, Session } from './transport.js'
 
 const parseFingerprint = decode(Fingerprint)
 const parseText = decode(Text)
-export type Start = Extract<Write, { verb: 'assignment.dispatch' | 'assignment.resume' } | { mode: 'managed' }>
+export type Start = Extract<Write, { verb: 'assignment.dispatch' | 'assignment.resume' | 'assignment.refresh' } | { mode: 'managed' }>
 export function starts(c: Write): c is Start {
-  return c.verb === 'assignment.dispatch' || c.verb === 'assignment.resume' || (c.verb === 'assignment.handover' && 'mode' in c)
+  return c.verb === 'assignment.refresh' || c.verb === 'assignment.dispatch' || c.verb === 'assignment.resume' || (c.verb === 'assignment.handover' && 'mode' in c)
 }
 export function plan(s: Scope, c: Start): Partial<Profile> {
   const t = current(s.db, c.trackId)
   const existing = s.db.get('assignments', t.trackId)
   check(t.generation === (c.expectedGeneration ?? 0), 'STALE_BINDING')
+  if (c.verb === 'assignment.refresh') {
+    const b = s.db.get('bindings', c.trackId)
+    check(existing?.mode === 'managed' && b?.terminal && b.claim === s.caller && b.daemonId === s.daemonId, 'FORBIDDEN')
+    const { mode: _, trackId: __, generation: ___, ...profile } = existing
+    return profile
+  }
   if (c.verb === 'assignment.resume') {
     const previous = s.db.get('bindings', t.trackId)
     check(existing?.mode === 'managed' && previous && previous.generation === t.generation, 'NO_RESUMABLE_ASSIGNMENT')
@@ -26,12 +32,17 @@ export function plan(s: Scope, c: Start): Partial<Profile> {
     return profile
   }
   check(c.verb === 'assignment.dispatch' ? !existing : !!existing, 'ASSIGNMENT_CONFLICT')
+  if (c.conversation) {
+    const handle = `agy:${c.conversation}`
+    check(!s.db.all('bindings').some(b => b.resumeHandle === handle) &&
+      !s.db.all('residuals').some(r => r.resumeHandle === handle), 'HANDLE_IN_USE')
+  }
   const { model, host, thinking, preset, launchMode, effort } = c
   return { ...(launchMode && { launchMode }), ...(effort && { effort }), ...(model && { model }), ...(host && { host }), ...(preset && { preset }), ...(thinking && { thinking }) }
 }
 export function launch(s: Scope, c: Start, profile: Profile): Launch {
   const base = { resourceId: s.id(), workspace: s.config.workspace, trackId: c.trackId, generation: c.expectedGeneration ?? 0,
-    daemonId: s.daemonId, profile, title: current(s.db, c.trackId).title, ...(c.conversation && { conversation: c.conversation }) }
+    daemonId: s.daemonId, profile, title: current(s.db, c.trackId).title, ...('conversation' in c && { conversation: c.conversation }) }
   if (c.verb === 'assignment.resume') {
     const b = s.db.get('bindings', c.trackId)
     check(b, 'NO_RESUMABLE_ASSIGNMENT')
@@ -71,14 +82,14 @@ export function install(s: Scope, c: Start, by: Source, { intent, evidence: e }:
   db.put('assignments', trackId, assignment)
   db.remove('offers', trackId)
   const eventId = record(s, trackId, by, c.verb === 'assignment.dispatch' ? { _tag: 'Dispatched', assignment }
-    : { _tag: 'HandedOver', assignment, basis: c.takeoverBasis })
+    : { _tag: 'HandedOver', assignment, basis: c.verb === 'assignment.refresh' ? 'Self-requested fresh context' : c.takeoverBasis })
   const briefId = s.id()
   const approvalIds = approvals(s, trackId, generation).filter(g => g.status === 'check-scope').map(g => g.approval.approvalId)
   db.put('mailbox', briefId, { _tag: 'Brief', id: briefId, at: s.now, mode: 'queue', trackId, generation, title: t.title, approvalIds })
   return { assignment, eventId, briefId }
 }
 export function start(s: Scope, a: Actor, c: Start, ready?: Ready) {
-  check(a.role === 'firstmate' || a.role === 'operator', 'FORBIDDEN')
+  check(c.verb === 'assignment.refresh' ? a.role === 'mate' : a.role === 'firstmate' || a.role === 'operator', 'FORBIDDEN')
   check(ready, 'MANAGED_UNAVAILABLE')
   return install(s, c, source(a), ready)
 }

@@ -1,6 +1,6 @@
 // North@3581870 projects/anchor/wake.md — one pull projection; no business payloads copied into local mail.
 import { requireThat as check, type Admission, type Item, type Station, type TrackId } from '../wire/schema.js'
-import { activeLease, isActive, presence, station, type Active, type Actor, type Scope } from './authority.js'
+import { activeLease, isActive, preferences, presence, station, type Active, type Actor, type Scope } from './authority.js'
 import type { Pending, Row, Submission } from './model.js'
 
 export function approvals(s: Scope, trackId: TrackId, generation: number) {
@@ -125,8 +125,9 @@ export function nudge(s: Scope, generation: number, calibrate: boolean) {
   const known = new Set(last?.keys)
   const fresh = calibrate || last?.generation !== generation ? [] : all.filter(i => !known.has(i.id))
   if (fresh.length && fresh.every(i => s.now - i.at < 200)) return { batch: null, retryAfterMs: 200 }
-  s.db.put('baseline', 'root', { generation, keys: all.map(i => i.id) })
-  const notify = fresh.filter(i => s.config.nudge === 'on' || (s.config.nudge === 'urgent-only' && i.level === 'request'))
+  const prefs = preferences(s)
+  s.db.put('baseline', 'root', { generation, keys: all.map(i => i.id), preferences: prefs })
+  const notify = fresh.filter(i => prefs.nudge === 'on' || (prefs.nudge === 'urgent-only' && i.level === 'request'))
   return { batch: notify.length ? { level: notify.some(i => i.level === 'request') ? 'request' : 'done',
     keys: notify.map(i => i.id) } : null }
 }
@@ -169,5 +170,12 @@ export function view(s: Scope, actor: Actor) {
   return { workspace: s.config.workspace, daemonId: s.daemonId, degraded: db.degraded ?? null, deliveries, cleanup,
     lease: lease && !lease.released ? { holder: lease.holder, generation: lease.generation,
       reconnectRequired: !activeLease(s, lease), presence: presence(s, lease) } : null,
-    inbox: inbox(s), now, role: actor.role, station: isActive(actor) ? station(actor) : null }
+    inbox: inbox(s).map(item => {
+      if (item.kind !== 'Return') return item
+      const r = item.detail
+      const latest = db.get('progress', r.trackId)
+      const snapshot = latest?.version === r.reportEventId ? undefined : db.history(r.trackId).find(e => e.id === r.reportEventId)?.fact
+      const coverage = (snapshot?._tag === 'Reported' ? snapshot.report : latest?.version === r.reportEventId ? latest.report : undefined)?.coverage
+      return coverage ? { ...item, coverage } : item
+    }), now, role: actor.role, station: isActive(actor) ? station(actor) : null }
 }

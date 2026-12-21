@@ -1,8 +1,8 @@
 // North@3581870 projects/anchor/architecture.md#wire — identity, replay and changes share the transaction.
 import * as S from 'effect/Schema'
 import { decode, fault, requireThat as check, type Call, type Read, type Write } from '../wire/schema.js'
-import { authority, current, isActive, station, supervisor, type Actor, type Scope } from './authority.js'
-import { acquire, confirm, heartbeat, invite } from './assignment.js'
+import { authority, current, isActive, preferences, station, supervisor, type Actor, type Scope } from './authority.js'
+import { acquire, confirm, heartbeat, invite, inviteBranch } from './assignment.js'
 import { acknowledge, admitted, approvals, begin, blockers, nudge, pull, review, view } from './delivery.js'
 import { start, starts, suspend, type Ready } from './managed.js'
 import { govern, missingReport } from './governance.js'
@@ -25,6 +25,7 @@ export function query(s: Scope, c: Read): unknown {
   if (c.verb === 'view') return view(s, a)
   check(a.role !== 'observer', 'READ_ONLY')
   switch (c.verb) {
+    case 'workspace.get': return preferences(s)
     case 'session.get': {
       if (a.role === 'mate') check(a.contact.trackId === c.trackId, 'FORBIDDEN')
       const b = s.db.get('bindings', c.trackId)
@@ -72,11 +73,22 @@ function write(s: Scope, a: Actor, c: Write, ready?: Ready): unknown {
   const { db } = s
   if (starts(c)) return start(s, a, c, ready)
   switch (c.verb) {
+    case 'branch.invite': return inviteBranch(s, a, c)
+    case 'workspace.set': {
+      check(a.role === 'operator', 'USER_REQUIRED')
+      check(c.nudge || c.returns, 'INVALID_FIELDS')
+      const old = db.get('baseline', 'root') ?? { generation: 0, keys: [] }
+      const { verb: _, ...update } = c
+      const prefs = { ...preferences(s), ...update }
+      db.put('baseline', 'root', { ...old, preferences: prefs })
+      return prefs
+    }
     case 'session.set': {
       check(a.role === 'mate' && a.contact.trackId === c.trackId && a.host === 'agy' && a.contact.terminal, 'FORBIDDEN')
       const resumeHandle = `agy:${c.conversation}`
       check(a.contact.resumeHandle === `unregistered:${a.contact.resourceId}` || a.contact.resumeHandle === resumeHandle, 'SESSION_MISMATCH')
-      check(!db.all('bindings').some(b => b.trackId !== c.trackId && b.resumeHandle === resumeHandle), 'HANDLE_IN_USE')
+      check(!db.all('bindings').some(b => b.trackId !== c.trackId && b.resumeHandle === resumeHandle) &&
+        !db.all('residuals').some(r => r.resumeHandle === resumeHandle), 'HANDLE_IN_USE')
       db.put('bindings', c.trackId, { ...a.contact, resumeHandle })
       return { trackId: c.trackId, conversationId: c.conversation }
     }
@@ -152,7 +164,7 @@ function write(s: Scope, a: Actor, c: Write, ready?: Ready): unknown {
 function plane(c: Write) {
   switch (c.verb) {
     case 'assignment.handover': return 'mode' in c ? 'main' : 'local'
-    case 'session.set': case 'assignment.resume': case 'assignment.suspend': case 'assignment.cleanup':
+    case 'workspace.set': case 'branch.invite': case 'session.set': case 'assignment.resume': case 'assignment.suspend': case 'assignment.cleanup':
     case 'mailbox.begin': case 'mailbox.outcome': case 'mailbox.retry':
     case 'assignment.attach': case 'lease.acquire': case 'lease.release':
     case 'heartbeat': case 'tell': case 'mailbox.ack': case 'nudge.calibrate': case 'nudge.collect':

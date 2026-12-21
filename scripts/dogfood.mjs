@@ -105,9 +105,11 @@ async function runSmoke() {
           },
           onError: err => { throw err },
         })
+        assert.ok(session.getActiveToolNames().every(n => !n.startsWith('anchor_')), 'Bare Pi exposed station tools')
         await session.prompt('/anchor connect')
-        for (let i = 0; i < 60 && !statuses.some(s => typeof s === 'string' && s.startsWith('firstmate')); i++) await delay(25)
-        assert.ok(statuses.some(s => typeof s === 'string' && s.startsWith('firstmate')), 'Firstmate did not reach online state')
+        for (let i = 0; i < 60 && !session.getActiveToolNames().includes('anchor_bash'); i++) await delay(25)
+        assert.ok(statuses.some(s => typeof s === 'string' && s.includes('◎ crew')), 'Firstmate did not reach online state')
+        assert.ok(session.getActiveToolNames().includes('anchor_assignment_dispatch'))
         await session.prompt('/anchor focus Verify end-to-end Anchor launch readiness')
         assert.deepEqual(widgets.get('anchor-focus'), ['Focus · Verify end-to-end Anchor launch readiness'])
         await session.prompt('/anchor view widget')

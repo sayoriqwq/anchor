@@ -1,6 +1,6 @@
 // North@3581870 projects/anchor/{logbook,lifecycle,message}.md — facts are distinct from transport receipts.
 import { PendingId, ReturnId, requireThat as check, type Decision, type TrackId, type Write } from '../wire/schema.js'
-import { current, owns, record, source, supervisor, type Actor, type Scope } from './authority.js'
+import { current, owns, preferences, record, source, supervisor, type Actor, type Scope } from './authority.js'
 import { detach } from './assignment.js'
 import { waiting } from './delivery.js'
 import { boundary } from './managed.js'
@@ -50,7 +50,7 @@ function submit(s: Scope, a: Actor, t: Track, c: Extract<Write, { verb: 'return'
     return missingReport(s, a, trackId, 'Missing, stale or consumed report')
   check(!waiting(s, trackId).length, 'WAITING_FOR_RESOLUTION_OR_ACK')
   const returnId = ReturnId.make(s.id())
-  const fields = { returnId, target: c.target ?? s.config.returns, reportEventId: c.reportEventId, message: c.message }
+  const fields = { returnId, target: c.target ?? preferences(s).returns, reportEventId: c.reportEventId, message: c.message }
   const version = record(s, trackId, source(a), { _tag: 'Returned', ...fields })
   s.db.put('submissions', returnId, { _tag: 'Submitted', ...fields, trackId, version, at: s.now })
   s.db.put('progress', trackId, { ...report, used: true })
@@ -87,7 +87,7 @@ function judge(s: Scope, a: Actor, t: Track, c: Extract<Write, { verb: 'accept' 
   return { eventId: version, outcome: judgment.outcome }
 }
 
-type Command = Exclude<Extract<Write, { trackId: TrackId }>, { verb: 'tell' | 'session.set' | 'assignment.dispatch' | 'assignment.attach' |
+type Command = Exclude<Extract<Write, { trackId: TrackId }>, { verb: 'tell' | 'session.set' | 'branch.invite' | 'assignment.refresh' | 'assignment.dispatch' | 'assignment.attach' |
   'assignment.handover' | 'assignment.resume' | 'assignment.suspend' | 'assignment.cleanup' }>
 export function govern(s: Scope, a: Actor, c: Command) {
   const { db } = s
@@ -97,6 +97,8 @@ export function govern(s: Scope, a: Actor, c: Command) {
   if (c.verb === 'track.open') {
     supervisor(a)
     check(!db.get('tracks', trackId), 'TRACK_EXISTS')
+    // An unconfirmed discussion invitation is not a durable reservation on a Track name.
+    if (db.get('offers', trackId)?.branch) db.remove('offers', trackId)
     const track = { trackId, title: c.title, status: c.status, lifetime: c.lifetime, retired: false, generation: 0 }
     db.put('tracks', trackId, track)
     return { eventId: record(s, trackId, by, { _tag: 'TrackOpened', track }) }

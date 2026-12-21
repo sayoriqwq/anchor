@@ -48,14 +48,30 @@ export function invite(s: Scope, a: Actor, c: Extract<Write, { verb: 'assignment
   s.db.put('offers', t.trackId, offer)
   return { status: 'awaiting-confirmation', echo }
 }
+// An explicit operator invitation reserves no Track. The actual branch session confirms using its own key.
+export function inviteBranch(s: Scope, a: Actor, c: Extract<Write, { verb: 'branch.invite' }>) {
+  check(a.role === 'operator', 'USER_REQUIRED')
+  const { trackId, claim, title, session, model } = c
+  check(!s.db.get('tracks', trackId), 'TRACK_EXISTS')
+  const echo = { daemonId: s.daemonId, workspace: s.config.workspace, endpoint: s.endpoint, trackId, offerId: s.id() }
+  reserve(s, claim, { _tag: 'Invitation', trackId, offerId: echo.offerId })
+  s.db.put('offers', trackId, { host: 'pi', model, echo, claim, generation: 0, issuer: s.caller, branch: { title, session } })
+  return { echo }
+}
 export function confirm(s: Scope, c: Extract<Write, { verb: 'assignment.confirm' }>) {
   const { db } = s
   const { trackId, offerId, daemonId, endpoint, workspace } = c.echo
-  const t = current(db, trackId)
   const o = db.get('offers', trackId)
   const key = db.get('keys', s.caller)
   check(key?._tag === 'Invitation' && key.offerId === offerId && o && o.claim === s.caller && o.echo.offerId === offerId,
     'INVALID_INVITATION')
+  if (o.branch) {
+    check(o.issuer === s.operator && c.resumeHandle === `pi:${o.branch.session}` && !db.get('tracks', trackId), 'SESSION_MISMATCH')
+    const track = { trackId, title: o.branch.title, status: 'parked', lifetime: 'one_shot', generation: 0, retired: false } as const
+    db.put('tracks', trackId, track)
+    record(s, trackId, { _tag: 'Operator' }, { _tag: 'TrackOpened', track })
+  }
+  const t = current(db, trackId)
   check(o.generation === t.generation && o.echo.daemonId === daemonId && daemonId === s.daemonId &&
     endpoint === s.endpoint && workspace === s.config.workspace, 'ECHO_MISMATCH')
   const lease = db.get('leases', 'root')

@@ -52,6 +52,14 @@ function normalizeSchema(node: unknown): unknown {
   }
   return out
 }
+export function toolDisplay(name: string) {
+  const label = name.replace(/^anchor_/, '').replaceAll('_', ' ')
+  return { [Symbol.for('sayori.pi-tool-display.v1')]: { groupLabel: label, accentTitle: true, groupable: true,
+    formatCall(input: { trackId?: string; target?: string; preset?: string; items?: unknown[] }) {
+      const summary = [input.trackId, input.target, input.preset, input.items?.length && `${input.items.length} items`].filter(Boolean).join(' · ')
+      return { title: label, summary }
+    } } }
+}
 export function tools(role: keyof typeof byRole, current: (write: boolean) => Connection) {
   const allowed = new Set([...common, ...byRole[role]])
   const schemas = [...Read.members, ...Write.members]
@@ -67,7 +75,7 @@ export function tools(role: keyof typeof byRole, current: (write: boolean) => Co
     const name = `anchor_${verb.replaceAll('.', '_')}${managed ? '_managed' : ''}`
     const parameters = { type: 'object', properties: { ...args, ...(write && { opId: { type: 'string' } }) },
       required: normalized.required.filter(k => k !== 'verb'), additionalProperties: false }
-    return [{ name, label: name, parameters,
+    return [{ name, label: name, parameters, ...toolDisplay(name),
       annotations: { readOnlyHint: !write, idempotentHint: !write },
       description: `Anchor ${role}: ${verb}${managed ? ' to a new managed session' : ''}. ` +
         (verb === 'mailbox.ack' ? 'Only after reading the full batch; include all its item IDs. Does not settle business.' :

@@ -33,7 +33,8 @@ function setupPi(t, r) {
 function stub(r) {
   const commands = new Map(), tools = new Map(), handlers = new Map()
   const status = [], notices = [], messages = [], entries = []
-  const widgets = new Map()
+  const widgets = new Map(), events = new Map(), names = []
+  const active = new Set(['read'])
   const ctx = { sessionManager: { getSessionId: () => 'test-session', getEntries: () => entries }, isIdle: () => !ctx.busy, busy: false,
     hasPendingMessages: () => false, hasUI: true,
     ui: {
@@ -42,7 +43,13 @@ function stub(r) {
       setWidget: (key, lines) => { if (lines === undefined) widgets.delete(key); else widgets.set(key, lines) },
     } }
   anchor({
-    registerCommand: (name, obj) => commands.set(name, obj), registerTool: def => tools.set(def.name, def),
+    events: { on: (name, fn) => events.set(name, fn) },
+    getActiveTools: () => [...active], setActiveTools: list => { active.clear(); for (const item of list) active.add(item) },
+    setSessionName: name => names.push(name), getSessionName: () => names.at(-1),
+    registerCommand: (name, obj) => commands.set(name, obj), registerTool: def => {
+      tools.set(def.name, def)
+      if (def.defaultActive !== false) active.add(def.name)
+    },
     on: (name, handler) => handlers.set(name, handler),
     appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
     sendMessage(message, options) {
@@ -52,7 +59,7 @@ function stub(r) {
   })
   const command = action => commands.get('anchor').handler(action, ctx)
   const run = async (name, args = {}) => ok((await tools.get('anchor_' + name).execute('call', args)).details)
-  return { commands, tools, ctx, status, notices, messages, widgets, entries, command, run, handlers, root: r.root }
+  return { commands, tools, ctx, status, notices, messages, widgets, entries, command, run, handlers, active, events, names, root: r.root }
 }
 
 test('Pi entry: loading is passive, observer cannot write/nudge, exact role tools, coalesced zero-turn attention and targeted callback', async t => {
@@ -68,11 +75,15 @@ test('Pi entry: loading is passive, observer cannot write/nudge, exact role tool
     assert.equal(ui.tools.has('anchor_' + verb), false)
   await assert.rejects(ui.run('view'), /CONNECT_FIRST/)
   await ui.command('connect')
-  await waitFor(() => ui.status.some(v => v.startsWith('observer')))
+  await waitFor(() => ui.active.has('anchor_view'))
+  assert.deepEqual([...ui.active], ['read', 'anchor_view'])
   assert.equal((await ui.run('view')).role, 'observer')
   await assert.rejects(ui.run('notice_ack', { noticeId: 'existing' }), /NOT_ACTIVE/)
   await ui.command('takeover 1')
-  await waitFor(() => ui.status.some(v => v.startsWith('firstmate')))
+  await waitFor(() => ui.active.has('anchor_tell'))
+  assert.equal(ui.names.at(-1), 'firstmate')
+  assert.match(ui.status.at(-1), /◎ crew · 1 alert/)
+  assert.match(ui.handlers.get('before_agent_start')({ systemPrompt: 'base' }).systemPrompt, /North@3581870.*Anchor Firstmate/s)
   denied(await wire(fm, 'view'), 'STALE_LEASE')
   assert.equal((await ui.run('identity')).generation, 2)
   await delay(280)
@@ -112,6 +123,92 @@ test('Pi entry: loading is passive, observer cannot write/nudge, exact role tool
   await assert.rejects(ui.run('tell', { trackId, mode: 'queue', envelope: { agentContent: { form: 'Fact', text: 'yes' }, quotedUser: 'yes' } }))
   await ui.handlers.get('session_shutdown')()
   assert.equal(ok(await wire(operator, 'view')).lease, null)
+})
+
+test('discussion → return to origin and confirm in-place enrollment: real JSONL, Wire, atomic parked Track, no lease takeover', async t => {
+  const r = rig(t)
+  setupPi(t, r)
+  const { fm } = await r.setup()
+  const { SessionManager } = await import('@earendil-works/pi-coding-agent')
+  const sm = SessionManager.create(r.root, join(r.base, 'pi-sessions'))
+  sm.appendMessage({ role: 'user', content: '请讨论', timestamp: Date.now() })
+  sm.appendMessage({ role: 'assistant', content: [{ type: 'text', text: '保留回答' }], timestamp: Date.now() })
+  const { executeBranch } = await import('../dist/surface/branch.js')
+  const { createHerdrSurface } = await import('../dist/surface/herdr.js')
+  const { receiveDiscussions } = await import('../dist/surface/discussion.js')
+  const fork = await executeBranch({ rawArgs: '--keep 分支', ctx: { cwd: r.root, sessionManager: sm },
+    originStation: 'firstmate', workspaceRoot: r.root, herdr: createHerdrSurface({ terminal: 'none' }) })
+  assert.match(readFileSync(fork.sessionFile, 'utf8'), /保留回答/)
+  const ui = stub(r)
+  ui.ctx.sessionManager = SessionManager.open(fork.sessionFile)
+  ui.ctx.model = { provider: 'openai', id: 'gpt-6.3-astra' }
+  ui.ctx.cwd = r.root
+  const branch = args => ui.commands.get('branch').handler(args, ui.ctx)
+  const view = async () => ok(await r.wire(fm, 'view'))
+  t.after(() => ui.handlers.get('session_shutdown')({}, ui.ctx))
+  await ui.handlers.get('session_start')({ reason: 'resume' }, ui.ctx)
+  assert.equal(ui.names.at(-1), 'branch: 分支')
+  assert.deepEqual([...ui.active], ['read'])
+  assert.match(ui.handlers.get('before_agent_start')({ systemPrompt: 'base' }).systemPrompt, /Free discussion/)
+  assert.deepEqual(ui.widgets.get('anchor-focus'), ['Focus · 分支'])
+  await assert.rejects(ui.command('connect'), /FORBIDDEN/)
+  await branch('--return 分支结论')
+  const notes = []
+  receiveDiscussions(r.root, 'other', v => notes.push(v))
+  assert.equal(notes.length, 0)
+  receiveDiscussions(r.root, sm.getSessionId(), v => notes.push(v))
+  assert.equal(notes.length, 1)
+  assert.match(notes[0], /Context-Only.*分支结论/s)
+  ui.ctx.ui.confirm = async () => false
+  await assert.rejects(branch('--promote discussion'), /USER_REQUIRED/)
+  assert.equal((await view()).now.length, 1)
+  ui.ctx.ui.confirm = async () => true
+  await branch('--promote discussion')
+  await waitFor(() => ui.active.has('anchor_report'))
+  assert.ok(!ui.active.has('anchor_tell') && !ui.active.has('anchor_bash'))
+  const now = (await view()).now.find(t => t.trackId === 'discussion')
+  assert.equal(now.status, 'parked')
+  assert.equal(now.assignment.mode, 'companion')
+  assert.equal(ui.names.at(-1), 'mate:discussion')
+  assert.equal((await ui.run('identity')).station.trackId, 'discussion')
+  assert.equal((await ui.run('mailbox_pull')).queue[0]._tag, 'Brief')
+  await assert.rejects(branch('--promote duplicate'), /FORBIDDEN/)
+  await ui.handlers.get('session_shutdown')({}, ui.ctx)
+  await ui.handlers.get('session_start')({ reason: 'resume' }, ui.ctx)
+  await waitFor(() => ui.active.has('anchor_report'))
+  assert.equal((await view()).lease.generation, 1)
+  assert.deepEqual(ok(await r.wire(fm, 'history', { trackId: 'discussion' })).map(e => e.fact._tag), ['TrackOpened', 'Attached'])
+})
+
+test('Pi /takeover requests fresh context only when idle; replacement session gets the next lease, no replay of old prompt', async t => {
+  const r = rig(t)
+  setupPi(t, r)
+  await r.setup()
+  const ui = stub(r)
+  await ui.handlers.get('session_start')({ reason: 'startup' }, ui.ctx)
+  await ui.command('takeover 1')
+  await waitFor(() => ui.active.has('anchor_tell'))
+  const replace = () => ui.commands.get('takeover').handler('', ui.ctx)
+  ui.ctx.busy = true
+  await assert.rejects(replace(), /NOT_IDLE/)
+  ui.ctx.busy = false
+  let next
+  ui.ctx.newSession = async ({ setup }) => {
+    await ui.handlers.get('session_before_switch')({ reason: 'new' }, ui.ctx)
+    await ui.handlers.get('session_shutdown')({}, ui.ctx)
+    next = stub(r)
+    next.ctx.sessionManager.getSessionId = () => 'fresh-session'
+    await setup({ ...next.ctx.sessionManager, appendCustomEntry: (customType, data) => next.entries.push({ type: 'custom', customType, data }) })
+    await next.handlers.get('session_start')({ reason: 'new' }, next.ctx)
+    return { cancelled: false }
+  }
+  await replace()
+  try {
+    await waitFor(() => next.active.has('anchor_tell'))
+    assert.equal((await next.run('identity')).generation, 3)
+    assert.deepEqual([...ui.active], ['read'])
+    assert.equal(next.messages.length, 0)
+  } finally { await next.handlers.get('session_shutdown')({}, next.ctx) }
 })
 
 test('Pi reconnect: offline backlog calibrates, accepted without ACK stays held, a new callback is not starved', async t => {
@@ -298,18 +395,18 @@ test('Pi lifecycle regression: session_before_switch/fork release lease, close d
   const ui = stub(r)
   await r.setup()
   await ui.command('takeover 1')
-  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('firstmate')))
+  await waitFor(() => ui.active.has('anchor_tell'))
   assert.equal(ok(await r.wire(r.operator, 'view')).lease.generation, 2)
   await ui.handlers.get('session_before_switch')({}, ui.ctx)
   assert.equal(ok(await r.wire(r.operator, 'view')).lease, null)
   assert.equal(ui.status.at(-1), undefined)
   await ui.command('connect')
-  await waitFor(() => ui.status.filter(v => typeof v === 'string' && v.startsWith('firstmate')).length >= 2)
+  await waitFor(() => ui.active.has('anchor_tell'))
   await ui.handlers.get('session_before_fork')({}, ui.ctx)
   assert.equal(ok(await r.wire(r.operator, 'view')).lease, null)
   // Close while daemon is stopped (transient SSE outage): must resolve cleanly without throwing WIRE_UNAVAILABLE.
   await ui.command('connect')
-  await waitFor(() => ui.status.filter(v => typeof v === 'string' && v.startsWith('firstmate')).length >= 3)
+  await waitFor(() => ui.active.has('anchor_tell'))
   await r.stop()
   await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('stale')))
   await ui.handlers.get('session_shutdown')({}, ui.ctx)
@@ -366,9 +463,10 @@ test('Pi surface widgets (/anchor view, /anchor focus) stay zero-turn and isolat
   setupPi(t, r)
   const ui = stub(r)
   const { mate } = await r.setup()
+  await ui.handlers.get('session_start')({ reason: 'startup' }, ui.ctx)
   await ui.command('takeover 1')
-  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('firstmate')))
-  await ui.command('focus Ship Anchor live')
+  await waitFor(() => ui.active.has('anchor_focus'))
+  await ui.tools.get('anchor_focus').execute('focus', { topic: 'Ship Anchor live' })
   assert.deepEqual(ui.widgets.get('anchor-focus'), ['Focus · Ship Anchor live'])
   await ui.command('view')
   assert.ok(ui.widgets.get('anchor-view')?.some(l => l.includes('sample — Sample')))
@@ -401,13 +499,16 @@ test('Pi Tier-2 surface: /crew overlay live SSE, anchor_bash 5s auto-background 
   // Bare session_start stays passive when ANCHOR_AUTOCONNECT is unset
   await ui.handlers.get('session_start')({}, ui.ctx)
   assert.equal(ui.status.length, 0)
+  assert.deepEqual([...ui.active], ['read'])
+  assert.equal(ui.handlers.get('before_agent_start')({ systemPrompt: 'no-role' }), undefined)
 
   // Opt-in ANCHOR_AUTOCONNECT=1 with ANCHOR_TAKEOVER=1 connects on session_start (used only by `anchor open`)
   process.env.ANCHOR_AUTOCONNECT = '1'
   process.env.ANCHOR_TAKEOVER = '1'
   t.after(() => { delete process.env.ANCHOR_AUTOCONNECT; delete process.env.ANCHOR_TAKEOVER })
   await ui.handlers.get('session_start')({}, ui.ctx)
-  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('firstmate')))
+  await waitFor(() => ui.status.includes('◎ crew'))
+  assert.ok(ui.tools.get('anchor_bash')[Symbol.for('sayori.pi-tool-display.v1')])
 
   // /crew opens interactive overlay via ctx.ui.custom and receives silent live SSE updates
   let overlayHandle
@@ -416,14 +517,17 @@ test('Pi Tier-2 surface: /crew overlay live SSE, anchor_bash 5s auto-background 
     closeOverlay = () => resolve(undefined)
     overlayHandle = factory({ requestRender: () => {} }, { fg: (_c, s) => s, bold: s => s }, {}, () => resolve(undefined))
   })
-  const crewPromise = ui.commands.get('crew').handler('', ui.ctx)
+  ui.events.get('pi-cc:footer-right-click')({ keys: ['sayori'] })
+  assert.equal(overlayHandle, undefined)
+  ui.events.get('pi-cc:footer-right-click')({ keys: ['anchor'] })
   await waitFor(() => Boolean(overlayHandle))
   assert.equal(overlayHandle.state().inboxCount, 0)
   ok(await r.wire(mate, 'pending.open', { trackId, question: { kind: 'blocked', target: 'user', message: 'Check live SSE' } }))
   await waitFor(() => overlayHandle.state().inboxCount === 1)
   overlayHandle.handleInput('q')
-  await crewPromise
+  assert.match(ui.status.at(-1), /1 pending/)
   closeOverlay?.()
+  await delay(10)
 
   // anchor_bash: fast inline command + auto-background online followUp + offline Notice fallback
   const bashTool = ui.tools.get('anchor_bash')
@@ -439,6 +543,7 @@ test('Pi Tier-2 surface: /crew overlay live SSE, anchor_bash 5s auto-background 
   const offlineBg = (await bashTool.execute('b3', { command: 'sleep 0.2; printf offline-bg', waitMs: 40 })).details
   assert.equal(offlineBg.status, 'backgrounded')
   await ui.command('release')
+  assert.deepEqual([...ui.active], ['read'])
   await waitFor(async () => {
     const view = ok(await r.wire(r.operator, 'view'))
     return view.inbox.some(i => i.kind === 'Notice' && i.detail.notice.noticeId === `bg:${offlineBg.jobId}`)

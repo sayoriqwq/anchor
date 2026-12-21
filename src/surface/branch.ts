@@ -1,5 +1,7 @@
 // North@3581870 projects/anchor/surface.md#branch — zero-model /branch session fork (zero ledger write, zero lease).
-import { mkdirSync, rmSync } from 'node:fs'
+import { chmodSync, rmSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { assertPrivateDir } from '../client/wire.js'
 import { join } from 'node:path'
 import type { ExtensionCommandContext } from '@earendil-works/pi-coding-agent'
 import type { HerdrSurface } from './herdr.js'
@@ -38,14 +40,19 @@ export async function executeBranch(input: {
   const currentFile = input.ctx.sessionManager.getSessionFile()
   if (!currentFile) return { ok: false, message: 'Cannot /branch: current Pi session is in-memory (not persisted).' }
 
-  const sessionsDir = join(input.workspaceRoot ?? input.ctx.cwd, '.anchor', 'sessions', 'branches')
-  mkdirSync(sessionsDir, { mode: 0o700, recursive: true })
+  const root = assertPrivateDir(join(input.workspaceRoot ?? input.ctx.cwd, '.anchor'), 'UNSAFE_DIRECTORY', true)
+  const sessions = assertPrivateDir(join(root, 'sessions'), 'UNSAFE_SESSION_DIRECTORY', true)
+  const sessionsDir = assertPrivateDir(join(sessions, 'branches'), 'UNSAFE_SESSION_DIRECTORY', true)
 
   const { SessionManager } = await import('@earendil-works/pi-coding-agent')
   const copy = SessionManager.open(currentFile, sessionsDir)
-  const sessionFile = copy.createBranchedSession(lastUser.id)
+  // Retain the answer and tool results as well as the user turn that starts the tangent.
+  const sessionFile = copy.createBranchedSession(branchEntries.at(-1)!.id)
   if (!sessionFile) return { ok: false, message: 'Failed to create branched session copy.' }
 
+  const manual = `pi --session '${sessionFile.replaceAll("'", "'\\''")}'`
+  chmodSync(sessionFile, 0o600)
+  copy.appendSessionInfo(`branch: ${topic}`)
   copy.appendCustomEntry('anchor.focus', { topic })
   copy.appendCustomEntry('anchor.branch', {
     topic,
@@ -62,10 +69,14 @@ export async function executeBranch(input: {
   )
 
   if (!keepOriginal && lastUser.parentId) {
-    if (!input.herdr.enabled && input.ctx.hasUI && typeof input.ctx.ui.confirm === 'function') {
+    if (!input.herdr.enabled && (!input.ctx.hasUI || typeof input.ctx.ui.confirm !== 'function')) {
+      rmSync(sessionFile, { force: true })
+      return { ok: false, message: 'Trimming requires confirmation; retry with --keep.' }
+    }
+    if (!input.herdr.enabled) {
       const ok = await input.ctx.ui.confirm(
         'No terminal container enabled',
-        `Herdr is disabled; trim current session and open the branch manually via \`pi --session ${sessionFile}\`?`,
+        `Herdr is disabled; trim current session and open the branch manually via \`${manual}\`?`,
       )
       if (!ok) {
         rmSync(sessionFile, { force: true })
@@ -86,11 +97,15 @@ export async function executeBranch(input: {
 
   if (input.herdr.enabled) {
     const opened = await input.herdr.openTab({
-      workspaceLabel: 'branch',
+      workspaceLabel: input.originStation && input.originStation !== 'firstmate' ? input.originStation : `~${topic.slice(0, 28)}`,
       tabLabel: `branch: ${topic.slice(0, 28)}`,
       cwd: input.ctx.cwd,
-      command: ['pi', '--session', sessionFile],
-      focus: true,
+      command: ['pi', '-e', fileURLToPath(new URL('../..', import.meta.url)), '--session', sessionFile],
+      env: { ANCHOR_ROLE: 'discussion', ANCHOR_AUTOCONNECT: '0', ANCHOR_OPERATOR_FILE: '', ANCHOR_AUTH_FILE: '',
+        ANCHOR_TRACK: '', ANCHOR_GENERATION: '', ANCHOR_RESOURCE: '', ANCHOR_TAKEOVER: '',
+        ...(process.env.ANCHOR_RUNTIME && { ANCHOR_RUNTIME: process.env.ANCHOR_RUNTIME }),
+        ...(process.env.ANCHOR_CONFIG_DIR && { ANCHOR_CONFIG_DIR: process.env.ANCHOR_CONFIG_DIR }) },
+      display: `~${topic}`, focus: false,
     })
     if (opened.ok) {
       return {
@@ -101,10 +116,10 @@ export async function executeBranch(input: {
       }
     }
     return {
-      ok: true,
+      ok: false,
       sessionFile,
       openedInTab: false,
-      message: `Branched "${topic}" (Herdr tab unavailable: ${opened.reason}). Open manually: pi --session ${sessionFile}`,
+      message: `Branch saved but Herdr failed (${opened.reason}). Open manually: ${manual}`,
     }
   }
 
@@ -112,6 +127,6 @@ export async function executeBranch(input: {
     ok: true,
     sessionFile,
     openedInTab: false,
-    message: `Branched "${topic}" → pi --session ${sessionFile}`,
+    message: `Branched "${topic}" → ${manual}`,
   }
 }
