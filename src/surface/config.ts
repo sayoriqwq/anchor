@@ -2,6 +2,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as S from 'effect/Schema'
 import { decode, Id, requireThat as check, Text } from '../wire/schema.js'
 import { assertPrivateDir, assertPrivateFile, socketPathFor } from '../client/wire.js'
@@ -70,6 +71,26 @@ export function saveGlobalConfig(config: GlobalConfig): string {
   const file = join(dir, 'config.json')
   writeFileSync(file, JSON.stringify(valid, null, 2) + '\n', { mode: 0o600, flush: true })
   return file
+}
+// Pi deduplicates a local package and -e by *real path*. A second checkout would register
+// conflicting tools and race the Mate proof. Never disable the user's other extensions to work around it.
+export function piPackagePath(agentDir = join(homedir(), '.pi', 'agent')) {
+  const pkg = fileURLToPath(new URL('../..', import.meta.url))
+  const settings = join(agentDir, 'settings.json')
+  if (!existsSync(settings)) return pkg
+  const packages = JSON.parse(readFileSync(settings, 'utf8'))?.packages
+  if (!Array.isArray(packages)) return pkg
+  for (const entry of packages) {
+    const source = typeof entry === 'string' ? entry : entry?.source
+    if (typeof source !== 'string' || /^(?:npm|git|https?):/.test(source) || entry?.autoload === false || entry?.extensions?.length === 0) continue
+    const dir = source.startsWith('~/') ? join(homedir(), source.slice(2)) : resolve(agentDir, source)
+    const file = join(dir, 'dist', 'pi', 'index.js')
+    const manifest = join(dir, 'package.json')
+    if (!existsSync(file) || !existsSync(manifest) || realpathSync(dir) === realpathSync(pkg)) continue
+    check(JSON.parse(readFileSync(manifest, 'utf8')).name !== 'anchor', 'PRESET_CONFLICT',
+      'Another local Anchor package is enabled. Use an isolated PI_CODING_AGENT_DIR / preset piAgentDir for this checkout.')
+  }
+  return pkg
 }
 export function defaultRuntimeDir(): string {
   const explicit = process.env.ANCHOR_RUNTIME

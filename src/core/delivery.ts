@@ -74,14 +74,15 @@ export function review(s: Scope, a: Active, id: string) {
   check(batch, 'NO_BATCH')
   return { batch, items: pull(s, a)[batch.mode].filter(i => batch.items.includes(i.id)) }
 }
-export function admitted(s: Scope, a: Active, id: string, status: Admission, reason?: string) {
+export function admitted(s: Scope, a: Active, id: string, status: Admission | 'not-sent', reason?: string) {
   const b = s.db.get('batches', id)
   check(b && key(b.station, '') === key(station(a), '') && b.generation === a.contact.generation &&
     b.daemonId === s.daemonId && (a.role !== 'mate' || b.resourceId === a.contact.resourceId), 'STALE_BATCH')
   // A synchronous target tool can have already acknowledged the whole batch during admission.
   if (b.status === 'confirmed') return { status: b.status }
   check(b.status === 'sending', 'STALE_BATCH')
-  s.db.put('batches', id, { ...b, status, ...(reason && { reason }) })
+  if (status === 'not-sent') check(a.role === 'mate' && a.contact.terminal && b.mode === 'queue', 'FORBIDDEN')
+  s.db.put('batches', id, { ...b, status: status === 'not-sent' ? 'retry' : status, ...(reason && { reason }) })
   return { status }
 }
 export function acknowledge(s: Scope, a: Active, ids: readonly string[]) {

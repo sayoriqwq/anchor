@@ -38,6 +38,7 @@ export function invite(s: Scope, a: Actor, c: Extract<Write, { verb: 'assignment
   supervisor(a)
   const t = current(s.db, c.trackId)
   const existing = s.db.get('assignments', t.trackId)
+  check(!s.db.all('residuals').some(r => r.trackId === t.trackId && r.terminal), 'CLEANUP_REQUIRED')
   check(t.generation === c.expectedGeneration, 'STALE_BINDING')
   check(c.verb === 'assignment.attach' ? !existing : !!existing, 'ASSIGNMENT_CONFLICT')
   const echo = { daemonId: s.daemonId, workspace: s.config.workspace, endpoint: s.endpoint, trackId: t.trackId, offerId: s.id() }
@@ -61,6 +62,7 @@ export function inviteBranch(s: Scope, a: Actor, c: Extract<Write, { verb: 'bran
 export function confirm(s: Scope, c: Extract<Write, { verb: 'assignment.confirm' }>) {
   const { db } = s
   const { trackId, offerId, daemonId, endpoint, workspace } = c.echo
+  check(!db.all('residuals').some(r => r.trackId === trackId && r.terminal), 'CLEANUP_REQUIRED')
   const o = db.get('offers', trackId)
   const key = db.get('keys', s.caller)
   check(key?._tag === 'Invitation' && key.offerId === offerId && o && o.claim === s.caller && o.echo.offerId === offerId,

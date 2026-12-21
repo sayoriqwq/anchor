@@ -42,9 +42,10 @@ export function configured(runtime: string, terminal?: (cfg: GlobalConfig) => He
     return {
       mode: 'managed',
       resolve: request => select(request).profile,
-      async reconcile(saved) {
+      async reconcile(saved, resourceId) {
         const cfg = read()
-        await reconcileTerminal(runtime, surface(cfg), cfg.surface.herdrSession ?? '', saved)
+        const adapter = cfg.surface.terminal === 'herdr' ? surface(cfg) : createHerdrSurface(cfg.surface)
+        await reconcileTerminal(runtime, adapter, cfg.surface.herdrSession ?? '', saved, resourceId)
       },
       async prepare(intent, changed) {
         const choice = select(intent.profile)
@@ -58,7 +59,7 @@ export function configured(runtime: string, terminal?: (cfg: GlobalConfig) => He
           const current = read()
           return current.surface.terminal === 'herdr' && current.surface.herdrSession === cfg.surface.herdrSession
             ? current.allowModelNetwork === false ? 'inspect-only' : 'enabled' : 'disabled'
-        })
+        }, unreleased => changed({ unreleased }))
       },
     }
   }

@@ -14,6 +14,7 @@ export function starts(c: Write): c is Start {
 export function plan(s: Scope, c: Start): Partial<Profile> {
   const t = current(s.db, c.trackId)
   const existing = s.db.get('assignments', t.trackId)
+  check(!s.db.all('residuals').some(r => r.trackId === t.trackId && r.terminal), 'CLEANUP_REQUIRED')
   check(t.generation === (c.expectedGeneration ?? 0), 'STALE_BINDING')
   if (c.verb === 'assignment.refresh') {
     const b = s.db.get('bindings', c.trackId)
@@ -97,9 +98,13 @@ export function boundary(s: Scope, id: TrackId, reason: string) {
   const b = s.db.get('bindings', id)
   if (b?.resourceId) s.db.put('bindings', id, { ...b, rotate: reason })
 }
+export function unregistered(b: Row<'bindings'>) {
+  return !!b.terminal && b.resumeHandle === `unregistered:${b.resourceId}`
+}
 export function suspend(s: Scope, c: Extract<Write, { verb: 'assignment.suspend' }>) {
   const b = s.db.get('bindings', c.trackId)
   check(b?.resourceId && b.daemonId === s.daemonId && !b.suspended && b.generation === c.expectedGeneration, 'STALE_BINDING')
+  check(!unregistered(b), 'NO_SESSION_REFERENCE', 'Register the live AGY conversation before suspending it.')
   s.db.put('bindings', c.trackId, { ...b, suspended: true, state: 'unknown', lastSeen: s.now })
   return { suspended: true }
 }

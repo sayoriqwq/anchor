@@ -16,7 +16,8 @@ export interface Mailbox {
 export type Profile = Omit<Extract<Assignment, { mode: 'managed' }>, 'trackId' | 'mode' | 'generation'>
 export type Launch = { resourceId: string; workspace: string; trackId: TrackId; generation: number;
   daemonId: string; profile: Profile; conversation?: string; previousTerminal?: string; title?: string } & ({ kind: 'new' } | { kind: 'resume'; resumeHandle: string })
-export type Observation = { state: 'idle' } | { state: 'busy'; turn?: string } | { state: 'unknown'; reason: string; missing?: true }
+export type Observation = { state: 'idle' } | { state: 'busy'; turn?: string } | { state: 'blocked'; reason: string }
+  | { state: 'unknown'; reason: string; missing?: true; disabled?: true }
 export type Packet = { batchId: string; items: readonly Item[] } & ({ mode: 'queue' } | { mode: 'steer'; turn: string })
 export interface Session {
   readonly evidence: Launch & { claim: string; resumeHandle: string; terminal?: string }
@@ -24,18 +25,20 @@ export interface Session {
   refresh?(): Promise<void>
   /** A synchronous snapshot of the driver's own state, never a blocking probe. */
   observe(): Observation
-  /** Admission only. Never wait for the model turn, or invoke an ACK on its behalf. */
-  deliver(packet: Packet): Promise<{ status: Admission; reason?: string }>
+  /** Admission only; never wait for a turn or ACK on its behalf. `not-sent` requires proof of zero input. */
+  deliver(packet: Packet): Promise<{ status: Admission; reason?: string } | { status: 'not-sent'; reason: string }>
   /** Only this attempt's newly owned resource, never the saved conversation. */
   release(): Promise<void>
   /** Failed preparation only. May discard a newly created, never-committed local file. */
   abandon?(): Promise<void>
 }
+export type Unreleased = { terminal: string; resumeHandle: string; reason: string; blocked?: true }
 export interface Managed {
   readonly mode: 'managed'
   resolve(request: Partial<Profile>): Profile
-  reconcile?(terminal: string): Promise<void>
-  prepare(intent: Launch, changed: (signal?: { pressure: true } | { failure: string }) => void): Promise<Session>
+  /** Lost ownership: verify disappearance only. Never close the previous daemon's terminal. */
+  reconcile?(terminal: string, resourceId: string): Promise<void>
+  prepare(intent: Launch, changed: (signal?: { pressure: true } | { failure: string } | { unreleased: Unreleased }) => void): Promise<Session>
 }
 export function mailbox(store: Store): Mailbox {
   return {

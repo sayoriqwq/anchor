@@ -62,11 +62,16 @@ const program = Effect.scoped(Effect.gen(function* () {
   chmodSync(endpoint, 0o600)
   writeFileSync(marker, identity(endpoint), { mode: 0o600, flush: true })
   yield* Effect.callback<void>(resume => {
+    let checking = false
     function stop() {
-      if (workspaces.busy) { console.error('Managed host busy; request shutdown again when idle'); return }
-      process.off('SIGTERM', stop)
-      process.off('SIGINT', stop)
-      resume(Effect.void)
+      if (checking) return
+      checking = true
+      void workspaces.tryStop().then(ready => {
+        if (!ready) { console.error('Stop deferred: check managed presence and AGY registration, then retry'); return }
+        process.off('SIGTERM', stop)
+        process.off('SIGINT', stop)
+        resume(Effect.void)
+      }).catch(error => console.error(String(error))).finally(() => { checking = false })
     }
     process.on('SIGTERM', stop)
     process.on('SIGINT', stop)

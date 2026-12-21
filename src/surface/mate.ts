@@ -8,23 +8,33 @@ export interface InteractiveProcessRunner {
   (command: string, args: readonly string[], options: { cwd: string; env: Record<string, string | undefined> }):
     { status: number | null; error?: Error }
 }
+type Assignment = { mode: string; launchMode?: string; host: string; effort?: string }
+export async function inspectTrack(access: Access, workspace: string, trackId: string) {
+  const view = await call(access, { workspace, command: { verb: 'view' } })
+  check(view.state === 'read', 'BAD_SNAPSHOT')
+  const track = decode(ViewSummary)(view.result).now.find(t => t && typeof t === 'object' && 'trackId' in t && t.trackId === trackId) as
+    { generation: number; assignment?: Assignment } | undefined
+  check(track, 'NO_ACTIVE_TRACK')
+  return track
+}
+export function checkResume(assignment: Assignment | undefined, mode: unknown, effort: unknown) {
+  check(assignment?.mode === 'managed', 'NO_RESUMABLE_ASSIGNMENT', 'Companion: use its own application or explicit handover.')
+  check((!mode || mode === (assignment.launchMode ?? 'headless')) && (!effort || effort === assignment.effort),
+    'PRESET_CONFLICT', 'Resume uses the original mode and effort. Use handover to change the profile.')
+}
 export async function openMate(options: {
   trackId: string; workspace: string; access: Access; config: GlobalConfig; takeoverNew?: boolean
   preset?: string; host?: string; model?: string; thinking?: string; effort?: string; headless?: boolean
   conversationId?: string; dryRun?: boolean; interactive?: boolean
 }) {
   const { trackId, workspace, access } = options
-  const view = await call(access, { workspace, command: { verb: 'view' } })
-  check(view.state === 'read', 'BAD_SNAPSHOT')
-  const track = decode(ViewSummary)(view.result).now.find(t => t && typeof t === 'object' && 'trackId' in t && t.trackId === trackId) as
-    { generation: number; assignment?: { mode: string; launchMode?: string; host: string } } | undefined
-  check(track, 'NO_ACTIVE_TRACK')
+  const track = await inspectTrack(access, workspace, trackId)
   const resume = track.assignment && !options.takeoverNew
-  check(!resume || track.assignment?.mode === 'managed', 'NO_RESUMABLE_ASSIGNMENT', 'Companion: use its own application or explicit handover.')
+  const launchMode = options.headless ? 'headless' : options.interactive ? 'interactive' : undefined
+  if (resume) checkResume(track.assignment, launchMode, options.effort)
   check(!resume || !(options.preset || options.host || options.model || options.thinking), 'PRESET_CONFLICT', 'Resume uses the original profile. To change it, use --new.')
   const preset = options.preset ?? options.config.roles.mate
   const configured = preset ? options.config.presets[preset] : undefined
-  const launchMode = options.headless ? 'headless' : options.interactive ? 'interactive' : undefined
   const command = { trackId, expectedGeneration: track.generation,
     ...(resume ? { verb: 'assignment.resume', basis: 'anchor open' } : {
       ...(track.assignment ? { verb: 'assignment.handover', mode: 'managed', takeoverBasis: 'anchor open --new' } : { verb: 'assignment.dispatch' }),

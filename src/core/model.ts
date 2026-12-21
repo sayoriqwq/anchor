@@ -63,7 +63,7 @@ const Offer = S.Struct({ ...host, echo: Echo, claim: Fingerprint, generation: Na
 export type Offer = typeof Offer.Type
 const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { ...track, offerId: Id }), tag('Companion', track), tag('Managed', track)])
 const contact = { daemonId: Id, claim: Fingerprint, generation: Generation, lastSeen: Nat, seq: Nat,
-  state: S.Literals(['unknown', 'idle', 'busy']) }
+  state: S.Literals(['unknown', 'idle', 'busy', 'blocked']) }
 const Lease = S.Struct({ ...contact, holder: Id, host: Id, session: Text, released: S.Boolean })
 const Binding = S.Struct({ ...contact, ...track, resumeHandle: Text, resumeFrom: opt(Text), terminal: opt(Text),
   resourceId: opt(Id), rotate: opt(Text), suspended: opt(S.Boolean) })
@@ -73,7 +73,7 @@ const Baseline = S.Struct({ generation: Nat, keys: S.Array(Id), preferences: opt
 const Confirmation = S.Struct({ station: Station, generation: Generation, at: Nat })
 const Batch = S.Struct({ ...Confirmation.fields, batchId: Id, daemonId: Id, resourceId: opt(Id), mode: Delivery, items: S.NonEmptyArray(Id),
   status: S.Literals(['sending', 'accepted', 'rejected', 'unknown', 'confirmed', 'retry']), reason: opt(Text) })
-const Resource = S.Struct({ ...track, generation: Generation, daemonId: Id, resourceId: Id, resumeHandle: Text, reason: Text })
+const Resource = S.Struct({ ...track, generation: Generation, daemonId: Id, resourceId: Id, resumeHandle: Text, reason: Text, terminal: opt(Text) })
 const FollowUp = S.Struct({ opId: Id, ...track, generation: Generation, status: S.Literals(['pending', 'ready', 'repair']),
   reason: opt(Text), resourceId: opt(Id), batchId: opt(Id) })
 export const local = { batches: Batch, residuals: Resource, followups: FollowUp,

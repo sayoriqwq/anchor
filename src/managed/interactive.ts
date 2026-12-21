@@ -3,10 +3,10 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { assertPrivateDir, assertPrivateFile, digest, readSecretFile } from '../client/wire.js'
-import type { Launch, Observation, Session } from '../core/transport.js'
-import { decode, Id, requireThat as check } from '../wire/schema.js'
-import type { PresetConfig } from '../surface/config.js'
-import type { HerdrSurface, Tab } from '../surface/herdr.js'
+import type { Launch, Observation, Session, Unreleased } from '../core/transport.js'
+import { decode, Fault, Id, requireThat as check } from '../wire/schema.js'
+import { piPackagePath, type PresetConfig } from '../surface/config.js'
+import { herdrAgentName, type HerdrSurface, type Tab } from '../surface/herdr.js'
 
 const conversation = decode(Id)
 function keyPath(runtime: string, resource: string) {
@@ -14,7 +14,8 @@ function keyPath(runtime: string, resource: string) {
   return join(dir, `mate-${decode(Id)(resource)}.key`)
 }
 async function waitForFile(file: string, description: string) {
-  for (let i = 0; i < 60; i++) {
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
     if (existsSync(file)) {
       assertPrivateFile(file, 'INVALID_SESSION')
       return readFileSync(file, 'utf8')
@@ -29,10 +30,12 @@ function dropKey(file: string, claim: string) {
   for (const path of [`${file}.online`, `${file}.ready`]) if (existsSync(path)) unlinkSync(path)
   unlinkSync(file)
 }
-export async function reconcileTerminal(runtime: string, surface: HerdrSurface, session: string, saved: string) {
+export async function reconcileTerminal(runtime: string, surface: HerdrSurface, session: string, saved: string, resourceId: string) {
   const { tab, owner, resource, endpoint } = JSON.parse(saved)
-  check(surface.enabled && endpoint === session && tab?.name === `anchor-${resource}`, 'PRESENCE_UNKNOWN')
-  check(await surface.inspect(tab) === 'missing', 'PRESENCE_UNKNOWN', 'Previous terminal may still be live. Inspect it before recovery.')
+  check(surface.enabled && endpoint === session && resource === resourceId && tab?.name === herdrAgentName(resource),
+    'PRESENCE_UNKNOWN', `Restore the original Herdr session (${endpoint || 'default'}) and inspect ${tab?.tabId} / ${tab?.name} before cleanup`)
+  check(await surface.inspect(tab).catch(() => 'unknown') === 'missing', 'PRESENCE_UNKNOWN',
+    `Previous terminal ${tab.tabId} / ${tab.name} may still be live. Inspect it before recovery; cleanup requires verified absence.`)
   dropKey(keyPath(runtime, resource), owner)
 }
 function piFile(cwd: string, intent: Launch) {
@@ -52,7 +55,7 @@ function piFile(cwd: string, intent: Launch) {
   return file
 }
 export async function prepareTerminal(runtime: string, cwd: string, surface: HerdrSurface, endpoint: string,
-  preset: PresetConfig, intent: Launch, policy: () => 'enabled' | 'inspect-only' | 'disabled'): Promise<Session> {
+  preset: PresetConfig, intent: Launch, policy: () => 'enabled' | 'inspect-only' | 'disabled', retain: (r: Unreleased) => void): Promise<Session> {
   const { profile, resourceId: resource, generation, trackId } = intent
   const { host, model, thinking, effort } = profile
   check(surface.enabled, 'MANAGED_UNAVAILABLE', 'Interactive management requires opt-in Herdr; use attach + target confirm for manual relay.')
@@ -72,11 +75,14 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
     ...(process.env.ANCHOR_CONFIG_DIR && { ANCHOR_CONFIG_DIR: process.env.ANCHOR_CONFIG_DIR }) }
   let tab: Tab | undefined
   let file: string | undefined
+  const handle = () => file ?? (id ? `agy:${id}` : `unregistered:${resource}`)
+  const descriptor = (tab: Tab) => JSON.stringify({ tab, resource, owner: claim, endpoint })
   writeFileSync(key, secret, { mode: 0o600, flag: 'wx', flush: true })
   try {
     if (host === 'pi') {
+      const pkg = piPackagePath(preset.piAgentDir)
       file = piFile(cwd, intent)
-      command.push('-e', decodeURIComponent(new URL('../..', import.meta.url).pathname), '--session', file, '--model', model)
+      command.push('-e', pkg, '--session', file, '--model', model)
       if (thinking) command.push('--thinking', thinking)
       if (preset.piAgentDir) env.PI_CODING_AGENT_DIR = preset.piAgentDir
       env.ANCHOR_SESSION_FILE = file
@@ -87,7 +93,11 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
     }
     const opened = await surface.openTab({ workspaceLabel: trackId, tabLabel: `mate:${trackId} [${host}]`, display: `${trackId} / mate`,
       resource, cwd, command, env, focus: false })
-    check(opened.ok, !opened.ok && opened.residual ? 'PREPARE_CLEANUP_REQUIRED' : 'NOT_READY', opened.ok ? undefined : opened.reason)
+    if (!opened.ok && opened.residual) {
+      retain({ terminal: descriptor(opened.residual), resumeHandle: handle(), reason: opened.reason, ...(opened.blocked && { blocked: true }) })
+      check(false, 'PREPARE_CLEANUP_REQUIRED', opened.reason)
+    }
+    check(opened.ok, 'NOT_READY', opened.ok ? undefined : opened.reason)
     tab = opened
     if (host === 'pi') {
       const p = JSON.parse(await waitForFile(proof, 'Pi did not load the Anchor Mate extension'))
@@ -96,13 +106,22 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
     }
   } catch (error) {
     dropKey(key, claim)
-    if (tab) await surface.release(tab).catch(() => check(false, 'PREPARE_CLEANUP_REQUIRED', `Inspect ${tab!.tabId} / ${resource}`))
-    if (file && !saved) unlinkSync(file)
+    if (tab) {
+      try { await surface.release(tab) }
+      catch {
+        const reason = `Inspect Herdr ${tab.tabId} / ${tab.name} before cleanup`
+        const blocked = await surface.inspect(tab).catch(() => 'unknown') === 'blocked'
+        retain({ terminal: descriptor(tab), resumeHandle: handle(), reason, ...(blocked && { blocked: true }) })
+        check(false, 'PREPARE_CLEANUP_REQUIRED', reason)
+      }
+    }
+    if (file && !saved && !(error instanceof Fault && error.code === 'PREPARE_CLEANUP_REQUIRED')) unlinkSync(file)
     throw error
   } finally { if (existsSync(proof)) unlinkSync(proof) }
   const owned = tab
-  const terminal = JSON.stringify({ tab: owned, resource, owner: claim, endpoint })
-  const resumeHandle = file ?? (id ? `agy:${id}` : `unregistered:${resource}`)
+  const terminal = descriptor(owned)
+  const resumeHandle = handle()
+  const blocked = { state: 'blocked', reason: `Inspect Herdr ${owned.tabId} / ${owned.name}: approval or question requires a human decision.` } as const
   let state: Observation = { state: 'idle' }
   let released = false
   async function release() {
@@ -116,9 +135,14 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
     evidence: { ...intent, resumeHandle, claim, terminal },
     observe: () => state,
     async refresh() {
-      const health = policy() === 'disabled' ? 'unknown' : await surface.inspect(owned).catch(() => 'unknown')
+      if (policy() === 'disabled') {
+        state = { state: 'unknown', reason: `Herdr ${owned.tabId}: disabled or session changed`, disabled: true }
+        return
+      }
+      const health = await surface.inspect(owned).catch(() => 'unknown')
       state = health === 'idle' || health === 'busy' ? { state: health }
-        : { state: 'unknown', reason: `Herdr ${owned.tabId}: ${health}`, ...(health === 'missing' && { missing: true }) }
+        : health === 'blocked' ? blocked
+          : { state: 'unknown', reason: `Herdr ${owned.tabId}: ${health}`, ...(health === 'missing' && { missing: true }) }
     },
     async deliver(packet) {
       if (policy() !== 'enabled') return { status: 'rejected', reason: 'Terminal or model access disabled' }
@@ -134,8 +158,10 @@ export async function prepareTerminal(runtime: string, cwd: string, surface: Her
           : `Run anchor identity; anchor session set ${trackId} --conversation "$ANTIGRAVITY_CONVERSATION_ID"; anchor mailbox review ${packet.batchId}. Then anchor mailbox ack <all item IDs>.`,
         'Check authority separately. Report before returning; user and firstmate are distinct targets. ACK is not settlement.',
       ].join('\n')
-      await surface.prompt(owned, text)
-      return { status: 'accepted' }
+      const deferred = await surface.prompt(owned, text)
+      if (!deferred) return { status: 'accepted' }
+      state = deferred === 'blocked' ? blocked : { state: 'busy' }
+      return { status: 'not-sent', reason: deferred === 'blocked' ? blocked.reason : 'Terminal became busy before submission' }
     },
     async abandon() {
       await release()

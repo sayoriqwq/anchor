@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -57,7 +57,7 @@ async function lab(t) {
   const view = async () => ok(await r.wire(operator, 'view'))
   const mate = () => ({ file: port.tabs.at(-1).env.ANCHOR_AUTH_FILE, generation: Number(port.tabs.at(-1).env.ANCHOR_GENERATION) })
   const tell = () => r.wire(fm, 'tell', { trackId, mode: 'queue', envelope: { agentContent: { text: '检查', form: 'Fact' } } })
-  return { ...r, fm, tool, port, view, mate, tell, async restart() { await close(); await open() } }
+  return { ...r, fm, tool, port, view, mate, tell, tryStop: () => ws.tryStop(), async restart() { await close(); await open() } }
 }
 function piReady(t, host) {
   if (host !== 'pi') return
@@ -189,6 +189,8 @@ test('real Astra high preset → Max via Pi tool and CLI; AGY effort override, p
   const agy = await tool('handover_managed', { trackId, preset: 'neon', effort: 'high', mode: 'managed', expectedGeneration: 1, takeoverBasis: 'explicit effort' })
   assert.equal(agy.assignment.effort, 'high')
   assert.deepEqual(port.tabs.at(-1).argv.slice(-2), ['--effort', 'high'])
+  denied(await cmd('suspend', trackId, '--expected-gen', '2'), 'NO_SESSION_REFERENCE')
+  ok(await wire(mate(), 'session.set', { trackId, conversation: 'effort-high' }))
   ok(await cmd('suspend', trackId, '--expected-gen', '2'))
   denied(await cmd('resume', trackId, '--expected-gen', '2', '--effort', 'xhigh'), 'PRESET_CONFLICT')
   const switched = ok(await cmd('handover', trackId, '--preset', 'gpt-astra', '--thinking', 'max', '--expected-gen', '2', '--basis', 'Astra Max'))
@@ -205,6 +207,25 @@ test('real Astra high preset → Max via Pi tool and CLI; AGY effort override, p
   const cliLaunch = ok(await cmd('dispatch', other, '--preset', 'gpt-astra', '--thinking', 'max'))
   assert.equal(cliLaunch.assignment.thinking, 'max')
   assert.equal(port.tabs.at(-1).argv.at(-1), 'max')
+})
+
+test('bare open and resume dry-run reject changing the original effort or launch mode before sending work', async t => {
+  const { root, runtime, tool, operator, port } = await lab(t)
+  copyFileSync(operator.file, join(runtime, 'operator.key'))
+  await tool('dispatch', { trackId, preset: 'neon', effort: 'high' })
+  const cmd = async (...args) => {
+    const env = { PATH: process.env.PATH, HOME: root, ANCHOR_RUNTIME: runtime, PI_OFFLINE: '1' }
+    const result = await promisify(execFile)(process.execPath, ['bin/anchor', '-w', root, '--operator', '--json', '--dry-run', ...args], { env }).catch(e => e)
+    return JSON.parse(result.stdout)
+  }
+  for (const prefix of [['--track', trackId], ['resume', trackId]]) {
+    denied(await cmd(...prefix, '--headless'), 'PRESET_CONFLICT')
+    denied(await cmd(...prefix, '--effort', 'max'), 'PRESET_CONFLICT')
+    const compatible = await cmd(...prefix, '--interactive', '--effort', 'high')
+    assert.ok(compatible.dryRun || compatible.ok)
+  }
+  assert.equal(port.tabs.length, 1)
+  assert.equal(port.prompts.length, 1)
 })
 
 test('interactive opt-in is independent from headless SDK networking; explicit off and offline always win', () => {
@@ -255,10 +276,222 @@ test('interactive phase boundary rotates only for new idle work, fences busy/dis
   assert.equal(port.panes.length, 0)
 })
 
+test('Herdr blocked is actionable once per episode, never permission to send or close; queue resumes at idle', async t => {
+  const { port, tool, tell, mate, wire, view, fm } = await lab(t)
+  await tool('dispatch', { trackId })
+  const agent = port.agents[0]
+  const alerts = async () => (await view()).inbox.map(i => i.detail.notice).filter(n => n?.kind === 'host-blocked')
+  const observed = state => until(async () => (await view()).now[0].presence.state === state)
+  agent.agent_status = 'working'
+  ok(await tell()); await observed('busy')
+  assert.deepEqual(await alerts(), [])
+  agent.agent_status = 'blocked'; agent.interactive_ready = false
+  ok(await tell()); await observed('blocked')
+  const [alert] = await alerts()
+  assert.match(alert.summary, /sample.*(review|inspect)/i)
+  assert.match(alert.evidence, /t1/)
+  const stop = () => wire(fm, 'assignment.revoke', { trackId, reason: 'stop', expectedGeneration: 1 })
+  denied(await stop(), 'MANAGED_BUSY')
+  assert.equal((await alerts()).length, 1)
+  ok(await wire(fm, 'notice.ack', { noticeId: alert.noticeId }))
+  denied(await stop(), 'MANAGED_BUSY')
+  assert.equal((await alerts()).length, 0)
+  assert.equal(port.prompts.length, 1)
+  assert.equal(port.panes.length, 1)
+  agent.agent_status = 'idle'; agent.interactive_ready = true
+  ok(await tell()); await until(() => port.prompts.length === 2)
+  assert.equal(ok(await wire(mate(), 'mailbox.pull')).queue.filter(i => i._tag === 'Tell').length, 3)
+  agent.agent_status = 'blocked'
+  denied(await stop(), 'MANAGED_BUSY')
+  assert.notEqual((await alerts())[0].noticeId, alert.noticeId)
+  assert.ok(!port.calls.some(a => a.includes('send-keys') || a.includes('--dangerously-skip-permissions')))
+})
+
+test('Herdr explicitly rejects the first prompt as blocked: no phantom receipt; queue resumes once after human intervention', async t => {
+  const { port, tool, tell, view, wire, mate } = await lab(t)
+  port.blockPrompt = true
+  const first = await tool('dispatch', { trackId })
+  assert.equal(first.followUp.status, 'repair')
+  const held = await view()
+  assert.equal(held.now[0].presence.state, 'blocked')
+  assert.deepEqual(held.inbox.map(i => i.detail.notice.kind), ['host-blocked'])
+  assert.equal(held.deliveries.length, 0)
+  assert.equal(ok(await wire(mate(), 'mailbox.pull')).queue.length, 0)
+  port.blockPrompt = false
+  port.agents[0].agent_status = 'idle'
+  ok(await tell())
+  await until(() => port.prompts.length)
+  const mail = ok(await wire(mate(), 'mailbox.pull'))
+  assert.deepEqual(mail.queue.map(i => i._tag).sort(), ['Brief', 'Tell'])
+  assert.equal(port.prompts.length, 1)
+})
+
+test('startup permission dialog: no assignment, no blind close or duplicate; inspect, remove and reconcile the failed start', async t => {
+  const { port, tool, view, wire, operator } = await lab(t)
+  port.startBlocked = true
+  await assert.rejects(tool('dispatch', { trackId }), /PREPARE_CLEANUP_REQUIRED/)
+  const before = await view()
+  assert.equal(before.now[0].assignment, null)
+  assert.equal(before.inbox.filter(i => i.detail.notice.kind === 'host-blocked').length, 1)
+  assert.equal(port.panes.length, 1)
+  assert.equal(port.prompts.length, 0)
+  await assert.rejects(tool('dispatch', { trackId }), /CLEANUP_REQUIRED/)
+  assert.equal(port.tabs.length, 1)
+  const [{ resourceId }] = before.cleanup
+  const cleanup = () => wire(operator, 'assignment.cleanup', { trackId, resourceId })
+  assert.equal(ok(await cleanup()).followUp.status, 'repair')
+  assert.equal(port.panes.length, 1)
+  port.panes.length = port.agents.length = 0
+  assert.equal(ok(await cleanup()).followUp.status, 'ready')
+  port.startBlocked = false
+  assert.equal((await tool('dispatch', { trackId })).assignment.generation, 1)
+})
+
+test('signal stop gate refreshes instead of trusting cached idle; unresolved AGY survives even direct finalization', async t => {
+  const { port, tool, tryStop, restart, view, wire, operator, mate } = await lab(t)
+  await tool('dispatch', { trackId })
+  const first = mate()
+  const agent = port.agents[0]
+  for (const state of ['working', 'blocked', 'unknown', 'idle']) {
+    agent.agent_status = state
+    const n = port.calls.length
+    assert.equal(await tryStop(), false)
+    assert.ok(port.calls.length > n)
+    assert.equal(port.panes.length, 1)
+  }
+  assert.ok((await view()).inbox.some(i => i.detail.notice.kind === 'registration-required'))
+  await restart()
+  assert.equal(port.panes.length, 1)
+  assert.ok(existsSync(first.file))
+  assert.equal((await view()).now[0].connection, 'rebind-required')
+  denied(await wire(first, 'report', { trackId, report }), 'STALE_BINDING')
+  denied(await wire(operator, 'assignment.resume', resume), 'PRESENCE_UNKNOWN')
+})
+
+test('unregistered AGY idle at scope close keeps its only live conversation, not a fake resumable suspension', async t => {
+  const { port, tool, restart, view, mate } = await lab(t)
+  await tool('dispatch', { trackId })
+  const first = mate()
+  await restart()
+  assert.equal(port.panes.length, 1)
+  assert.ok(existsSync(first.file))
+  assert.equal((await view()).now[0].connection, 'rebind-required')
+})
+
+for (const verb of ['assignment.revoke', 'track.retire']) test(`unreachable old Herdr after daemon loss: ${verb} fences authority; residual must be reconciled before replacement`, async t => {
+  const { port, tool, restart, wire, operator, mate, view, key } = await lab(t)
+  await tool('dispatch', { trackId })
+  const first = mate()
+  ok(await wire(first, 'session.set', { trackId, conversation: 'old-conv' }))
+  const agent = port.agents[0]
+  agent.agent_status = 'working' // emulate lost owner with old tab still live across reopen
+  await restart()
+  const changed = verb === 'assignment.revoke' ? { terminal: 'none' } : { terminal: 'herdr', herdrSession: 'other' }
+  saveGlobalConfig({ ...cfg, surface: changed })
+  const calls = port.calls.length
+  denied(await wire(operator, 'assignment.resume', resume), 'PRESENCE_UNKNOWN')
+  denied(await wire(operator, 'assignment.handover', { trackId, expectedGeneration: 1, takeoverBasis: 'change', mode: 'managed' }), 'PRESENCE_UNKNOWN')
+  const k = key()
+  const { echo } = ok(await wire(operator, 'assignment.handover', { trackId, expectedGeneration: 1, takeoverBasis: 'change', claim: k.claim, host: 'pi', model: 'mock' }))
+  denied(await wire(k, 'assignment.confirm', { echo, resumeHandle: 'external' }), 'PRESENCE_UNKNOWN')
+  const fields = verb === 'assignment.revoke' ? { expectedGeneration: 1 } : { review: { _tag: 'None' }, remaining: { _tag: 'NoneRemaining' } }
+  const result = ok(await wire(operator, verb, { trackId, reason: 'explicit', ...fields }))
+  assert.equal(result.followUp.status, 'repair')
+  assert.equal(port.calls.length, calls)
+  denied(await wire(first, 'report', { trackId, report }), 'STALE_BINDING')
+  const [{ resourceId, reason }] = (await view()).cleanup
+  assert.equal(resourceId, port.tabs[0].env.ANCHOR_RESOURCE)
+  assert.match(reason, /Herdr|terminal/)
+  const cleanup = () => wire(operator, 'assignment.cleanup', { trackId, resourceId })
+  await restart()
+  assert.equal(ok(await cleanup()).followUp.status, 'repair')
+  assert.equal(port.calls.length, calls)
+  if (verb === 'assignment.revoke') {
+    denied(await wire(operator, 'assignment.dispatch', { trackId, expectedGeneration: 1 }), 'CLEANUP_REQUIRED')
+    denied(await wire(operator, 'assignment.attach', { trackId, expectedGeneration: 1, claim: key().claim, host: 'pi', model: 'mock' }), 'CLEANUP_REQUIRED')
+  }
+  saveGlobalConfig(cfg)
+  for (const state of ['working', 'idle']) {
+    agent.agent_status = state
+    assert.equal(ok(await cleanup()).followUp.status, 'repair')
+    assert.equal(port.panes.length, 1)
+    assert.ok(existsSync(first.file))
+  }
+  assert.ok(!port.calls.some(a => a[1] === 'close'))
+  port.panes.length = port.agents.length = 0
+  assert.equal(ok(await cleanup()).followUp.status, 'ready')
+  assert.deepEqual((await view()).cleanup, [])
+  assert.equal(existsSync(first.file), false)
+  if (verb === 'assignment.revoke') assert.equal(ok(await wire(operator, 'assignment.dispatch', { trackId, expectedGeneration: 1 })).assignment.generation, 2)
+  else assert.equal((await view()).now.length, 0)
+})
+
+test('hot disable does not trap the daemon: explicit revoke fences an unreachable terminal without closing its tab', async t => {
+  const { tool, wire, fm, mate, port, tryStop } = await lab(t)
+  await tool('dispatch', { trackId })
+  const old = mate()
+  saveGlobalConfig({ ...cfg, surface: { terminal: 'none' } })
+  const calls = port.calls.length
+  assert.equal(await tryStop(), false)
+  const { followUp } = ok(await wire(fm, 'assignment.revoke', { trackId, expectedGeneration: 1, reason: 'unreachable' }))
+  assert.equal(followUp.status, 'repair')
+  denied(await wire(old, 'report', { trackId, report }), 'STALE_BINDING')
+  assert.equal(port.calls.length, calls)
+  saveGlobalConfig(cfg)
+  const cleanup = () => wire(fm, 'assignment.cleanup', { trackId, resourceId: followUp.resourceId })
+  assert.equal(ok(await cleanup()).followUp.status, 'repair')
+  assert.equal(port.panes.length, 1)
+  port.agents.length = port.panes.length = 0
+  assert.equal(ok(await cleanup()).followUp.status, 'ready')
+  assert.equal(await tryStop(), true)
+})
+
+test('SIGKILL the isolated Fleet owner; a real offline daemon can revoke without contacting Herdr and persists cleanup across restart', async t => {
+  const r = rig(t)
+  mkdirSync(r.runtime, { mode: 0o700 })
+  copyFileSync(r.key().file, r.operator.file)
+  // The temporary owner runs the real writer + Fleet with only the terminal substituted. No graceful close.
+  const owner = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { randomUUID } from 'node:crypto'
+    import { Workspaces, digest } from './dist/daemon/workspaces.js'
+    import { configured } from './dist/managed/drivers.js'
+    import { readSecretFile } from './dist/client/wire.js'
+    import { saveGlobalConfig } from './dist/surface/config.js'
+    import { terminal } from './test/terminal.mjs'
+    const port = terminal(), caller = digest(readSecretFile(${JSON.stringify(r.operator.file)}))
+    saveGlobalConfig(${JSON.stringify(cfg)})
+    const ws = new Workspaces(${JSON.stringify(r.runtime)}, caller, ${JSON.stringify(r.socketPath)}, configured(${JSON.stringify(r.runtime)}, () => port.surface))
+    const write = command => ws.call({ workspace: ${JSON.stringify(r.root)}, opId: randomUUID(), command }, { caller, generation: undefined })
+    await write({ verb: 'workspace.init', name: 'crash' })
+    await write({ verb: 'track.open', ...${JSON.stringify(track)} })
+    await write({ verb: 'assignment.dispatch', trackId: 'sample' })
+    process.send(port.tabs[0].env.ANCHOR_RESOURCE)
+    setInterval(() => {}, 1000)
+  `], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], env: { HOME: r.base, TMPDIR: r.base, PATH: process.env.PATH,
+    ANCHOR_CONFIG_DIR: join(r.base, 'owner-cfg'), PI_OFFLINE: '1' } })
+  t.after(() => { if (owner.exitCode === null && !owner.signalCode) owner.kill('SIGKILL') })
+  const [resourceId] = await once(owner, 'message', { signal: AbortSignal.timeout(6000) })
+  owner.kill('SIGKILL'); await once(owner, 'exit')
+  const stale = { file: join(r.runtime, 'keys', `mate-${resourceId}.key`), generation: 1 }
+  await r.start() // real main.ts with private runtime, no inherited configuration, no Herdr
+  denied(await r.wire(r.operator, 'assignment.resume', resume), 'PRESENCE_UNKNOWN')
+  assert.equal(ok(await r.wire(r.operator, 'assignment.revoke', { trackId, expectedGeneration: 1, reason: 'cancel' })).followUp.status, 'repair')
+  denied(await r.wire(stale, 'report', { trackId, report }), 'STALE_BINDING')
+  await r.stop(); await r.start()
+  const after = ok(await r.wire(r.operator, 'view'))
+  assert.equal(after.now[0].assignment, null)
+  assert.equal(after.cleanup[0].resourceId, resourceId)
+  assert.match(after.cleanup[0].reason, /Herdr.*t1/)
+})
+
 test('registered AGY after graceful restart resumes only the saved conversation, never replays an unconfirmed batch', async t => {
-  const { port, view, tool, wire, mate, operator, restart } = await lab(t)
+  const { port, view, tool, wire, mate, operator, restart, tryStop } = await lab(t)
   await tool('dispatch', { trackId })
   ok(await wire(mate(), 'session.set', { trackId, conversation: 'real-conversation' }))
+  port.agents[0].agent_status = 'working'
+  assert.equal(await tryStop(), false)
+  port.agents[0].agent_status = 'idle'
+  assert.equal(await tryStop(), true)
   await restart()
   assert.equal((await view()).now[0].connection, 'rebind-required')
   ok(await wire(operator, 'assignment.resume', resume))
@@ -301,6 +534,20 @@ test('real CLI and daemon: manual start, hot reload, disabled surface and disabl
     assert.equal(ok(await cli('view')).now[0].assignment, null)
     assert.match((await cli('--track', 'sample', '--host', 'agy', '--effort', 'xhigh', '--conversation', 'conv', '--dry-run')).message, /conv/)
   } finally { process.kill(pid, 'SIGTERM'); await delay(200) }
+})
+
+test('Firstmate open uses a unique legal Herdr 22 name even without a managed resource', async t => {
+  const r = rig(t)
+  await r.setup()
+  process.env.ANCHOR_RUNTIME = r.runtime
+  process.env.ANCHOR_CONFIG_DIR = join(r.base, 'config')
+  t.after(() => { delete process.env.ANCHOR_RUNTIME; delete process.env.ANCHOR_CONFIG_DIR })
+  const port = terminal()
+  const open = () => openStation({ workspace: r.root, herdr: port.surface })
+  const first = await open(), next = await open()
+  assert.match(first.herdr.name, /^[a-z][a-z0-9_-]{0,31}$/)
+  assert.notEqual(next.herdr.name, first.herdr.name)
+  assert.equal(port.agents[0].display_agent, 'firstmate')
 })
 
 test('nonzero local Pi launch is not success', async t => {

@@ -23,16 +23,27 @@ export function terminal() {
       return reply({ workspace, tab: pane, root_pane: pane })
     }
     if (noun === 'agent' && action === 'start') {
+      // Herdr 0.9.5 --skill: names have a 32-byte ASCII grammar, unique among live agents.
+      assert.match(name, /^[a-z][a-z0-9_-]{0,31}$/)
+      assert.ok(!agents.some(a => a.name === name), 'duplicate live name')
       if (port.failStart) throw Error('start failed')
       const host = arg('--kind')
       const t = tabs.find(t => t.pane.pane_id === arg('--pane'))
       t.argv = args.slice(args.indexOf('--') + 1)
       t.pane.agent = host
       agents.push({ ...t.pane, name, agent_status: 'idle', interactive_ready: true })
+      if (port.startBlocked) {
+        Object.assign(agents.at(-1), { agent_status: 'blocked', interactive_ready: false })
+        throw Error('agent_not_ready') // Herdr keeps the name available to the human
+      }
       await port.onReady?.(t, host)
       return reply({ type: 'agent_started', agent: agents.at(-1), argv: port.wrongArgv ? [host, 'other'] : [host, ...t.argv] })
     } else if (noun === 'agent' && action === 'prompt') {
       assert.ok(agents.some(a => a.name === name && a.agent_status === 'idle'))
+      if (port.blockPrompt) {
+        agents.find(a => a.name === name).agent_status = 'blocked'
+        return { stdout: JSON.stringify({ error: { code: 'agent_blocked', message: 'dialog' } }), stderr: '' }
+      }
       if (port.failPrompt) throw Error('uncertain prompt')
       port.prompts.push(args[3])
       return reply({ type: 'agent_prompted', agent: agents.find(a => a.name === name) })

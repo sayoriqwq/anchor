@@ -2,12 +2,11 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { decode, requireThat as check, ViewSummary } from '../wire/schema.js'
 import { start } from '../client/start.js'
 import { call, readSecretFile } from '../client/wire.js'
 import {
-  loadGlobalConfig, resolveRolePreset, resolveRuntimeSocket, resolveWorkspaceAddress,
+  loadGlobalConfig, piPackagePath, resolveRolePreset, resolveRuntimeSocket, resolveWorkspaceAddress,
   type AgyEffortLevel, type HostKind, type ThinkingLevel,
 } from './config.js'
 import { createHerdrSurface, type HerdrSurface } from './herdr.js'
@@ -34,14 +33,15 @@ export async function openStation(options: OpenOptions) {
   const lease = view.lease as { generation: number } | null
   const profile = resolveRolePreset(cfg, 'firstmate', options)
   check((!profile.host || profile.host === 'pi') && !options.headless && !options.effort && !options.conversationId, 'HOST_MISMATCH')
-  const args = ['-e', fileURLToPath(new URL('../..', import.meta.url))]
+  const agentDir = profile.piAgentDir ?? process.env.PI_CODING_AGENT_DIR
+  const args = ['-e', piPackagePath(agentDir)]
   if (profile.model) args.push('--model', profile.model)
   if (profile.thinking) args.push('--thinking', profile.thinking)
   const env = {
     ANCHOR_RUNTIME: runtime, ANCHOR_WORKSPACE: workspace, ANCHOR_OPERATOR_FILE: operatorFile,
     ANCHOR_ROLE: 'firstmate', ANCHOR_AUTOCONNECT: '1', ANCHOR_AUTH_FILE: '', ANCHOR_RESOURCE: '',
     ANCHOR_TAKEOVER: options.takeoverNew && lease ? String(lease.generation) : '',
-    ...(profile.piAgentDir && { PI_CODING_AGENT_DIR: profile.piAgentDir }),
+    ...(agentDir && { PI_CODING_AGENT_DIR: agentDir }),
     ...(process.env.ANCHOR_CONFIG_DIR && { ANCHOR_CONFIG_DIR: process.env.ANCHOR_CONFIG_DIR }),
   }
   const command = ['pi', ...args]

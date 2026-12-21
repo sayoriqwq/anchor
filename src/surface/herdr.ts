@@ -1,11 +1,15 @@
 // North projects/anchor/surface: a terminal is optional. Never submit shell text or infer conversation IDs.
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { requireThat as check } from '../wire/schema.js'
 import type { SurfaceConfig } from './config.js'
 
 const exec = promisify(execFile)
+// Herdr 0.9.5 / protocol 22: [a-z][a-z0-9_-]{0,31}, unique among live agents.
+export function herdrAgentName(resource: string) {
+  return `anc-${createHash('sha256').update(resource).digest('hex').slice(0, 28)}`
+}
 export type HerdrRunner = (args: readonly string[]) => Promise<{ stdout: string; stderr: string }>
 export interface HerdrTabSpec {
   readonly workspaceLabel: string
@@ -15,7 +19,7 @@ export interface HerdrTabSpec {
   readonly env?: Readonly<Record<string, string>>
   readonly display?: string
   readonly resource?: string
-  readonly focus?: boolean
+  readonly focus?: false // navigation is a separate, explicit user action
 }
 interface Pane { workspace_id: string; tab_id: string; pane_id: string; terminal_id: string; agent?: string; display_agent?: string }
 interface Agent extends Pane { name?: string; agent_status: string; interactive_ready?: boolean; launch_pending?: boolean }
@@ -25,15 +29,15 @@ interface Snapshot {
   agents: Agent[]
 }
 export interface Tab { workspaceId: string; tabId: string; paneId: string; terminalId: string; name: string; host: string }
-export type Health = 'idle' | 'busy' | 'missing' | 'unknown'
+export type Health = 'idle' | 'busy' | 'blocked' | 'missing' | 'unknown'
 export interface HerdrSurface {
   readonly enabled: boolean
   status(): Promise<{ enabled: boolean; available: boolean; socket?: string; reason?: string }>
   notify(title: string, body: string, level: 'request' | 'done'): Promise<boolean>
-  openTab(spec: HerdrTabSpec): Promise<({ ok: true } & Tab) | { ok: false; reason: string; residual?: Tab }>
+  openTab(spec: HerdrTabSpec): Promise<({ ok: true } & Tab) | { ok: false; reason: string; residual?: Tab; blocked?: true }>
   metadata(pane: string, display?: string): Promise<boolean>
   inspect(tab: Tab): Promise<Health>
-  prompt(tab: Tab, text: string): Promise<void>
+  prompt(tab: Tab, text: string): Promise<void | 'blocked' | 'busy'>
   focusTab(tabId: string): Promise<boolean>
   focusStation(display: string, resource?: string): Promise<boolean>
   release(tab: Tab): Promise<void>
@@ -78,8 +82,10 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
     if (!panes.length && !named.length && !s.panes.some(p => p.terminal_id === tab.terminalId)) return 'missing'
     if (panes.length !== 1 || !matches(panes[0]!, tab)) return 'unknown'
     const agent = named[0]
-    if (!agent || named.length !== 1 || !matches(agent, tab) || agent.launch_pending) return 'unknown'
-    if (agent.agent_status === 'working' || agent.agent_status === 'blocked') return 'busy'
+    if (!agent || named.length !== 1 || !matches(agent, tab)) return 'unknown'
+    if (agent.agent_status === 'blocked') return 'blocked'
+    if (agent.launch_pending) return 'unknown'
+    if (agent.agent_status === 'working') return 'busy'
     return agent.interactive_ready !== false && ['idle', 'done'].includes(agent.agent_status) ? 'idle' : 'unknown'
   }
   const metadata = (pane: string, display?: string) => action(['pane', 'report-metadata', pane, '--source', 'anchor',
@@ -87,7 +93,7 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
   async function release(tab: Tab) {
     const health = await inspect(tab)
     if (health === 'missing') return
-    check(health === 'idle', health === 'busy' ? 'MANAGED_BUSY' : 'UNOWNED_HANDLE')
+    check(health === 'idle', health === 'busy' || health === 'blocked' ? 'MANAGED_BUSY' : 'UNOWNED_HANDLE')
     await request(['tab', 'close', tab.tabId])
   }
   return {
@@ -117,12 +123,12 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
         const tabId = created.tab?.tab_id
         const { pane_id: paneId, terminal_id: terminalId } = created.root_pane ?? {}
         check(workspaceId && tabId && paneId && terminalId, 'BAD_SNAPSHOT', 'Missing Herdr launch coordinates')
-        const name = `anchor-${spec.resource ?? randomUUID()}`
+        const name = herdrAgentName(spec.resource ?? randomUUID())
         tab = { workspaceId, tabId, paneId, terminalId, name, host }
         if (!ws) await request(['tab', 'rename', tabId, spec.tabLabel])
         // Herdr 22 checks this exact agent kind and terminal for interactive readiness before returning.
         const started = await request(['agent', 'start', name, '--kind', host, '--pane', paneId, '--', ...argv])
-        check(started.type === 'agent_started' && started.agent && matches(started.agent, tab) &&
+        check(started.type === 'agent_started' && started.agent?.name === name && matches(started.agent, tab) &&
           Array.isArray(started.argv) && argv.every((arg, i) => started.argv.at(i - argv.length) === arg), 'LAUNCH_MISMATCH')
         check(await inspect(tab) === 'idle', 'NOT_READY')
         check(await metadata(paneId, spec.display ?? spec.tabLabel), 'HOST_FAILURE', 'Cannot mark Herdr station')
@@ -136,24 +142,40 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
             const p = panes[0]
             if (p && panes.length === 1 && !p.agent && p.pane_id === tab.paneId && p.terminal_id === tab.terminalId &&
               !s.agents.some(a => a.terminal_id === tab?.terminalId)) await request(['tab', 'close', tab.tabId])
-            else await release(tab)
+            else if (await inspect(tab) === 'blocked') {
+              return { ok: false, blocked: true, residual: tab, reason: `Inspect Herdr ${tab.tabId} / ${tab.name}: startup needs a human decision` }
+            } else await release(tab)
           } catch { return { ok: false, reason: `Start failed; inspect ${tab.tabId} / ${tab.name}`, residual: tab } }
         }
         return { ok: false, reason: error instanceof Error && error.name === 'Fault' ? error.message : 'Herdr start or readiness failed' }
       }
     },
     async prompt(tab, text) {
-      check(await inspect(tab) === 'idle', 'NOT_IDLE')
-      const receipt = await request(['agent', 'prompt', tab.name, text])
-      check(receipt.type === 'agent_prompted' && receipt.agent?.name === tab.name && matches(receipt.agent, tab), 'DELIVERY_UNCERTAIN')
+      const health = await inspect(tab)
+      if (health === 'blocked' || health === 'busy') return health
+      check(health === 'idle', 'NOT_IDLE')
+      // Herdr 22 explicitly guarantees agent_blocked is returned *before* input. A timeout,
+      // unstructured CLI error or mismatched receipt is not that guarantee: never auto-replay it.
+      const result = await run(['agent', 'prompt', tab.name, text]).catch((e: unknown) => {
+        if (e && typeof e === 'object' && 'stdout' in e && typeof e.stdout === 'string') {
+          const failure = JSON.parse(e.stdout)
+          if (!failure.result && failure.error?.code === 'agent_blocked') return { stdout: e.stdout }
+        }
+        throw e
+      })
+      const { result: receipt, error } = JSON.parse(result.stdout)
+      if (!receipt && error?.code === 'agent_blocked') return 'blocked'
+      check(!error && receipt?.type === 'agent_prompted' && receipt.agent?.name === tab.name && matches(receipt.agent, tab), 'DELIVERY_UNCERTAIN')
+      return undefined
     },
     focusTab: tabId => action(['tab', 'focus', tabId]),
     async focusStation(display, resource) {
       if (!enabled) return false
       const s = await snapshot()
-      const candidates = s.agents.filter(a => a.display_agent === display && (!resource || a.name === `anchor-${resource}`))
+      const name = resource && herdrAgentName(resource)
+      const candidates = s.agents.filter(a => a.display_agent === display && (!name || a.name === name))
       const a = candidates[0]
-      if (candidates.length !== 1 || !a || a.launch_pending || !a.agent) return false
+      if (candidates.length !== 1 || !a || a.launch_pending || !a.agent || (name && s.agents.filter(x => x.name === name).length !== 1)) return false
       const panes = s.panes.filter(p => p.tab_id === a.tab_id)
       return panes.length === 1 && panes[0]?.terminal_id === a.terminal_id && panes[0].pane_id === a.pane_id &&
         panes[0].agent === a.agent && action(['tab', 'focus', a.tab_id])

@@ -59,6 +59,7 @@ export class Workspaces {
   readonly operator: string
   readonly endpoint: string
   readonly #drivers: Drivers | undefined
+  #sealed = false
   constructor(runtime: string, operator: string, endpoint: string, drivers?: Drivers) {
     this.#drivers = drivers
     this.runtime = runtime
@@ -90,6 +91,7 @@ export class Workspaces {
   }
   #registration(name: string) { return join(this.runtime, `workspace-${digest(parseId(name))}`) }
   #resolve(address: string, init = false) {
+    check(!this.#sealed, 'DISCONNECTED')
     const alias = address.startsWith('@')
     check(!init || !alias, 'ABSOLUTE_WORKSPACE_REQUIRED')
     const path = alias ? readFileSync(this.#registration(address.slice(1)), 'utf8') : address
@@ -214,7 +216,15 @@ export class Workspaces {
   #hint(w: Workspace) {
     Effect.runSync(PubSub.publish(w.changes, undefined))
   }
-  get busy() { return [...this.#open.values()].some(w => w.fleet.busy) }
+  async tryStop() {
+    const fleets = [...this.#open.values()].map(w => w.fleet)
+    const checks = await Promise.all(fleets.map(f => f.probeStop()))
+    if (this.#sealed || this.#open.size !== fleets.length || checks.some(valid => !valid())) return false
+    // Seal all lanes in one synchronous step. A refused stop leaves every workspace usable.
+    this.#sealed = true
+    for (const fleet of fleets) fleet.seal()
+    return true
+  }
   async close() {
     this.#open.clear()
     await Effect.runPromise(Scope.close(this.#scope, Exit.void))

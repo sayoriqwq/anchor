@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import * as S from 'effect/Schema'
 import { decode, fault, Fault, Read, requireThat as check, StatusResult, type Response } from '../wire/schema.js'
 import { start } from './start.js'
@@ -14,6 +15,7 @@ import {
 } from '../surface/config.js'
 import { createHerdrSurface } from '../surface/herdr.js'
 import { openStation } from '../surface/launch.js'
+import { checkResume, inspectTrack } from '../surface/mate.js'
 import { navigateStation, runStandaloneOverlay } from '../surface/overlay.js'
 
 const isRead = S.is(Read)
@@ -291,8 +293,17 @@ async function main() {
     check(st.state === 'read', 'WIRE_UNAVAILABLE')
     const info = parseStatus(st.result)
     process.kill(info.pid, 'SIGTERM')
-    console.log(JSON.stringify({ state: 'read', result: { stopped: info.pid, daemonId: info.daemonId } }))
-    return
+    // A signal is only a request: the daemon can decline it after a fresh station check.
+    for (let i = 0; i < 200; i++) {
+      await delay(50)
+      try { process.kill(info.pid, 0) }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e
+        console.log(JSON.stringify({ state: 'read', result: { stopped: info.pid, daemonId: info.daemonId } }))
+        return
+      }
+    }
+    throw fault('IN_FLIGHT', 'Stop not confirmed. Check daemon status, managed activity and AGY registration before retrying.')
   }
 
   const workspace = resolveWorkspaceAddress(values.workspace)
@@ -333,7 +344,15 @@ async function main() {
   check(!read || !values.op, 'READ_ONLY')
   const input = { workspace, command, ...(!read && { opId: values.op ?? randomUUID() }) }
   const pretty = Boolean(values.pretty) || (Boolean(parsed) && !values.json && !hasStdinJson && Boolean(process.stdout.isTTY))
-  if (values['dry-run']) { console.log(JSON.stringify({ dryRun: true, command })); return }
+  if (values['dry-run']) {
+    if (verb === 'assignment.resume' && typeof command.trackId === 'string') {
+      const track = await inspectTrack(access, workspace, command.trackId)
+      checkResume(track.assignment, command.launchMode, command.effort)
+      check(track.generation === command.expectedGeneration, 'STALE_BINDING')
+    }
+    console.log(JSON.stringify({ dryRun: true, command }))
+    return
+  }
   print(await call(access, input), {
     pretty,
     verb,
