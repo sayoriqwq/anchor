@@ -52,7 +52,7 @@ function stub(r) {
   })
   const command = action => commands.get('anchor').handler(action, ctx)
   const run = async (name, args = {}) => ok((await tools.get('anchor_' + name).execute('call', args)).details)
-  return { tools, ctx, status, notices, messages, widgets, entries, command, run, handlers, root: r.root }
+  return { commands, tools, ctx, status, notices, messages, widgets, entries, command, run, handlers, root: r.root }
 }
 
 test('Pi entry: loading is passive, observer cannot write/nudge, exact role tools, coalesced zero-turn attention and targeted callback', async t => {
@@ -391,4 +391,56 @@ test('Pi surface widgets (/anchor view, /anchor focus) stay zero-turn and isolat
   const session = await driver.prepare({ kind: 'new', resourceId: 'ro-1', workspace: 'area', trackId, generation: 1,
     daemonId: 'd', profile: driver.resolve({}) }, () => {})
   try { assert.equal(session.observe().state, 'idle') } finally { await session.release() }
+})
+
+test('Pi Tier-2 surface: /crew overlay live SSE, anchor_bash 5s auto-background (online followUp & offline Notice), ANCHOR_AUTOCONNECT opt-in', async t => {
+  const r = rig(t)
+  setupPi(t, r)
+  const ui = stub(r)
+  const { mate } = await r.setup()
+  // Bare session_start stays passive when ANCHOR_AUTOCONNECT is unset
+  await ui.handlers.get('session_start')({}, ui.ctx)
+  assert.equal(ui.status.length, 0)
+
+  // Opt-in ANCHOR_AUTOCONNECT=1 with ANCHOR_TAKEOVER=1 connects on session_start (used only by `anchor open`)
+  process.env.ANCHOR_AUTOCONNECT = '1'
+  process.env.ANCHOR_TAKEOVER = '1'
+  t.after(() => { delete process.env.ANCHOR_AUTOCONNECT; delete process.env.ANCHOR_TAKEOVER })
+  await ui.handlers.get('session_start')({}, ui.ctx)
+  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('firstmate')))
+
+  // /crew opens interactive overlay via ctx.ui.custom and receives silent live SSE updates
+  let overlayHandle
+  let closeOverlay
+  ui.ctx.ui.custom = async factory => new Promise(resolve => {
+    closeOverlay = () => resolve(undefined)
+    overlayHandle = factory({ requestRender: () => {} }, { fg: (_c, s) => s, bold: s => s }, {}, () => resolve(undefined))
+  })
+  const crewPromise = ui.commands.get('crew').handler('', ui.ctx)
+  await waitFor(() => Boolean(overlayHandle))
+  assert.equal(overlayHandle.state().inboxCount, 0)
+  ok(await r.wire(mate, 'pending.open', { trackId, question: { kind: 'blocked', target: 'user', message: 'Check live SSE' } }))
+  await waitFor(() => overlayHandle.state().inboxCount === 1)
+  overlayHandle.handleInput('q')
+  await crewPromise
+  closeOverlay?.()
+
+  // anchor_bash: fast inline command + auto-background online followUp + offline Notice fallback
+  const bashTool = ui.tools.get('anchor_bash')
+  assert.ok(bashTool)
+  const fast = (await bashTool.execute('b1', { command: 'printf fast-ok', waitMs: 1000 })).details
+  assert.equal(fast.status, 'completed')
+  assert.equal(fast.output, 'fast-ok')
+
+  const onlineBg = (await bashTool.execute('b2', { command: 'sleep 0.12; printf online-bg', waitMs: 40 })).details
+  assert.equal(onlineBg.status, 'backgrounded')
+  await waitFor(() => ui.messages.some(m => m.message.customType === 'anchor.background' && m.message.content.includes('online-bg')))
+
+  const offlineBg = (await bashTool.execute('b3', { command: 'sleep 0.2; printf offline-bg', waitMs: 40 })).details
+  assert.equal(offlineBg.status, 'backgrounded')
+  await ui.command('release')
+  await waitFor(async () => {
+    const view = ok(await r.wire(r.operator, 'view'))
+    return view.inbox.some(i => i.kind === 'Notice' && i.detail.notice.noticeId === `bg:${offlineBg.jobId}`)
+  })
 })

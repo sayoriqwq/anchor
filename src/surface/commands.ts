@@ -490,7 +490,7 @@ export function buildFlagCommand(
         },
       }
     case 'drift.status': {
-      const st = positionals[3] ?? v.status
+      const st = positionals[4] ?? v.status
       if (!b || !c || !st) return undefined
       return {
         verb,

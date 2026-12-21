@@ -1,66 +1,116 @@
-# Anchor · isolated managed and companion build
+# Anchor
 
-Local human-attention and responsibility control plane. **Not installed or cut over.** Source: North `3581870`, `projects/anchor/{architecture,logbook,lifecycle,message,wake,consumer}.md`, `runtime/protocol/` and `domains/collaboration/governance/`. The daemon is companion-only unless an operator explicitly enables the headless Pi SDK driver in a private test runtime. No desktop integration, shell executor or remote control endpoint. Host admission is **not** evidence that a model has read anything.
+Local human-attention and responsibility control plane for multi-agent work.
 
-## Verify & Live Dogfooding
+Source specification: North `3581870` (`projects/anchor/{index,architecture,logbook,lifecycle,wake,message,surface,consumer,loop}.md`, `runtime/protocol/`).  
+Status: **Launch-ready product build on `feat/anchor`** (not globally linked or cut over until approved and merged to `main`). Zero external runtime dependencies beyond `effect@4.1.7`.
 
-Node 26 and pnpm 12. TypeScript 7.0.2 emits the build, `effect-tsgo` 0.74.1 checks with TS 7.0.2. Only the dependency graph script imports the TS 6 AST API. Zero external runtime dependencies beyond `effect@4.1.7`. From this repository:
+## Quick Start (Daily Ergonomic Flow)
+
+Once `anchor` is on `PATH` (or via `./bin/anchor` in this repo), daily work requires **zero environment variables and zero stdin-JSON**:
+
+```fish
+# 1. Configure model presets, default roles, and optional terminal surface (saved 0600 in ~/.config/anchor/config.json)
+anchor config preset set fm --model deepseek/deepseek-chat --thinking medium --tools coding
+anchor config preset set mate --model openai/gpt-4.1 --thinking high --tools readonly
+anchor config role set firstmate fm
+anchor config role set mate mate
+anchor config network on                     # opt-in live model network for managed Pi Mates
+anchor config surface set --terminal none    # or --terminal herdr [--herdr-session NAME]
+
+# 2. Initialize current workspace (auto-starts local daemon in ~/.local/state/anchor, registers @alias)
+anchor init --name my-project
+
+# 3. Open interactive Pi Firstmate (auto-connects via ANCHOR_AUTOCONNECT=1; bare `pi` stays 100% passive)
+anchor open                                  # or just `anchor` in a TTY; `-n` takes over an existing lease
+
+# 4. Inspect Inbox / Now from any directory inside the workspace
+anchor view --tui                            # interactive zero-model TUI overlay (Tab, j/k, Enter, r, q)
+anchor view --pretty                         # static human-readable snapshot
+anchor watch --pretty                        # live SSE stream
+anchor doctor                                # check Node, daemon, config, Herdr status, cwd workspace
+```
+
+## Architecture & Boundaries
+
+Enforced statically on both `src/` and compiled `dist/` by [scripts/boundaries.mjs](scripts/boundaries.mjs):
+
+- **Seam 1 (Wire v1 over local Unix socket)**: `src/wire/` + `src/daemon/http.ts` + `src/client/wire.ts`. All client/surface/Pi code talks strictly over HTTP/SSE on `control.sock`; never reads SQLite or imports `core`/`storage`/`daemon`/`managed`.
+- **Tier-1 Core & Storage**: `src/core/` (pure synchronous governance, lease/assignment epoch fencing, mailbox/delivery, Drift logbook) + `src/storage/sqlite.ts` (Node 26 native `node:sqlite`, dual-file `ATTACH` of `.anchor/logbook.sqlite` + `.anchor/local.sqlite`, rollback journal, OS lock, append-only audit triggers).
+- **Seam 2 (Managed & Companion Transport)**: `src/core/transport.ts` + `src/daemon/fleet.ts` (Effect 4 `Scope` + `RcMap<TrackId, Semaphore>` + `FiberMap`) + `src/managed/pi.ts` (headless Pi SDK driver with scoped Mate `anchor_*` tools, optional `readonly`/`coding` tool profiles, per-preset `piAgentDir`, and exact JSONL resume).
+- **Tier-2 Interaction Surface**: `src/surface/` + `src/pi/`. Strictly above Seam 1 Wire:
+  - **Config & Discovery** ([src/surface/config.ts](src/surface/config.ts)): `~/.config/anchor/config.json` (`ANCHOR_CONFIG_DIR` override), private runtime `~/.local/state/anchor` (`ANCHOR_RUNTIME` override), `cwd` upward `.anchor/` discovery, `@alias` lookup.
+  - **Interactive Inbox/Now TUI** ([src/surface/overlay.ts](src/surface/overlay.ts)): zero-model overlay in Pi (`/crew`, `Ctrl+Shift+I`, `/anchor view`) and standalone CLI (`anchor view --tui`), with silent live SSE refresh, Pending/Return prioritized above Notice/anomalies, and Now grouped `active -> done -> parked`.
+  - **Focus Widget** ([src/pi/index.ts](src/pi/index.ts)): `/anchor focus [topic|clear]`, persisted via non-LLM custom entry, strictly isolated from background SSE/Inbox updates.
+  - **Zero-Model `/branch`** ([src/surface/branch.ts](src/surface/branch.ts)): `/branch [--keep] <topic>` forks the current Pi JSONL into `.anchor/sessions/branches/` with `Context-Only` origin pointer, confirms before trimming when no container is enabled, cleans up on cancel, writes zero Track events, and never acquires a lease.
+  - **Firstmate Local 5s Auto-Background** ([src/surface/background.ts](src/surface/background.ts)): `anchor_bash` tool runs locally in Firstmate's real `cwd`/env (never in Daemon), detaches after 5s, delivers exit via local `followUp` when online or unprivileged Wire `notice.emit` into Anchor Inbox when offline/rotated.
+  - **Optional Herdr Surface** ([src/surface/herdr.ts](src/surface/herdr.ts)): strictly opt-in (`surface.terminal: "herdr"`). When `"none"` (default), performs **zero probes and zero spawns**. When enabled, provides desktop/Herdr edge nudges (`--sound request|done`) and non-focus-stealing single-pane tabs.
+
+## CLI Reference
+
+Every daily command discovers the workspace from `cwd` (or `-w ROOT` / `-w @alias`) and uses `<runtime>/operator.key` automatically on the default runtime (or `--operator` when an explicit `ANCHOR_RUNTIME` is set). Pass `--json` for raw machine output.
+
+- **Workspace & Lifecycle**:
+  - `anchor init [DIR] [--name NAME] [--nudge on|urgent-only|off] [--returns user|firstmate] [--herdr-session S|--no-herdr]`
+  - `anchor open [WORKSPACE] [--track ID] [-n|--new] [--preset P] [--model M] [--thinking L] [--dry-run]`
+  - `anchor daemon start|status|stop` · `anchor doctor [--json]`
+  - `anchor config show | preset set/rm | role set | surface set | network on/off | workspace list`
+- **Tracks, Assignments & Governance**:
+  - `anchor track open <id> --title "..." [--lifetime one_shot|standing] [--status active|parked]`
+  - `anchor track status <id> <active|parked|done> [--reason "..."]` · `anchor track lifetime <id> <one_shot|standing>`
+  - `anchor track retire <id> --reason "..." [--review none|digested:...|drifts:id1,id2|skipped:...] [--transfer-to firstmate|mate:id --transfer-where ...]`
+  - `anchor phase close <id> --summary "..." --evidence "..." [--cleanup "..."] [--review ...]`
+  - `anchor dispatch <id> [--preset P] [--model M] [--thinking L]` · `anchor resume|suspend|revoke|cleanup ...`
+  - `anchor attach <id> --host <host> --model <model> [--key-file PATH]` (auto-provisions a `0600` key file and prints the companion `anchor confirm` command)
+  - `anchor handover <id> --basis "..." [--managed --preset P | --host H --model M]`
+  - `anchor confirm --echo '<json>' --handle '<session-ref>'`
+- **Collaboration, Drift, Mailbox & Notice**:
+  - `anchor report <id> -m "..." --evidence "..." [--waiting-for ...] [--next ...]`
+  - `anchor pending open <id> -m "..." [--evidence ...] [--kind decision --basis "..." --option "A::costA" --option "B::costB"]`
+  - `anchor pending resolve <id> <pendingId> --resolution "..."`
+  - `anchor return <id> --report <eventId> -m "..." [--target user|firstmate]`
+  - `anchor accept <id> <returnId> --outcome accepted|rejected --reason "..." --user-basis "..." --origin "..."`
+  - `anchor tell <id> --text "..." [--mode queue|steer] [--form Fact|Inference|Proposal] [--quote "..." --quote-origin "..."]`
+  - `anchor decision list <id>` · `anchor decision record <id> --id D --message "..." --basis "..." --origin "..." [--weight heavy|light]`
+  - `anchor approval list <id>` · `anchor approval grant|revoke ...`
+  - `anchor drift record <id> --id D --expected "..." --actual "..." --evidence "..." [--epistemic Fact|Inference] [--layer L0|L1|L2|L3|local] [--product North|Anchor|Flow|Kit|consumer]`
+  - `anchor drift status <id> <driftId> <open|verified|recurred|retired> --evidence "..." [--note "..."]` · `anchor drift list [trackId]`
+  - `anchor mailbox pull` · `anchor mailbox ack <itemId...>` · `anchor mailbox review <batchId>` · `anchor mailbox retry <batchId> --basis "..."`
+  - `anchor notice emit --id N --kind K --summary "..." --evidence "..." [--track ID]` · `anchor notice ack <noticeId>`
+  - `anchor history [trackId]` · `anchor view [--tui|-i|--pretty|-p|--json]` · `anchor watch [--pretty|-p]`
+- **Backward-Compatible Machine/Wire Mode**:
+  - `ANCHOR_RUNTIME=DIR ANCHOR_AUTH_FILE=KEY anchor -w ROOT [--op ID] GROUP VERB < fields.json` continues to work unchanged for scripted callers and tests.
+
+## Verify & Isolated Dogfooding
+
+Requires Node 26 and pnpm 12 (`effect-tsgo` 0.74.1 + `tsc@7.0.2`).
 
 ```fish
 pnpm install --frozen-lockfile
-pnpm verify
-pnpm dogfood -- --smoke
+pnpm verify                  # static boundaries (src & dist) + effect-tsgo + tsc + 39 isolated tests
+pnpm dogfood -- --smoke      # 5-stage isolated live smoke (config, Pi 1.10 loader, ergonomic CLI, Drift, managed SDK, open/stop)
 ```
 
-To spin up an **isolated live dogfooding environment** (disposable `/tmp/anchor-dogfood-*` runtime and workspace, never touching `~/.local/share/sayori/`, `~/.pi/agent/`, `~/.local/bin/`, or your active workspace):
+To launch a disposable interactive dogfooding sandbox (never touches `~/.local/share/sayori/`, `~/.pi/agent/`, `~/.local/bin/`, Herdr, or active workspaces):
 
 ```fish
-# Optional: pass --auth /path/to/auth.json and --model provider/model (e.g. deepseek/deepseek-chat or openai/gpt-4.1)
 pnpm dogfood -- --live --model openai/gpt-4.1 --tools readonly --auth /path/to/private-auth.json
 ```
 
-`pnpm dogfood` starts a real local daemon (`ANCHOR_LIVE=1`), initializes the disposable workspace, writes `managed.json` (`0600`), and prints copy-paste commands to launch:
-1. **Real interactive Pi Firstmate**: `pi -e <anchor-dir>` with `/anchor connect`, `/anchor view [off]`, `/anchor focus [topic|clear]`, `/anchor takeover <gen>`, `/anchor release`, plus portable multi-vendor `anchor_*` tools;
-2. **Real Companion Mate** (any terminal, Codex App, or `agy` session via `bin/anchor` CLI: `key`, `endpoint`, `assignment confirm`, `mailbox pull`/`ack`, `report`, `pending open`, `return`, `notice emit`);
-3. **Real Managed Pi Mate** (`managed.json` presets with optional `allowModelNetwork: true` and `tools: "anchor-only" | "readonly" | "coding"`, zero Herdr coupling);
-4. **Live human-readable watcher**: `anchor -w <workspace> view --pretty` or `watch --pretty`.
+## Post-Approval Global Cutover (Manual, After Merge to `main`)
 
-🧪 Checks the dependency graph of source and emitted code, negative TypeScript examples and both protocol ports. The runner gives tests a fresh temporary HOME and only a minimal PATH. Real CLI subprocesses talk to private Unix sockets and file SQLite; fixture processes and directories are removed. Partial storage failures are injected separately. [CLI journey](test/companion.test.mjs) · [real boundaries](test/wire.test.mjs) · [attention/authority](test/attention.test.mjs) · [in-memory clock and transport](test/ports.test.mjs).
+This repository never mutates global paths or `~/.pi/agent/` during builds or tests. Once reviewed and merged to `main`, cut over globally with:
 
-[Managed lifecycle and failures](test/managed.test.mjs) use an injected host for deterministic scheduling. [Pi clients](test/pi.test.mjs) exercise the real 1.10.0 package loader, commands and native message hooks, with fake model streams and a separate UI substitute. [Crash recovery](test/managed-process.test.mjs) runs the compiled daemon in a disposable process, substitutes only the model stream, drives a real SDK tool over Wire, then kills that process between admission and ACK. These checks do **not** exercise a provider, production credentials, a desktop, a real operator session or another workspace's installation.
+```fish
+# 1. Link global binary & package entry (replaces ~/.local/bin/sy via kit link when ready)
+ln -sfn /Users/sayori/workspace/projects/sayori/anchor ~/.local/share/sayori/anchor
+ln -sfn ~/.local/share/sayori/anchor/bin/anchor ~/.local/bin/anchor
 
-## Use the isolated entry
+# 2. Register Pi Firstmate extension via official Pi CLI (passive by default until `anchor open` or `/anchor connect`)
+pi install ~/.local/share/sayori/anchor
 
-`bin/anchor` loads the build in `dist`. The CLI requires an explicit, short absolute `ANCHOR_RUNTIME` path owned by this OS account (0700); no global or workspace fallback. Use **only an empty temporary runtime and test workspace**. `daemon start` is the only bootstrap action. `daemon status` never starts or repairs anything. When the process is absent, other commands fail closed. Stop only your own verified test instance with SIGTERM. Each runtime owns a single listener, and each open workspace also has an OS-released SQLite lock independent of the socket name.
-
-The trust model is cooperative clients under one OS account, **not** a sandbox against another process with that account's filesystem access. The daemon creates `operator.key` (0600) inside the runtime. Select it explicitly with `ANCHOR_AUTH_FILE` only for operator actions. Do not hand it to a Station. Use `-w ROOT`, a directory below it, a symlink, or `-w @name` after initialization. `ANCHOR_WORKSPACE` is an address only.
-
-- Input is the command's fields as one JSON object on stdin. `anchor track open` maps to `track.open`; `anchor mailbox pull` has no input fields. `anchor notice emit` takes the bare Notice object. `--op ID` selects a stable idempotency key (otherwise generated); retain it before issuing an important write. Results are JSON. Exit 0 = read/committed, 1 = rejected/unknown, 2 = a blocking fallback was committed **instead** of the requested delivery. Inspect the state, not prose.
-- Initialize via operator `workspace init` with `{"name":"lab"}` and optional `returns` (`user` default or `firstmate`) and `nudge` (`on` default, `urgent-only`, `off`). Workspaces have separate UUIDs, stores and streams. `endpoint` gives the endpoint, daemon instance and workspace UUID for comparison, not credentials.
-- In each prospective client set `ANCHOR_AUTH_FILE` to a **new**, private file path and run `anchor key`. Only the public `claim` fingerprint is printed. Transfer the claim, not the key. The operator uses `lease acquire` with `{claim,holder,host,session}` for the first client. A collision issues a read-only observer key. Explicit takeover requires another fresh claim and `takeover` equal to the current generation. Use the returned `generation` as `ANCHOR_GENERATION` with the client key. `heartbeat` carries a strictly increasing `seq` and `state` (`busy`, `idle`, `unknown`). A Firstmate must renew within 60 s; expiry fences the holder but never assigns control automatically. Explicit `lease release` permits the next acquisition.
-- Open a Track with `{trackId,title,lifetime,status}`. Firstmate or operator issues `assignment attach` with `{trackId,claim,host,model,expectedGeneration:0}`; optionally add `preset` and `thinking`. This is an offer only. The companion checks the returned `echo` against its own `endpoint` and intended Track, then sends `assignment confirm` with `{echo,resumeHandle}` using its key. Set `ANCHOR_GENERATION` to `assignment.generation`. For an assigned Track use `assignment handover` with the current generation, fresh claim and explicit `takeoverBasis`. Restart preserves the assignment and resume references, not live authority: explicitly take over the old lease and rebind the companion. No timeouts start or kill applications.
-- `view` and `watch` show the attention snapshot. Companion `mailbox pull` is separate and strictly read-only: inspect **both** `queue` and `steer`. Only after receiving the full content, `mailbox ack` with `{"items":["…"]}`. Acknowledgement is atomic for the supplied set and never settles a business obligation. `tell` accepts only Firstmate → Mate, with `{trackId,mode,envelope:{agentContent:{form,text},quotedUser?,quotedOrigin?}}`. Quotes are paired; relay pointers and notices cannot grant authority. Recheck original user approval scope, conditions and validity with `approval list` and `history`; old briefs contain historical IDs, not rights.
-- `report` precedes `return` with its latest unused `reportEventId`. Pending resolution flows back to the original Mate with the full answer until acknowledged. `accept` requires a non-author with `judgment:{outcome,reason,userBasis,origin}`; a correction references the previous judgment event as `corrects`. A rejection is routed to the current Mate, not a second Pending. `retire preview` lists outstanding obligations; `track retire` requires review and remaining ownership. Only the binding is released.
-
-## Managed Mate · opt-in only
-
-Use a **fresh disposable** workspace and runtime. No configuration is read from the user's Pi installation. The SDK is an optional Pi peer, pinned for local verification. Only loading a private (0600) `managed.json` in the runtime at daemon startup enables the adapter. It has two independent settings: named `presets` and an optional `mate` default. For example, the isolated tests use `{"mate":"test","presets":[{"name":"test","host":"pi","model":"openai/gpt-4.1"}]}` with a **substitute** stream, not a live provider. No real credentials are needed for verification. Never place real credentials in a test fixture. An enabled SDK reads only its separate runtime `pi/` profile for model configuration and credentials. Its tool set is restricted to Mate `anchor_*` operations; the SDK cannot run shell commands, edit files or submit operator approvals through this adapter.
-
-- `assignment dispatch` takes `{trackId,preset?,host?,model?,thinking?,expectedGeneration?}`. The generation defaults to 0, not to the current owner's generation. Explicit overrides must match the selected preset. A fresh one-use preparation proof must match the workspace, daemon, Track, generation, intended profile and resource. The driver cannot act with the new credential before the assignment, binding, brief and operation receipt commit. New work only starts after that transaction. A conflicting Assignment requires a handover.
-- To switch to managed, use `assignment handover` with `mode:"managed"`, current `expectedGeneration`, `takeoverBasis` and the desired profile. To switch to companion use the offer/echo flow above. A busy managed turn cannot be replaced or retired. Acceptance, phase close or an actual SDK compaction marks the next idle handover; no new turn starts just to rotate. Confirmed mail stays consumed, unresolved batches remain inspectable, unattempted items follow the Track. Recheck approvals against the current generation, never the historical brief alone.
-- `assignment suspend` on an idle managed station takes `{trackId,expectedGeneration}`. It releases only this live SDK instance. New queued work may lazily resume that same stored conversation. After daemon restart, check for outstanding effects, then explicitly `assignment resume` with `{trackId,expectedGeneration,basis}`. It uses a new credential, the same Assignment generation and the exact saved JSONL in `.anchor/sessions/`. A missing, mismatched or invalid reference fails closed. Pi may not have created a file before the first response; do not invent a new session in its place. An explicit handover is a distinct action.
-- A committed lifecycle response may carry `followUp` with `pending`, `ready` or `repair`; `operation get` also exposes this status separately from the immutable commit receipt. Ready is **not** an ACK. Never dispatch again to repair a committed operation. `retire preview` also works for a retired Track: see `cleanup` for failed releases, retry `assignment cleanup` with `{trackId,resourceId}` only for a still-owned residual. Lost ownership cannot be recovered from a string. Shutdown requests while a managed turn or host operation is busy must be repeated once idle.
-
-## Delivery and Firstmate
-
-The daemon serializes host work per Track. No waiting for host I/O or a model turn inside SQLite. A `queue` bucket starts a single idle follow-up. A `steer` only addresses the turn observed when the item arrived; absent support or a changed turn leaves an inspectable rejection, never insertion into another turn. Managed credentials cannot run a parallel `mailbox pull`. `view.deliveries` shows unconfirmed batches by ID; the current target can use `mailbox review` with `{batchId}` to inspect the still-eligible contents. Send `mailbox ack` for the whole received batch only after reading it. Sending, admission, target ACK and business settlement are independent. Interrupted, unknown or accepted-but-unconfirmed batches are held, not automatically resent. After verifying non-delivery a supervisor can use `mailbox retry` with `{batchId,basis}` to make the original eligible items available again. This is not exactly-once delivery.
-
-The [Pi extension](src/pi/index.ts) is declared in the package, not installed. Loading is passive. In an isolated Pi host explicitly supply `ANCHOR_RUNTIME`, `ANCHOR_WORKSPACE` and a private `ANCHOR_OPERATOR_FILE`. `/anchor connect` obtains a fresh in-memory credential, or observes an existing holder. Only `/anchor takeover GENERATION` transfers an existing lease. `/anchor release` or session shutdown stops subscriptions and lets go. Model tools cannot acquire a lease or use the operator credential. The extension subscribes before refreshing, stops writes when stale, recalibrates incremental nudges on reconnect, and injects only Firstmate-targeted callbacks. Pi native message events report admission, never automatic confirmation. Notifications use the local Pi UI, not desktop automation. No background-command, layout or global installation support is included.
-
-## Contracts
-
-[Wire v1 schemas](src/wire/schema.ts) · [admission and replay](src/core/protocol.ts) · [transport](src/core/transport.ts) · [storage](src/storage/sqlite.ts). Protocol calls are HTTP over `control.sock`: `GET /v1/status`, `POST /v1/call` with `application/json` `{workspace, opId?, command:{verb,...}}`, `GET /v1/changes?workspace=…`. Use `Authorization: Bearer …` and `X-Anchor-Generation` for bound clients. Never put secrets in arguments, event fields, relay text or URLs. Subscribe before fetching the snapshot and outstanding mail. On disconnect start over; SSE is only a dirty hint. The active Firstmate calls `nudge.calibrate` on reconnect and `nudge.collect` after a short batching window. Only a surface client may actually display a nudge.
-
-After a lost response query `operation.get` with `{id}` under the original credential (anonymous for Notice). Same caller, workspace, operation and intent replay the stored receipt; conflicting use is refused. The Notice payload is `{noticeId,workspace,trackId?,kind,summary,evidence}` with the UUID, not a path. No Station is required to emit it. Only the operator or active Firstmate can acknowledge it. Neither operation changes governance facts.
-
-Only the daemon opens `.anchor/logbook.sqlite` and `.anchor/local.sqlite`. No event replay is used for gating. State, audit and receipts commit in one short synchronous transaction, using attached file databases with rollback journals. `local.sqlite` loss or corruption is not permission to reconstruct delivery: operator history stays readable, the snapshot is marked degraded and writes stop for manual reconciliation. This release has no migration, automatic data repair, global configuration installer, or live-provider verification. Wave 1 fixtures lack the additional local delivery tables; do not upgrade those files in place.
+# 3. Configure presets & verify environment
+anchor config preset set fm --model deepseek/deepseek-chat --thinking medium --tools coding
+anchor config role set firstmate fm
+anchor doctor
+```
