@@ -36,6 +36,9 @@ export function query(s: Scope, c: Read): unknown {
     case 'decision.list':
       if (a.role === 'mate') check(c.trackId === a.contact.trackId, 'FORBIDDEN')
       return s.db.all('decisions').filter(d => d.trackId === c.trackId)
+    case 'drift.list':
+      if (a.role === 'mate') check(c.trackId === a.contact.trackId, 'FORBIDDEN')
+      return c.trackId ? s.db.all('drifts').filter(d => d.trackId === c.trackId) : s.db.all('drifts')
     case 'retire.preview': {
       supervisor(a)
       check(s.db.get('tracks', c.trackId), 'NO_ACTIVE_TRACK')

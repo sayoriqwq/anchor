@@ -141,6 +141,20 @@ export function govern(s: Scope, a: Actor, c: Command) {
     case 'return': return submit(s, a, t, c)
     case 'accept': return judge(s, a, t, c)
     case 'decision.record': return { eventId: decide(s, trackId, by, c.decision) }
+    case 'drift.record': {
+      check(!db.get('drifts', c.drift.driftId), 'DRIFT_EXISTS')
+      const version = record(s, trackId, by, { _tag: 'DriftRecorded', drift: c.drift })
+      db.put('drifts', c.drift.driftId, { trackId, version, at: s.now, drift: c.drift, status: 'open' })
+      return { eventId: version, driftId: c.drift.driftId }
+    }
+    case 'drift.status': {
+      const old = db.get('drifts', c.driftId)
+      check(old && old.trackId === trackId, 'NO_DRIFT')
+      const version = record(s, trackId, by, { _tag: 'DriftStatusChanged', driftId: c.driftId, status: c.status,
+        evidence: c.evidence, ...(c.note && { note: c.note }) })
+      db.put('drifts', c.driftId, { ...old, version, at: s.now, status: c.status, ...(c.note && { note: c.note }) })
+      return { eventId: version, driftId: c.driftId, status: c.status }
+    }
     case 'approval.grant': {
       check(a.role === 'operator', 'USER_REQUIRED')
       const approval = c.approval

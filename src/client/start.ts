@@ -16,8 +16,11 @@ function absent(error: unknown) {
 function daemonEnv(runtime: string): Record<string, string> {
   const base: Record<string, string> = {
     ANCHOR_RUNTIME: runtime, HOME: runtime, TMPDIR: runtime, PI_CODING_AGENT_DIR: join(runtime, 'pi'),
+    ...(process.env.ANCHOR_CONFIG_DIR && { ANCHOR_CONFIG_DIR: process.env.ANCHOR_CONFIG_DIR }),
   }
   if (process.env.ANCHOR_LIVE !== '1') return { ...base, PI_OFFLINE: '1' }
+  // Preserve real user HOME for live ~/.pi/agent & ~/.config/anchor when running with default user runtime.
+  if (process.env.HOME && !process.env.ANCHOR_RUNTIME) base.HOME = process.env.HOME
   for (const key of LIVE_ENV_ALLOWLIST) {
     const val = process.env[key]
     if (val) base[key] = val

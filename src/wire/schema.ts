@@ -54,6 +54,14 @@ export type Item = typeof Item.Type
 export const Pull = S.Struct({ station: Station, generation: Generation, queue: S.Array(Item), steer: S.Array(Item) })
 export const Decision = S.Struct({ decisionId: Id, message: Text, weight: S.Literals(['heavy', 'light']),
   basis: Text, origin: Text, inferred: S.Boolean, supersedes: opt(Id) })
+export const DriftLayer = S.Literals(['L0', 'L1', 'L2', 'L3', 'local'])
+export const DriftProduct = S.Literals(['North', 'Anchor', 'Flow', 'Kit', 'consumer'])
+export const DriftStatus = S.Literals(['open', 'verified', 'recurred', 'retired'])
+export const Drift = S.Struct({
+  driftId: Id, expected: Text, actual: Text, evidence: Text,
+  epistemic: S.Literals(['Fact', 'Inference']),
+  layer: opt(DriftLayer), product: opt(DriftProduct),
+})
 export const Approval = S.Struct({ approvalId: Id, action: Text, work: Text, conditions: Text, validity: Text,
   userQuote: Text, origin: Text, onlyGeneration: opt(Generation) })
 export const Judgment = S.Struct({ outcome: S.Literals(['accepted', 'rejected']), userBasis: Text, origin: Text, reason: Text })
@@ -94,7 +102,7 @@ export const Read = S.Union([
   verb('endpoint', {}), verb('view', {}), verb('history', { trackId: opt(TrackId) }),
   verb('operation.get', { id: Id }), verb('mailbox.pull', {}), verb('identity', {}),
   verb('retire.preview', track), verb('decision.list', track), verb('approval.list', track),
-  verb('mailbox.review', { batchId: Id }),
+  verb('drift.list', { trackId: opt(TrackId) }), verb('mailbox.review', { batchId: Id }),
 ])
 export type Read = typeof Read.Type
 export const Write = S.Union([
@@ -121,6 +129,8 @@ export const Write = S.Union([
   verb('return', { ...track, reportEventId: EventId, target: opt(Target), message: Text }),
   verb('accept', { ...track, returnId: ReturnId, judgment: Judgment, corrects: opt(EventId), scopeRevision: opt(Decision) }),
   verb('decision.record', { ...track, decision: Decision }),
+  verb('drift.record', { ...track, drift: Drift }),
+  verb('drift.status', { ...track, driftId: Id, status: DriftStatus, evidence: Text, note: opt(Text) }),
   verb('approval.grant', { ...track, approval: Approval }), verb('approval.revoke', { ...track, approvalId: Id, origin: Text, reason: Text }),
   verb('tell', { ...track, envelope: Envelope, mode: Delivery }),
   verb('mailbox.ack', { items: S.NonEmptyArray(Id) }),
@@ -149,14 +159,14 @@ export const FaultCode = S.Literals([
   'BAD_PRESET', 'BAD_RESUME_HANDLE', 'BAD_SNAPSHOT', 'BATCH_CHANGED',
   'CLEANUP_REQUIRED', 'CLIENT_ERROR', 'COMMIT_UNKNOWN', 'CONFIG_CHANGED', 'CONNECT_FIRST',
   'CORRUPT_CONFIG', 'CORRUPT_DATABASE', 'CORRUPT_STATE', 'DECISION_EXISTS', 'DELIVERY_UNCERTAIN',
-  'DISCONNECTED', 'DRIVER_OWNS_PRESENCE', 'ECHO_MISMATCH', 'EXPECTED_CONNECT_TAKEOVER_OR_RELEASE',
+  'DISCONNECTED', 'DRIFT_EXISTS', 'DRIVER_OWNS_PRESENCE', 'ECHO_MISMATCH', 'EXPECTED_CONNECT_TAKEOVER_OR_RELEASE',
   'EXPLICIT_ANCHOR_CONFIGURATION_REQUIRED', 'FORBIDDEN', 'FOREIGN_SOCKET', 'HANDLE_IN_USE',
   'HOST_FAILURE', 'HOST_MISMATCH', 'IN_FLIGHT', 'INSECURE_KEY', 'INSECURE_OPERATOR_KEY',
   'INVALID_CREDENTIAL', 'INVALID_FIELDS', 'INVALID_GENERATION', 'INVALID_INVITATION',
   'INVALID_KEY', 'INVALID_OPERATOR_KEY', 'INVALID_PREDECESSOR', 'INVALID_SCHEMA', 'INVALID_SESSION',
   'ISSUER_REVOKED', 'JSON_REQUIRED', 'JUDGMENT_CONFLICT', 'KEY_ALREADY_USED', 'LAUNCH_MISMATCH',
   'LOCKED', 'MANAGED_BUSY', 'MANAGED_PUSH_ONLY', 'MANAGED_UNAVAILABLE', 'MISSING_GENERATION',
-  'MODEL_UNAVAILABLE', 'NAME_TAKEN', 'NESTED_TRANSACTION', 'NO_ACTIVE_TRACK', 'NO_BATCH',
+  'MODEL_UNAVAILABLE', 'NAME_TAKEN', 'NESTED_TRANSACTION', 'NO_ACTIVE_TRACK', 'NO_BATCH', 'NO_DRIFT',
   'NO_GRANT', 'NO_NOTICE', 'NO_RESIDUAL', 'NO_RESUMABLE_ASSIGNMENT', 'NO_RETURN', 'NO_ROUTE',
   'NO_SESSION_REFERENCE', 'NOT_ACTIVE', 'NOT_AUTHOR', 'NOT_DELIVERABLE', 'NOT_DIRECTORY',
   'NOT_IDLE', 'NOT_INITIALIZED', 'NOT_OPEN', 'NOT_READY', 'NOTICE_CONFLICT', 'OPERATION_CONFLICT',

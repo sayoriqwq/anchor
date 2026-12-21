@@ -1,7 +1,8 @@
 // North@3581870 architecture#transport. Explicit, headless Pi SDK, never a terminal or a shell.
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, isAbsolute, join } from 'node:path'
 import * as S from 'effect/Schema'
 import type { SessionManager } from '@earendil-works/pi-coding-agent'
 import type { Managed, Observation, Profile } from '../core/transport.js'
@@ -12,16 +13,31 @@ import { assertPrivateDir, assertPrivateFile, digest } from '../client/wire.js'
 
 const thinking = S.Literals(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const toolProfile = S.Literals(['anchor-only', 'readonly', 'coding'])
+const presetEntry = S.Struct({
+  name: Id, host: S.Literal('pi'), model: Text,
+  thinking: S.optionalKey(thinking),
+  tools: S.optionalKey(toolProfile),
+  piAgentDir: S.optionalKey(Text),
+})
 const settings = S.Struct({
   mate: S.optionalKey(Id),
   allowModelNetwork: S.optionalKey(S.Boolean),
-  presets: S.NonEmptyArray(S.Struct({
-    name: Id, host: S.Literal('pi'), model: Text,
+  presets: S.NonEmptyArray(presetEntry),
+})
+const globalBridge = S.Struct({
+  presets: S.Record(Id, S.Struct({
+    host: S.Literal('pi'), model: Text,
     thinking: S.optionalKey(thinking),
     tools: S.optionalKey(toolProfile),
+    piAgentDir: S.optionalKey(Text),
   })),
+  roles: S.Struct({ firstmate: S.optionalKey(Id), mate: S.optionalKey(Id) }),
+  allowModelNetwork: S.optionalKey(S.Boolean),
+  surface: S.Struct({ terminal: S.Literals(['none', 'herdr']), herdrSession: S.optionalKey(Id) }),
+  workspaces: S.Record(Id, Text),
 })
 const parseSettings = decode(settings)
+const parseGlobalBridge = decode(globalBridge)
 const parseThinking = decode(thinking)
 function reopen(manager: typeof SessionManager, dir: string, cwd: string, handle: string) {
   check(basename(handle) === handle && handle.endsWith('.jsonl'), 'BAD_RESUME_HANDLE')
@@ -36,17 +52,39 @@ function reopen(manager: typeof SessionManager, dir: string, cwd: string, handle
   check(restored.getSessionId() === header.id && restored.getSessionFile() === file, 'SESSION_MISMATCH')
   return restored
 }
+function loadManagedConfig(runtime: string): typeof settings.Type | undefined {
+  const localFile = join(runtime, 'managed.json')
+  if (existsSync(localFile)) {
+    assertPrivateFile(localFile, 'UNSAFE_MANAGED_CONFIG')
+    return parseSettings(JSON.parse(readFileSync(localFile, 'utf8')))
+  }
+  // Only read global ~/.config/anchor/config.json when ANCHOR_CONFIG_DIR is set or runtime is the default user runtime.
+  const cfgDir = process.env.ANCHOR_CONFIG_DIR
+    ?? (runtime === join(homedir(), '.local', 'state', 'anchor') ? join(homedir(), '.config', 'anchor') : undefined)
+  if (!cfgDir) return undefined
+  const globalFile = join(cfgDir, 'config.json')
+  if (!existsSync(globalFile)) return undefined
+  assertPrivateFile(globalFile, 'UNSAFE_MANAGED_CONFIG')
+  const g = parseGlobalBridge(JSON.parse(readFileSync(globalFile, 'utf8')))
+  const list = Object.entries(g.presets).map(([name, p]) => ({ name, ...p }))
+  if (!list.length) return undefined
+  const [head, ...tail] = list
+  return {
+    ...(g.roles.mate && { mate: g.roles.mate }),
+    ...(g.allowModelNetwork !== undefined && { allowModelNetwork: g.allowModelNetwork }),
+    presets: [head!, ...tail],
+  }
+}
 export function configured(runtime: string) {
-  const file = join(runtime, 'managed.json')
-  if (!existsSync(file)) return undefined
-  assertPrivateFile(file, 'UNSAFE_MANAGED_CONFIG')
-  const config = parseSettings(JSON.parse(readFileSync(file, 'utf8')))
+  const config = loadManagedConfig(runtime)
+  if (!config) return undefined
   const presets = new Map(config.presets.map(p => [p.name, p]))
   check(presets.size === config.presets.length && (!config.mate || presets.has(config.mate)), 'BAD_PRESET')
-  const agentDir = assertPrivateDir(join(runtime, 'pi'), 'UNSAFE_SESSION_DIRECTORY', true)
+  const defaultMate = config.mate
+  const defaultAgentDir = assertPrivateDir(join(runtime, 'pi'), 'UNSAFE_SESSION_DIRECTORY', true)
   const allowModelNetwork = config.allowModelNetwork ?? false
   function resolve(request: Partial<Profile>): Profile {
-    const preset = request.preset ?? config.mate
+    const preset = request.preset ?? defaultMate
     const p = preset && presets.get(preset)
     check(p, 'PRESET_REQUIRED')
     check((!request.host || request.host === p.host) && (!request.model || request.model === p.model) &&
@@ -62,6 +100,8 @@ export function configured(runtime: string) {
       const { profile, trackId, generation } = intent
       const presetConfig = profile.preset ? presets.get(profile.preset) : undefined
       const selectedTools = presetConfig?.tools ?? 'anchor-only'
+      const customAgentDir = presetConfig?.piAgentDir
+      const agentDir = customAgentDir && isAbsolute(customAgentDir) ? customAgentDir : defaultAgentDir
       const modelsFile = join(agentDir, 'models.json')
       const runtime = await ModelRuntime.create({
         authPath: join(agentDir, 'auth.json'),

@@ -1,4 +1,4 @@
-import type { Envelope, PendingId, ReturnId, Station, TrackId } from '../src/wire/schema.js'
+import type { Drift, Envelope, PendingId, ReturnId, Station, TrackId } from '../src/wire/schema.js'
 import type { Assignment } from '../src/core/model.js'
 import type { Companion, Launch, Packet, Session } from '../src/core/transport.js'
 
@@ -30,3 +30,8 @@ declare const session: Session
 session.release('external')
 // @ts-expect-error A companion cannot even probe a host.
 host.observe()
+declare const driftBase: Omit<typeof Drift.Type, 'epistemic' | 'layer'>
+// @ts-expect-error Drift epistemic status cannot be an arbitrary string.
+export const badDriftEpistemic: typeof Drift.Type = { ...driftBase, epistemic: 'Guess', layer: 'L1' }
+// @ts-expect-error Drift layer must be one of L0..L3 or local.
+export const badDriftLayer: typeof Drift.Type = { ...driftBase, epistemic: 'Fact', layer: 'L9' }

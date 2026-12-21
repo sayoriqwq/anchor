@@ -1,7 +1,7 @@
 // North@3581870 projects/anchor/{lifecycle,logbook}.md — authoritative state, independent local plane.
 import * as S from 'effect/Schema'
 import {
-  Approval, Decision, Delivery, Echo, EventId, Fingerprint, Generation, Id, Judgment, Letter,
+  Approval, Decision, Delivery, Drift, DriftStatus, Echo, EventId, Fingerprint, Generation, Id, Judgment, Letter,
   Lifetime, Nat, Notice, Nudge, PendingId, Question, Remaining, Report, ReturnId, Review,
   Station, Status, Target, Text, TrackId, host,
 } from '../wire/schema.js'
@@ -29,9 +29,10 @@ const submission = { ...track, ...meta, returnId: ReturnId, reportEventId: Event
 const Submission = S.Union([tag('Submitted', submission), tag('Settled', { ...submission, judgment: Judgment })])
 export type Submission = typeof Submission.Type
 const Choice = S.Struct({ ...track, decision: Decision, supersededBy: opt(Id) })
+const DriftEntry = S.Struct({ ...track, ...meta, drift: Drift, status: DriftStatus, note: opt(Text) })
 const Grant = S.Struct({ ...track, approval: Approval, revoked: opt(S.Struct({ reason: Text, origin: Text })) })
 export const ledger = { tracks: Track, assignments: Assignment, progress: Progress, pendings: Pending,
-  submissions: Submission, decisions: Choice, approvals: Grant }
+  submissions: Submission, decisions: Choice, drifts: DriftEntry, approvals: Grant }
 
 const Fact = S.Union([
   tag('TrackOpened', { track: Track }), tag('StatusChanged', { status: Status, reason: Text }),
@@ -44,7 +45,9 @@ const Fact = S.Union([
   tag('PendingSuperseded', { pendingId: PendingId, replacement: PendingId, reason: Text }),
   tag('Returned', { returnId: ReturnId, reportEventId: EventId, target: Target, message: Text }),
   tag('Judged', { returnId: ReturnId, judgment: Judgment, corrects: opt(EventId) }),
-  tag('Decided', { decision: Decision }), tag('Granted', { approval: Approval }),
+  tag('Decided', { decision: Decision }), tag('DriftRecorded', { drift: Drift }),
+  tag('DriftStatusChanged', { driftId: Id, status: DriftStatus, evidence: Text, note: opt(Text) }),
+  tag('Granted', { approval: Approval }),
   tag('Withdrawn', { approvalId: Id, reason: Text, origin: Text }),
   tag('PhaseClosed', { summary: Text, review: Review, evidence: Text, cleanup: Text }),
   tag('Retired', { reason: Text, review: Review, remaining: Remaining }),

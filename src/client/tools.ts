@@ -5,7 +5,7 @@ import { Read, requireThat as check, Write, type Response } from '../wire/schema
 import { call, type Access } from './wire.js'
 
 const common = ['identity', 'view', 'operation.get', 'history', 'approval.list', 'decision.list', 'decision.record',
-  'mailbox.review', 'mailbox.ack']
+  'drift.list', 'drift.record', 'drift.status', 'mailbox.review', 'mailbox.ack']
 const byRole = {
   mate: ['report', 'return', 'pending.open', 'phase.close'],
   firstmate: ['track.open', 'track.status', 'track.lifetime', 'track.retire', 'retire.preview', 'assignment.attach',

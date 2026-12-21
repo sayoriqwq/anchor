@@ -18,7 +18,7 @@ const tableCodecs: { readonly [K in Table]: JsonCodec<Row<K>> } = {
   tracks: makeJsonCodec(tables.tracks), assignments: makeJsonCodec(tables.assignments),
   progress: makeJsonCodec(tables.progress), pendings: makeJsonCodec(tables.pendings),
   submissions: makeJsonCodec(tables.submissions), decisions: makeJsonCodec(tables.decisions),
-  approvals: makeJsonCodec(tables.approvals), batches: makeJsonCodec(tables.batches),
+  drifts: makeJsonCodec(tables.drifts), approvals: makeJsonCodec(tables.approvals), batches: makeJsonCodec(tables.batches),
   residuals: makeJsonCodec(tables.residuals), followups: makeJsonCodec(tables.followups),
   offers: makeJsonCodec(tables.offers), keys: makeJsonCodec(tables.keys),
   leases: makeJsonCodec(tables.leases), bindings: makeJsonCodec(tables.bindings),
@@ -89,7 +89,7 @@ function assertKey<K extends Table>(table: K, id: string, value: Row<K>): Row<K>
 const entityKeys: { [P in Table]: (x: Row<P>) => string | undefined } = {
   tracks: t => t.trackId, assignments: a => a.trackId, progress: p => p.trackId,
   pendings: p => p.pendingId, submissions: r => r.returnId, decisions: d => d.decision.decisionId,
-  approvals: g => g.approval.approvalId, offers: o => o.echo.trackId, bindings: b => b.trackId,
+  drifts: d => d.drift.driftId, approvals: g => g.approval.approvalId, offers: o => o.echo.trackId, bindings: b => b.trackId,
   alerts: a => a.notice.noticeId, mailbox: m => m.id, leases: () => 'root', baseline: () => 'root',
   keys: () => undefined, confirmations: () => undefined,
   batches: v => v.batchId, residuals: v => v.resourceId, followups: v => v.opId,

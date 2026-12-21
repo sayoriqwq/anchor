@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
+import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import { exclusive } from '../storage/sqlite.js'
@@ -12,8 +13,8 @@ import { assertPrivateDir, digest, readSecretFile, Workspaces } from './workspac
 
 process.umask(0o077)
 function privateRoot() {
-  const path = process.env.ANCHOR_RUNTIME
-  check(path && isAbsolute(path), 'PRIVATE_RUNTIME_REQUIRED')
+  const path = process.env.ANCHOR_RUNTIME || join(homedir(), '.local', 'state', 'anchor')
+  check(isAbsolute(path), 'PRIVATE_RUNTIME_REQUIRED')
   return realpathSync(assertPrivateDir(path, 'UNSAFE_RUNTIME', true))
 }
 function operator(root: string) {
