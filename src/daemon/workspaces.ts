@@ -3,8 +3,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
 import * as PubSub from 'effect/PubSub'
-import { authority, type Scope } from '../core/authority.js'
+import * as Scope from 'effect/Scope'
+import { authority, type Scope as CoreScope } from '../core/authority.js'
 import { Config } from '../core/model.js'
 import { commit, query } from '../core/protocol.js'
 import { companion, mailbox, type Managed } from '../core/transport.js'
@@ -26,7 +28,7 @@ export function readSecretFile(file: string, modeCode: string, formatCode: strin
   check(/^[0-9a-f]{64}$/.test(secret), formatCode)
   return secret
 }
-export type Credentials = Pick<Scope, 'caller' | 'generation'>
+export type Credentials = Pick<CoreScope, 'caller' | 'generation'>
 export interface Subscription {
   readonly daemonId: string
   readonly changes: PubSub.PubSub<void>
@@ -47,6 +49,7 @@ function rootOf(path: string, init: boolean) {
   return root
 }
 export class Workspaces {
+  readonly #scope = Scope.makeUnsafe()
   readonly #open = new Map<string, Workspace>()
   readonly daemonId = randomUUID()
   readonly runtime: string
@@ -60,13 +63,27 @@ export class Workspaces {
     this.endpoint = endpoint
   }
   #register(root: string, config: Config, db: SqliteStore) {
+    const wsScope = Scope.forkUnsafe(this.#scope)
+    Effect.runSync(Scope.addFinalizer(wsScope, Effect.sync(() => db.close())))
     const changes = Effect.runSync(PubSub.sliding<void>(1))
-    const workspace: Workspace = { db, config, changes, subscribers: 0, fleet: new Fleet(db,
-      (auth = { caller: '', generation: undefined }) => this.#scope(workspace, auth),
+    const workspace: Workspace = { db, config, changes, subscribers: 0, fleet: new Fleet(wsScope, db,
+      (auth = { caller: '', generation: undefined }) => this.#scopeOf(workspace, auth),
       this.#drivers?.(root, this.endpoint), () => this.#hint(workspace)) }
-    workspace.fleet.recover()
-    this.#open.set(root, workspace)
-    return workspace
+    Effect.runSync(Scope.addFinalizer(wsScope, Effect.tryPromise({
+      try: () => workspace.fleet.close(),
+      catch: e => new Fault('HOST_FAILURE', String(e)),
+    }).pipe(
+      Effect.catch(e => Effect.sync(() => console.error(String(e)))),
+    )))
+    Effect.runSync(Scope.addFinalizer(wsScope, PubSub.shutdown(changes)))
+    try {
+      workspace.fleet.recover()
+      this.#open.set(root, workspace)
+      return workspace
+    } catch (error) {
+      Effect.runFork(Scope.close(wsScope, Exit.void))
+      throw error
+    }
   }
   #registration(name: string) { return join(this.runtime, `workspace-${digest(decode(Id)(name))}`) }
   #resolve(address: string, init = false) {
@@ -90,15 +107,14 @@ export class Workspaces {
       return { root, dir, workspace: cached }
     }
     const db = new SqliteStore(dir, config.workspace, false)
-    try { return { root, dir, workspace: this.#register(root, config, db) } }
-    catch (error) { db.close(); throw error }
+    return { root, dir, workspace: this.#register(root, config, db) }
   }
   #at(address: string) {
     const { workspace } = this.#resolve(address)
     check(workspace, 'NOT_INITIALIZED')
     return workspace
   }
-  #scope(w: Workspace, auth: Credentials): Scope {
+  #scopeOf(w: Workspace, auth: Credentials): CoreScope {
     return { ...auth, db: w.db, companion: companion(w.db), mailbox: mailbox(w.db), config: w.config, operator: this.operator,
       daemonId: this.daemonId, endpoint: this.endpoint, now: Date.now(), id: randomUUID }
   }
@@ -116,11 +132,13 @@ export class Workspaces {
     if (!workspace) {
       mkdirSync(dir, { mode: 0o700 })
       const db = new SqliteStore(dir, config.workspace, true)
+      let registeredWs = false
       try {
         db.transaction(() => db.remember(opId, { caller, intent, result }, 'main'))
         writeFileSync(join(dir, 'config.json'), JSON.stringify(config), { mode: 0o600, flag: 'wx', flush: true })
+        registeredWs = true
         this.#register(root, config, db)
-      } catch (e) { db.close(); throw e }
+      } catch (e) { if (!registeredWs) db.close(); throw e }
     }
     try {
       if (!registered) writeFileSync(registration, root, { mode: 0o600, flag: 'wx' })
@@ -128,7 +146,7 @@ export class Workspaces {
     return result
   }
   async call(call: Call, auth: Credentials) {
-    if (!('opId' in call)) return { state: 'read', result: query(this.#scope(this.#at(call.workspace), auth), call.command) }
+    if (!('opId' in call)) return { state: 'read', result: query(this.#scopeOf(this.#at(call.workspace), auth), call.command) }
     const { command, opId } = call
     const intent = digest(JSON.stringify(command))
     if (command.verb === 'workspace.init') return { state: 'committed', opId, result: this.#init(call, auth.caller, intent) }
@@ -141,7 +159,7 @@ export class Workspaces {
         return { state: 'committed', opId, result: followUp && result && typeof result === 'object' ? { ...result, followUp } : result }
       } catch (e) { throw new Fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
     }
-    const scope = this.#scope(w, auth)
+    const scope = this.#scopeOf(w, auth)
     const run = (failure?: string) => w.db.transaction(() => commit(scope, call, intent, failure))
     let outcome
     try { outcome = run() }
@@ -172,7 +190,7 @@ export class Workspaces {
   }
   subscribe(address: string, credentials: Credentials): Subscription {
     const w = this.#at(address)
-    const checkAuth = () => { authority(this.#scope(w, credentials)) }
+    const checkAuth = () => { authority(this.#scopeOf(w, credentials)) }
     checkAuth()
     check(w.subscribers < 64, 'TOO_MANY_STREAMS')
     w.subscribers++
@@ -195,13 +213,7 @@ export class Workspaces {
   }
   get busy() { return [...this.#open.values()].some(w => w.fleet.busy) }
   async close() {
-    const open = [...this.#open.values()]
     this.#open.clear()
-    for (const w of open) {
-      Effect.runSync(PubSub.shutdown(w.changes))
-      try { await w.fleet.close() }
-      catch (e) { console.error(String(e)) }
-      finally { w.db.close() }
-    }
+    await Effect.runPromise(Scope.close(this.#scope, Exit.void))
   }
 }

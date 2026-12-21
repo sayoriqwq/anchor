@@ -2,8 +2,11 @@
 // One lane per workspace/Track for host work. Tool calls, ACKs and governance never wait on that lane.
 import { createHash } from 'node:crypto'
 import * as Effect from 'effect/Effect'
+import * as FiberMap from 'effect/FiberMap'
+import * as RcMap from 'effect/RcMap'
+import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
-import { authority, supervisor, type Active, type Scope } from '../core/authority.js'
+import { authority, supervisor, type Active, type Scope as CoreScope } from '../core/authority.js'
 import { admitted, available, begin } from '../core/delivery.js'
 import { boundary, install, launch, plan, starts, type Ready, type Start } from '../core/managed.js'
 import type { Row } from '../core/model.js'
@@ -15,7 +18,7 @@ import type { SqliteStore } from '../storage/sqlite.js'
 type Operation = Extract<Call, { opId: string }>
 type Binding = Row<'bindings'>
 type Follow = Row<'followups'>
-type ScopeOf = (auth?: Pick<Scope, 'caller' | 'generation'>) => Scope
+type ScopeOf = (auth?: Pick<CoreScope, 'caller' | 'generation'>) => CoreScope
 const reason = (e: unknown) => String(e).slice(0, 1000) || 'Unspecified failure'
 const fault = (e: unknown) => e instanceof Fault ? e : new Fault('HOST_FAILURE', reason(e))
 export function lifecycle(c: Write) {
@@ -27,39 +30,49 @@ export function lifecycle(c: Write) {
   }
 }
 export class Fleet {
-  readonly #lanes = new Map<TrackId, { lock: Semaphore.Semaphore; users: number }>()
+  readonly #lanes: RcMap.RcMap<TrackId, Semaphore.Semaphore>
+  readonly #scheduled: FiberMap.FiberMap<TrackId>
+  readonly #inFlight = new Set<Promise<unknown>>()
   readonly #sessions = new Map<string, Session>()
   readonly #steers = new Map<string, string>()
-  readonly #scheduled = new Map<TrackId, NodeJS.Timeout>()
   readonly #db: SqliteStore
   readonly #scope: ScopeOf
   readonly #driver: Managed | undefined
   readonly #hint: () => void
-  readonly #timer: NodeJS.Timeout | undefined
   #closing = false
-  constructor(db: SqliteStore, scope: ScopeOf, driver: Managed | undefined, hint: () => void) {
+  constructor(scope: Scope.Scope, db: SqliteStore, coreScope: ScopeOf, driver: Managed | undefined, hint: () => void) {
     this.#db = db
-    this.#scope = scope
+    this.#scope = coreScope
     this.#driver = driver
     this.#hint = hint
-    if (driver && !db.degraded) this.#timer = setInterval(() => {
-      for (const session of this.#sessions.values()) this.kick(session.evidence.trackId)
-    }, 20_000).unref()
+    this.#lanes = Effect.runSync(RcMap.make({ lookup: (_id: TrackId) => Semaphore.make(1) }).pipe(Scope.provide(scope)))
+    this.#scheduled = Effect.runSync(FiberMap.make<TrackId>().pipe(Scope.provide(scope)))
+    if (driver && !db.degraded) {
+      const poll = Effect.sleep('20 seconds').pipe(
+        Effect.andThen(Effect.sync(() => {
+          for (const session of this.#sessions.values()) this.kick(session.evidence.trackId)
+        })),
+        Effect.forever,
+      )
+      Effect.runSync(Effect.forkIn(poll, scope))
+    }
   }
-  #serial<T>(id: TrackId, run: () => Promise<T>) {
-    const lane = this.#lanes.get(id) ?? { lock: Semaphore.makeUnsafe(1), users: 0 }
-    this.#lanes.set(id, lane)
-    lane.users++
-    return Effect.runPromise(lane.lock.withPermits(1)(Effect.tryPromise({ try: run, catch: fault })))
-      .finally(() => { if (--lane.users === 0) this.#lanes.delete(id) })
+  #serial<T>(id: TrackId, run: () => Promise<T>): Promise<T> {
+    const lanes = this.#lanes
+    const task = Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const sem = yield* RcMap.get(lanes, id)
+      return yield* sem.withPermit(Effect.tryPromise({ try: run, catch: fault }))
+    })))
+    this.#inFlight.add(task)
+    return task.finally(() => { this.#inFlight.delete(task) })
   }
   get busy() {
-    return this.#lanes.size > 0 || [...this.#sessions.values()].some(session => session.observe().state === 'busy')
+    return this.#inFlight.size > 0 || [...this.#sessions.values()].some(session => session.observe().state === 'busy')
   }
   async close() {
     this.#closing = true
-    clearInterval(this.#timer)
-    for (const timer of this.#scheduled.values()) clearTimeout(timer)
+    await Effect.runPromise(FiberMap.clear(this.#scheduled))
+    if (this.#inFlight.size) await Promise.allSettled([...this.#inFlight])
     for (const session of this.#sessions.values()) {
       if (session.observe().state !== 'idle') continue
       try {
@@ -89,7 +102,7 @@ export class Fleet {
     check(state !== 'busy', 'MANAGED_BUSY')
     check(state === 'idle' || (takeover && state === 'unknown'), 'PRESENCE_UNKNOWN')
   }
-  #target(b: Binding): [Scope, Active] {
+  #target(b: Binding): [CoreScope, Active] {
     const s = this.#scope({ caller: b.claim, generation: b.generation })
     const actor = authority(s)
     check(actor.role === 'mate' && actor.contact.resourceId === b.resourceId, 'STALE_BINDING')
@@ -105,7 +118,7 @@ export class Fleet {
         kind: code, summary: `Managed ${id}: ${code}; check delivery before retrying`, evidence: reason(cause) } }))
     this.#hint()
   }
-  async #prepare(c: Start, s: Scope) {
+  async #prepare(c: Start, s: CoreScope) {
     const driver = this.#driver
     check(driver, 'MANAGED_UNAVAILABLE')
     const request = plan(s, c)
@@ -154,7 +167,7 @@ export class Fleet {
       throw new Fault('PREPARE_CLEANUP_REQUIRED', reason(e))
     }
   }
-  run(id: TrackId, call: Operation, intent: string, auth: Pick<Scope, 'caller' | 'generation'>) {
+  run(id: TrackId, call: Operation, intent: string, auth: Pick<CoreScope, 'caller' | 'generation'>) {
     return this.#serial(id, async () => {
       const { command: c, opId } = call
       const s = this.#scope(auth)
@@ -224,15 +237,18 @@ export class Fleet {
       for (const item of items) this.#steers.set(item, `${target.evidence.resourceId}/${observation.turn}`)
     }
   }
-  // Coalesce hint bursts. The semaphore, not the timer, is the single-consumer guard.
+  // Coalesce hint bursts. The per-Track RcMap semaphore, not the debounce fiber, is the single-consumer guard.
   kick(id: TrackId) {
-    if (this.#closing || !this.#driver || this.#scheduled.has(id)) return
-    this.#scheduled.set(id, setTimeout(() => {
-      this.#scheduled.delete(id)
-      void this.#serial(id, () => this.#drain(id, true)).catch(e => {
-        try { this.#notice(id, 'delivery-failed', e) } catch (error) { console.error(reason(error)) }
-      })
-    }, 15))
+    if (this.#closing || !this.#driver) return
+    const fire = Effect.sleep('15 millis').pipe(
+      Effect.andThen(Effect.sync(() => {
+        if (this.#closing) return
+        void this.#serial(id, () => this.#drain(id, true)).catch(e => {
+          try { this.#notice(id, 'delivery-failed', e) } catch (error) { console.error(reason(error)) }
+        })
+      })),
+    )
+    Effect.runSync(FiberMap.run(this.#scheduled, id, fire, { onlyIfMissing: true }))
   }
   async #lazy(b: Binding, c: Start) {
     const prepared = await this.#prepare(c, this.#scope())

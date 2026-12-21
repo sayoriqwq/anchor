@@ -25,7 +25,7 @@ const effectByLayer = {
     'effect/Fiber', 'effect/FiberHandle', 'effect/FiberMap', 'effect/PubSub', 'effect/Schedule', 'effect/Stream',
     'effect/Exit', 'effect/Option', 'effect/encoding/Sse'],
   pi: ['effect/Effect', 'effect/Schema', 'effect/Data', 'effect/Scope', 'effect/Fiber', 'effect/FiberHandle',
-    'effect/Schedule', 'effect/Exit', 'effect/Option'],
+    'effect/Schedule', 'effect/Exit', 'effect/Option', 'effect/Deferred'],
   managed: ['effect/Effect', 'effect/Schema', 'effect/Data', 'effect/Scope', 'effect/Option'],
 }
 function inspect(root, file, source) {
