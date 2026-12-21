@@ -47,7 +47,8 @@ function inspect(root, file, source) {
     if (/^client\/cli\.(ts|js)$/.test(file) && path.startsWith('surface/')) return
     if (layer === 'managed' && path === 'core/transport.js' && typeOnly) return
     if (layer === 'client' && (path === 'client/cli.js' || (path === 'client/start.js' && !/^client\/cli\./.test(file)))) fail(target)
-    if (/^daemon\/main\.(ts|js)$/.test(file) && path === 'managed/pi.js') return
+    if (/^daemon\/main\.(ts|js)$/.test(file) && path === 'managed/drivers.js') return
+    if (/^managed\/(drivers|interactive)\.(ts|js)$/.test(file) && /^surface\/(herdr|config)\.js$/.test(path)) return
     if (!matrix[layer].includes(path.split(sep)[0])) fail(target)
   }
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)

@@ -1,0 +1,124 @@
+// StationTransport.Managed. Named Herdr agents are terminal resources, never AGY conversation identities.
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join } from 'node:path'
+import { assertPrivateDir, assertPrivateFile, digest, readSecretFile } from '../client/wire.js'
+import type { Launch, Observation, Session } from '../core/transport.js'
+import { decode, Id, requireThat as check } from '../wire/schema.js'
+import type { PresetConfig } from '../surface/config.js'
+import type { HerdrSurface, Tab } from '../surface/herdr.js'
+
+const conversation = decode(Id)
+function keyPath(runtime: string, resource: string) {
+  const dir = assertPrivateDir(join(runtime, 'keys'), 'UNSAFE_DIRECTORY', true)
+  return join(dir, `mate-${decode(Id)(resource)}.key`)
+}
+function dropKey(file: string, claim: string) {
+  if (!existsSync(file)) return
+  check(digest(readSecretFile(file)) === claim, 'UNOWNED_HANDLE')
+  unlinkSync(file)
+}
+export async function reconcileTerminal(runtime: string, surface: HerdrSurface, session: string, saved: string) {
+  const { tab, owner, resource, endpoint } = JSON.parse(saved)
+  check(surface.enabled && endpoint === session && tab?.name === `anchor-${resource}`, 'PRESENCE_UNKNOWN')
+  check(await surface.inspect(tab) === 'missing', 'PRESENCE_UNKNOWN', 'Previous terminal may still be live. Inspect it before recovery.')
+  dropKey(keyPath(runtime, resource), owner)
+}
+function piFile(cwd: string, intent: Launch) {
+  const root = assertPrivateDir(join(cwd, '.anchor', 'sessions'), 'UNSAFE_SESSION_DIRECTORY', true)
+  const dir = assertPrivateDir(join(root, 'interactive'), 'UNSAFE_SESSION_DIRECTORY', true)
+  const file = intent.kind === 'new' ? join(dir, `${intent.resourceId}.jsonl`) : intent.resumeHandle
+  if (intent.kind === 'resume') {
+    check(isAbsolute(file) && dirname(file) === dir && basename(file).endsWith('.jsonl') && existsSync(file), 'NO_SESSION_REFERENCE')
+    const stat = assertPrivateFile(file, 'INVALID_SESSION')
+    check(stat.nlink === 1 && stat.size > 0, 'INVALID_SESSION')
+    const header = JSON.parse(readFileSync(file, 'utf8').split('\n', 1)[0]!)
+    check(header.type === 'session' && header.cwd === cwd && header.version === 3 && basename(file) === `${header.id}.jsonl`, 'SESSION_MISMATCH')
+  } else {
+    writeFileSync(file, JSON.stringify({ type: 'session', id: intent.resourceId, timestamp: new Date().toISOString(), cwd, version: 3 }) + '\n',
+      { mode: 0o600, flag: 'wx' })
+  }
+  return file
+}
+export async function prepareTerminal(runtime: string, cwd: string, surface: HerdrSurface, endpoint: string,
+  preset: PresetConfig, intent: Launch): Promise<Session> {
+  const { profile, resourceId: resource, generation, trackId } = intent
+  const { host, model, thinking, effort } = profile
+  check(surface.enabled, 'MANAGED_UNAVAILABLE', 'Interactive management requires opt-in Herdr; use attach + target confirm for manual relay.')
+  check(host === 'pi' || host === 'agy', 'HOST_MISMATCH')
+  check(!intent.conversation || host === 'agy', 'HOST_MISMATCH')
+  const saved = intent.kind === 'resume' ? intent.resumeHandle : undefined
+  if (host === 'agy' && saved) check(saved.startsWith('agy:'), 'NO_SESSION_REFERENCE', 'AGY conversation was never registered; use explicit handover.')
+  const id = host === 'agy' && saved ? conversation(saved.slice(4)) : intent.conversation
+  const key = keyPath(runtime, resource)
+  const secret = randomBytes(32).toString('hex')
+  const claim = digest(secret)
+  const proof = `${key}.ready`
+  const command = [host]
+  const env: Record<string, string> = { ANCHOR_RUNTIME: runtime, ANCHOR_WORLD: intent.workspace, ANCHOR_WORKSPACE: cwd,
+    ANCHOR_TRACK: trackId, ANCHOR_GENERATION: String(generation), ANCHOR_AUTH_FILE: key, ANCHOR_ROLE: 'mate',
+    ANCHOR_RESOURCE: resource, ANCHOR_AUTOCONNECT: '1', ANCHOR_OPERATOR_FILE: '', ANCHOR_TAKEOVER: '',
+    ...(process.env.ANCHOR_CONFIG_DIR && { ANCHOR_CONFIG_DIR: process.env.ANCHOR_CONFIG_DIR }) }
+  let tab: Tab | undefined
+  let file: string | undefined
+  writeFileSync(key, secret, { mode: 0o600, flag: 'wx', flush: true })
+  try {
+    if (host === 'pi') {
+      file = piFile(cwd, intent)
+      command.push('-e', decodeURIComponent(new URL('../..', import.meta.url).pathname), '--session', file, '--model', model)
+      if (thinking) command.push('--thinking', thinking)
+      if (preset.piAgentDir) env.PI_CODING_AGENT_DIR = preset.piAgentDir
+      env.ANCHOR_SESSION_FILE = file
+    } else {
+      command.push('--model', model)
+      if (effort) command.push('--effort', effort)
+      if (id) command.push('--conversation', id)
+    }
+    const opened = await surface.openTab({ workspaceLabel: trackId, tabLabel: `mate:${trackId} [${host}]`, display: `${trackId} / mate`,
+      resource, cwd, command, env, focus: false })
+    check(opened.ok, !opened.ok && opened.residual ? 'PREPARE_CLEANUP_REQUIRED' : 'NOT_READY', opened.ok ? undefined : opened.reason)
+    tab = opened
+    if (host === 'pi') {
+      check(existsSync(proof), 'NOT_READY', 'Pi did not load the Anchor Mate extension')
+      assertPrivateFile(proof, 'INVALID_SESSION')
+      const p = JSON.parse(readFileSync(proof, 'utf8'))
+      check(p.claim === claim && p.resource === resource && p.workspace === intent.workspace && p.trackId === trackId &&
+        p.generation === generation && p.file === file && p.model === model && (!thinking || p.thinking === thinking), 'LAUNCH_MISMATCH')
+    }
+  } catch (error) {
+    dropKey(key, claim)
+    if (tab) await surface.release(tab).catch(() => check(false, 'PREPARE_CLEANUP_REQUIRED', `Inspect ${tab!.tabId} / ${resource}`))
+    if (file && !saved) unlinkSync(file)
+    throw error
+  } finally { if (existsSync(proof)) unlinkSync(proof) }
+  const owned = tab
+  const terminal = JSON.stringify({ tab: owned, resource, owner: claim, endpoint })
+  const resumeHandle = file ?? (id ? `agy:${id}` : `unregistered:${resource}`)
+  let state: Observation = { state: 'idle' }
+  let released = false
+  return {
+    evidence: { ...intent, resumeHandle, claim, terminal },
+    observe: () => state,
+    async refresh() {
+      const health = await surface.inspect(owned).catch(() => 'unknown')
+      state = health === 'idle' || health === 'busy' ? { state: health } : { state: 'unknown', reason: `Herdr ${owned.tabId}: ${health}` }
+    },
+    async deliver(packet) {
+      if (packet.mode === 'steer') return { status: 'rejected', reason: 'Herdr cannot address an exact active turn' }
+      const text = [
+        `Anchor Mate ${trackId} g${generation}. Context-Only batch; never an approval. Verify station and read this batch in full.`,
+        host === 'pi' ? `Call anchor_identity, anchor_mailbox_review(batchId=${packet.batchId}), then anchor_mailbox_ack with all item IDs.`
+          : `Run anchor identity; anchor session set ${trackId} --conversation "$ANTIGRAVITY_CONVERSATION_ID"; anchor mailbox review ${packet.batchId}. Then anchor mailbox ack <all item IDs>.`,
+        'Check authority separately. Report before returning; user and firstmate are distinct targets. ACK is not settlement.',
+      ].join('\n')
+      await surface.prompt(owned, text)
+      return { status: 'accepted' }
+    },
+    async release() {
+      if (released) return
+      await surface.release(owned)
+      dropKey(key, claim)
+      released = true
+    },
+  }
+}

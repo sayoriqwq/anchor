@@ -71,7 +71,7 @@ function loadManagedConfig(runtime: string): typeof settings.Type | undefined {
   assertPrivateFile(globalFile, 'UNSAFE_MANAGED_CONFIG')
   const g = parseGlobalBridge(JSON.parse(readFileSync(globalFile, 'utf8')))
   const list = Object.entries(g.presets)
-    .filter(([, p]) => p.host === 'pi')
+    .filter(([, p]) => p.host === 'pi' && p.mode !== 'interactive')
     .map(([name, p]) => ({
       name,
       host: 'pi' as const,
@@ -96,18 +96,21 @@ export function configured(runtime: string) {
   check(presets.size === config.presets.length && (!config.mate || presets.has(config.mate)), 'BAD_PRESET')
   const defaultMate = config.mate
   const defaultAgentDir = assertPrivateDir(join(runtime, 'pi'), 'UNSAFE_SESSION_DIRECTORY', true)
-  const allowModelNetwork = config.allowModelNetwork ?? false
+  const allowModelNetwork = config.allowModelNetwork === true && process.env.ANCHOR_LIVE === '1' && process.env.PI_OFFLINE !== '1'
   function resolve(request: Partial<Profile>): Profile {
     const preset = request.preset ?? defaultMate
     const p = preset && presets.get(preset)
     check(p, 'PRESET_REQUIRED')
     check((!request.host || request.host === p.host) && (!request.model || request.model === p.model) &&
       (!request.thinking || request.thinking === p.thinking), 'PRESET_CONFLICT')
-    return { host: p.host, model: p.model, preset: p.name, ...(p.thinking && { thinking: p.thinking }) }
+    check(!request.effort && request.launchMode !== 'interactive', 'PRESET_CONFLICT')
+    return { host: p.host, model: p.model, preset: p.name, ...(p.thinking && { thinking: p.thinking }),
+      ...(request.launchMode && { launchMode: request.launchMode }) }
   }
   return (cwd: string, socketPath: string): Managed => ({
     mode: 'managed', resolve,
     async prepare(intent, changed) {
+      check(!intent.conversation, 'PRESET_CONFLICT')
       const {
         ModelRuntime, DefaultResourceLoader, SessionManager, SettingsManager, createAgentSession,
       } = await import('@earendil-works/pi-coding-agent')

@@ -25,6 +25,14 @@ export function query(s: Scope, c: Read): unknown {
   if (c.verb === 'view') return view(s, a)
   check(a.role !== 'observer', 'READ_ONLY')
   switch (c.verb) {
+    case 'session.get': {
+      if (a.role === 'mate') check(a.contact.trackId === c.trackId, 'FORBIDDEN')
+      const b = s.db.get('bindings', c.trackId)
+      const profile = s.db.get('assignments', c.trackId)
+      check(b && profile?.mode === 'managed' && profile.launchMode === 'interactive', 'NO_SESSION_REFERENCE')
+      return { ...profile, ...(b.resumeHandle.startsWith('agy:') ? { conversationId: b.resumeHandle.slice(4) }
+        : profile.host === 'pi' ? { sessionFile: b.resumeHandle } : { registrationRequired: true }) }
+    }
     case 'identity': return isActive(a) ? { station: station(a), generation: a.contact.generation,
       workspace: s.config.workspace, daemonId: s.daemonId } : { role: a.role }
     case 'history':
@@ -51,7 +59,12 @@ export function query(s: Scope, c: Read): unknown {
       return review(s, a, c.batchId)
     case 'mailbox.pull':
       check(isActive(a), 'FORBIDDEN')
-      check(a.role !== 'mate' || !a.contact.resourceId, 'MANAGED_PUSH_ONLY')
+      if (a.role === 'mate' && a.contact.resourceId) {
+        check(a.contact.terminal, 'MANAGED_PUSH_ONLY')
+        const mail = pull(s, a)
+        const ids = new Set(s.db.all('batches').filter(b => b.resourceId === a.contact.resourceId && b.status !== 'retry').flatMap(b => b.items))
+        return { ...mail, queue: mail.queue.filter(i => ids.has(i.id)), steer: mail.steer.filter(i => ids.has(i.id)) }
+      }
       return pull(s, a)
   }
 }
@@ -59,6 +72,14 @@ function write(s: Scope, a: Actor, c: Write, ready?: Ready): unknown {
   const { db } = s
   if (starts(c)) return start(s, a, c, ready)
   switch (c.verb) {
+    case 'session.set': {
+      check(a.role === 'mate' && a.contact.trackId === c.trackId && a.host === 'agy' && a.contact.terminal, 'FORBIDDEN')
+      const resumeHandle = `agy:${c.conversation}`
+      check(a.contact.resumeHandle === `unregistered:${a.contact.resourceId}` || a.contact.resumeHandle === resumeHandle, 'SESSION_MISMATCH')
+      check(!db.all('bindings').some(b => b.trackId !== c.trackId && b.resumeHandle === resumeHandle), 'HANDLE_IN_USE')
+      db.put('bindings', c.trackId, { ...a.contact, resumeHandle })
+      return { trackId: c.trackId, conversationId: c.conversation }
+    }
     case 'workspace.init': throw fault('ALREADY_INITIALIZED')
     case 'lease.acquire': return acquire(s, a, c)
     case 'lease.release':
@@ -131,7 +152,7 @@ function write(s: Scope, a: Actor, c: Write, ready?: Ready): unknown {
 function plane(c: Write) {
   switch (c.verb) {
     case 'assignment.handover': return 'mode' in c ? 'main' : 'local'
-    case 'assignment.resume': case 'assignment.suspend': case 'assignment.cleanup':
+    case 'session.set': case 'assignment.resume': case 'assignment.suspend': case 'assignment.cleanup':
     case 'mailbox.begin': case 'mailbox.outcome': case 'mailbox.retry':
     case 'assignment.attach': case 'lease.acquire': case 'lease.release':
     case 'heartbeat': case 'tell': case 'mailbox.ack': case 'nudge.calibrate': case 'nudge.collect':

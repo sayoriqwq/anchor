@@ -3,7 +3,7 @@ import * as S from 'effect/Schema'
 import {
   Approval, Decision, Delivery, Drift, DriftStatus, Echo, EventId, Fingerprint, Generation, Id, Judgment, Letter,
   Lifetime, Nat, Notice, Nudge, PendingId, Question, Remaining, Report, ReturnId, Review,
-  Station, Status, Target, Text, TrackId, host,
+  Station, Status, Target, Text, TrackId, host, driverFields,
 } from '../wire/schema.js'
 
 const { TaggedStruct: tag, optionalKey: opt } = S
@@ -16,7 +16,7 @@ const Track = S.Struct({ ...track, title: Text, lifetime: Lifetime, status: Stat
 export type Track = typeof Track.Type
 const assignment = { ...track, ...host, generation: Generation }
 const Assignment = S.Union([S.Struct({ ...assignment, mode: S.Literal('companion') }),
-  S.Struct({ ...assignment, mode: S.Literal('managed') })])
+  S.Struct({ ...assignment, ...driverFields, mode: S.Literal('managed') })])
 export type Assignment = typeof Assignment.Type
 const Progress = S.Struct({ ...track, ...meta, generation: Generation, report: Report, used: S.Boolean })
 const pending = { ...track, ...meta, pendingId: PendingId, question: Question, mechanism: S.Boolean }
@@ -65,7 +65,7 @@ const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { 
 const contact = { daemonId: Id, claim: Fingerprint, generation: Generation, lastSeen: Nat, seq: Nat,
   state: S.Literals(['unknown', 'idle', 'busy']) }
 const Lease = S.Struct({ ...contact, holder: Id, host: Id, session: Text, released: S.Boolean })
-const Binding = S.Struct({ ...contact, ...track, resumeHandle: Text, resumeFrom: opt(Text),
+const Binding = S.Struct({ ...contact, ...track, resumeHandle: Text, resumeFrom: opt(Text), terminal: opt(Text),
   resourceId: opt(Id), rotate: opt(Text), suspended: opt(S.Boolean) })
 export type Contact = typeof Binding.Type | typeof Lease.Type
 const Alert = S.Struct({ id: Id, notice: Notice, source: S.Literal('Notice'), authority: S.Literal('Context-Only'), at: Nat, acknowledged: S.Boolean })

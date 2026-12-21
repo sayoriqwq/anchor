@@ -87,7 +87,7 @@ function judge(s: Scope, a: Actor, t: Track, c: Extract<Write, { verb: 'accept' 
   return { eventId: version, outcome: judgment.outcome }
 }
 
-type Command = Exclude<Extract<Write, { trackId: TrackId }>, { verb: 'tell' | 'assignment.dispatch' | 'assignment.attach' |
+type Command = Exclude<Extract<Write, { trackId: TrackId }>, { verb: 'tell' | 'session.set' | 'assignment.dispatch' | 'assignment.attach' |
   'assignment.handover' | 'assignment.resume' | 'assignment.suspend' | 'assignment.cleanup' }>
 export function govern(s: Scope, a: Actor, c: Command) {
   const { db } = s

@@ -13,13 +13,15 @@ export interface Mailbox {
   confirm(id: string, receipt: Row<'confirmations'>): void
   relay(trackId: TrackId, item: string): { station: Station; item: string }
 }
-export type Profile = Pick<Assignment, 'host' | 'model' | 'preset' | 'thinking'>
+export type Profile = Omit<Extract<Assignment, { mode: 'managed' }>, 'trackId' | 'mode' | 'generation'>
 export type Launch = { resourceId: string; workspace: string; trackId: TrackId; generation: number;
-  daemonId: string; profile: Profile } & ({ kind: 'new' } | { kind: 'resume'; resumeHandle: string })
+  daemonId: string; profile: Profile; conversation?: string; previousTerminal?: string; title?: string } & ({ kind: 'new' } | { kind: 'resume'; resumeHandle: string })
 export type Observation = { state: 'idle' } | { state: 'busy'; turn?: string } | { state: 'unknown'; reason: string }
 export type Packet = { batchId: string; items: readonly Item[] } & ({ mode: 'queue' } | { mode: 'steer'; turn: string })
 export interface Session {
-  readonly evidence: Launch & { claim: string; resumeHandle: string }
+  readonly evidence: Launch & { claim: string; resumeHandle: string; terminal?: string }
+  /** Refresh cached evidence outside the transaction, in the station lane. */
+  refresh?(): Promise<void>
   /** A synchronous snapshot of the driver's own state, never a blocking probe. */
   observe(): Observation
   /** Admission only. Never wait for the model turn, or invoke an ACK on its behalf. */
@@ -30,6 +32,7 @@ export interface Session {
 export interface Managed {
   readonly mode: 'managed'
   resolve(request: Partial<Profile>): Profile
+  reconcile?(terminal: string): Promise<void>
   prepare(intent: Launch, changed: (signal?: { pressure: true } | { failure: string }) => void): Promise<Session>
 }
 export function mailbox(store: Store): Mailbox {

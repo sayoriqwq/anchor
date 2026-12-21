@@ -1,356 +1,205 @@
+// Real Wire, SQLite, policy, Pi tool descriptors and terminal adapter; only Herdr and the interactive UI are substitutes.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
-import { configured } from '../dist/managed/pi.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
+import { http } from '../dist/daemon/http.js'
+import { Workspaces } from '../dist/daemon/workspaces.js'
+import { configured } from '../dist/managed/drivers.js'
+import { tools } from '../dist/client/tools.js'
+import { saveGlobalConfig } from '../dist/surface/config.js'
 import anchor from '../dist/pi/index.js'
-import { loadGlobalConfig, saveGlobalConfig } from '../dist/surface/config.js'
-import { createHerdrSurface } from '../dist/surface/herdr.js'
-import { openStation } from '../dist/surface/launch.js'
-import { launchInteractiveMate, readInteractiveSession, setAgyConversationId } from '../dist/surface/mate.js'
-import { ok, rig } from './rig.mjs'
+import { denied, ok, rig, trackId, report, judgment, question } from './rig.mjs'
+import { terminal } from './terminal.mjs'
 
-const bin = fileURLToPath(new URL('../bin/anchor', import.meta.url))
-
-function runBin(env, args, cwd) {
-  return execFileSync(bin, args, {
-    cwd,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    encoding: 'utf8',
-    timeout: 15_000,
-  })
+const profiles = { neon: { host: 'agy', model: 'gemini-neon', mode: 'interactive', effort: 'xhigh' },
+  astra: { host: 'pi', model: 'openai/gpt-6.3-astra', mode: 'interactive', thinking: 'max' } }
+const track = { trackId, title: '中文 (x)\n2) `do not run`', status: 'active', lifetime: 'standing' }
+const cfg = { presets: profiles, roles: { mate: 'neon' }, workspaces: {}, surface: { terminal: 'herdr' } }
+const resume = { trackId, expectedGeneration: 1, basis: 'checked' }
+async function until(read) {
+  for (let n = 0; n < 150; n++) { const value = await read(); if (value) return value; await delay(20) }
+  assert.fail('expected an asynchronous receipt')
+}
+async function lab(t) {
+  let cleanup
+  const r = rig({ after: f => { cleanup = f } })
+  process.env.ANCHOR_CONFIG_DIR = join(r.base, 'config')
+  saveGlobalConfig(cfg)
+  const port = terminal()
+  mkdirSync(r.runtime, { mode: 0o700 })
+  const operator = r.key()
+  r.operator.file = operator.file
+  let server, ws
+  async function open() {
+    ws = new Workspaces(r.runtime, operator.claim, r.socketPath, configured(r.runtime, () => port.surface))
+    server = http(ws)
+    server.listen(r.socketPath); await once(server, 'listening')
+  }
+  async function close() {
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await ws.close()
+  }
+  await open()
+  t.after(async () => { await close(); delete process.env.ANCHOR_CONFIG_DIR; await cleanup() })
+  ok(await r.wire(operator, 'workspace.init', { name: 'isolated' }))
+  const fm = await r.lease()
+  ok(await r.wire(fm, 'track.open', track))
+  const access = { socketPath: r.socketPath, secret: readFileSync(fm.file, 'utf8'), generation: String(fm.generation) }
+  const tool = async (name, args) => ok((await tools('firstmate', () => ({ workspace: r.root, access }))
+    .find(tool => tool.name === `anchor_assignment_${name}`).execute('id', args)).details)
+  const view = async () => ok(await r.wire(operator, 'view'))
+  const mate = () => ({ file: port.tabs.at(-1).env.ANCHOR_AUTH_FILE, generation: Number(port.tabs.at(-1).env.ANCHOR_GENERATION) })
+  const tell = () => r.wire(fm, 'tell', { trackId, mode: 'queue', envelope: { agentContent: { text: '检查', form: 'Fact' } } })
+  return { ...r, fm, tool, port, view, mate, tell, async restart() { await close(); await open() } }
+}
+function piReady(t, host) {
+  if (host !== 'pi') return
+  const handlers = {}, original = { ...process.env }
+  Object.assign(process.env, t.env)
+  try {
+    anchor({ on: (name, handler) => { handlers[name] = handler }, registerTool() {}, registerCommand() {}, getThinkingLevel: () => 'max' })
+    return handlers.session_start({}, { hasUI: false, cwd: t.env.ANCHOR_WORKSPACE, isIdle: () => true,
+      model: { provider: 'openai', id: 'gpt-6.3-astra' }, sessionManager: { getSessionFile: () => t.env.ANCHOR_SESSION_FILE } })
+  } finally {
+    for (const key in t.env) if (key in original) process.env[key] = original[key]; else delete process.env[key]
+  }
 }
 
-test('interactive pi Mate: reuses real user Pi auth, opens opt-in Herdr --no-focus tab, runs scoped Pi Mate mode, and resumes exact JSONL', async t => {
-  const r = rig(t)
-  const { fm } = await r.setup()
-  ok(await r.wire(fm, 'track.open', { trackId: 'pi-live', title: 'Interactive Pi Track', status: 'active', lifetime: 'one_shot' }))
-
-  const cfgDir = join(r.base, 'cfg')
-  process.env.ANCHOR_CONFIG_DIR = cfgDir
-  t.after(() => { delete process.env.ANCHOR_CONFIG_DIR })
-
-  saveGlobalConfig({
-    presets: {
-      'pi-mate': { host: 'pi', model: 'deepseek/deepseek-chat', mode: 'interactive', thinking: 'high' },
-      'agy-mate': { host: 'agy', model: 'gemini-neon', mode: 'interactive', effort: 'xhigh' },
-    },
-    roles: { firstmate: 'pi-mate', mate: 'pi-mate' },
-    allowModelNetwork: false,
-    surface: { terminal: 'herdr' },
-    workspaces: {},
-  })
-
-  // Daemon's headless managed/pi.ts bridge must tolerate agy presets in global config.json cleanly
-  const makeDriver = configured(r.runtime)
-  assert.ok(makeDriver)
-  const resolvedHeadless = makeDriver(realpathSync(r.root), r.socketPath).resolve({ preset: 'pi-mate' })
-  assert.equal(resolvedHeadless.host, 'pi')
-  assert.equal(resolvedHeadless.model, 'deepseek/deepseek-chat')
-
-  // Opt-in Herdr tab launch (mocked runner, zero real Herdr calls)
-  const herdrTabs = []
-  const fakeHerdr = {
-    enabled: true,
-    status: async () => ({ enabled: true, available: true, socket: '/tmp/mock.sock' }),
-    notify: async () => true,
-    focusTab: async () => true,
-    closeTab: async () => true,
-    openTab: async spec => {
-      herdrTabs.push(spec)
-      return { ok: true, workspaceId: `ws-${spec.workspaceLabel}`, tabId: 'tab-pi-1', paneId: 'pane-pi-1' }
-    },
-  }
-
-  const dispatched = await launchInteractiveMate({
-    kind: 'dispatch',
-    trackId: 'pi-live',
-    workspace: r.root,
-    runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: (await import('node:fs')).readFileSync(r.operator.file, 'utf8') },
-    config: loadGlobalConfig(),
-    preset: 'pi-mate',
-    herdr: fakeHerdr,
-  })
-  assert.equal(dispatched.ok, true)
-  assert.equal(dispatched.host, 'pi')
-  assert.equal(dispatched.generation, 1)
-  assert.equal(dispatched.herdr?.tabId, 'tab-pi-1')
-  assert.equal(herdrTabs.length, 1)
-  assert.equal(herdrTabs[0].workspaceLabel, 'pi-live')
-  assert.equal(herdrTabs[0].tabLabel, 'mate:pi-live [pi]')
-  assert.equal(herdrTabs[0].focus, false, 'Delegated Mate tab must use --no-focus')
-  assert.ok(herdrTabs[0].command.includes('--session'))
-  assert.ok(herdrTabs[0].command.includes('deepseek/deepseek-chat'))
-  assert.ok(herdrTabs[0].command.includes('--thinking'))
-  assert.equal(herdrTabs[0].env.ANCHOR_ROLE, 'mate')
-  assert.equal(herdrTabs[0].env.ANCHOR_TRACK, 'pi-live')
-  assert.equal(herdrTabs[0].env.ANCHOR_AUTOCONNECT, '1')
-  assert.equal(herdrTabs[0].env.PI_CODING_AGENT_DIR, undefined, 'Interactive pi Mate must reuse real user ~/.pi/agent unless piAgentDir is explicitly set')
-  assert.equal(statSync(dispatched.sessionRecordPath).mode & 0o777, 0o600)
-
-  // Verify Pi extension Mate mode (scoped interactive-mate tools only, live presence heartbeat, no Firstmate tools)
-  const savedMateEnv = {}
-  for (const [k, v] of Object.entries(herdrTabs[0].env)) {
-    savedMateEnv[k] = process.env[k]
-    process.env[k] = v
-  }
-  try {
-    const mateTools = new Map()
-    const mateHandlers = new Map()
-    const mateStatus = []
-    const mateCtx = {
-      hasUI: true,
-      sessionManager: { getEntries: () => [] },
-      ui: { setStatus: (_k, v) => mateStatus.push(v), setWidget: () => {}, notify: () => {} },
-    }
-    anchor({
-      registerCommand: () => {},
-      registerTool: def => mateTools.set(def.name, def),
-      on: (name, fn) => mateHandlers.set(name, fn),
-      appendEntry: () => {},
-      sendMessage: () => {},
-    })
-    assert.equal(mateTools.has('anchor_report'), true)
-    assert.equal(mateTools.has('anchor_mailbox_pull'), true)
-    assert.equal(mateTools.has('anchor_return'), true)
-    assert.equal(mateTools.has('anchor_tell'), false, 'Mate must not receive Firstmate anchor_tell tool')
-    assert.equal(mateTools.has('anchor_bash'), false, 'Mate must not receive Firstmate anchor_bash tool')
-    assert.equal(mateTools.has('anchor_approval_grant'), false)
-    mateHandlers.get('session_start')({}, mateCtx)
-    assert.equal(mateStatus.at(-1), 'mate:pi-live@g1')
-    // Interactive Pi Mate can pull its own Brief directly via anchor_mailbox_pull tool
-    const pulled = (await mateTools.get('anchor_mailbox_pull').execute('p1', {})).details.result
-    assert.equal(pulled.queue[0]._tag, 'Brief')
-    for (let i = 0; i < 40; i++) {
-      const snap = ok(await r.wire(r.operator, 'view'))
-      const row = snap.now.find(x => x.trackId === 'pi-live')
-      if (row?.presence?.state === 'idle') break
-      await delay(20)
-    }
-    assert.equal(ok(await r.wire(r.operator, 'view')).now.find(x => x.trackId === 'pi-live').presence.state, 'idle')
-  } finally {
-    for (const [k, v] of Object.entries(savedMateEnv)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
-
-  // Resume fails closed when JSONL file does not exist yet; succeeds cleanly once JSONL exists (with Herdr disabled = zero probes)
-  let zeroProbeCalls = 0
-  const herdrOff = createHerdrSurface({ terminal: 'none' }, async () => { zeroProbeCalls++; return { stdout: '{}', stderr: '' } })
-  const opSecret = (await import('node:fs')).readFileSync(r.operator.file, 'utf8')
-  await assert.rejects(launchInteractiveMate({
-    kind: 'resume', trackId: 'pi-live', workspace: r.root, runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret }, config: loadGlobalConfig(), herdr: herdrOff,
-  }), err => err?.code === 'NO_SESSION_REFERENCE')
-
-  writeFileSync(dispatched.sessionFile, '{"type":"session","version":3,"id":"s1"}\n', { mode: 0o600 })
-  const localCalls = []
-  const resumed = await launchInteractiveMate({
-    kind: 'resume', trackId: 'pi-live', workspace: r.root, runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret }, config: loadGlobalConfig(), herdr: herdrOff,
-    runLocal: (cmd, args, opts) => { localCalls.push({ cmd, args, opts }); return { status: 0 } },
-  })
-  assert.equal(resumed.ok, true)
-  assert.equal(zeroProbeCalls, 0, 'Disabled Herdr must perform ZERO probes on interactive pi resume')
-  assert.equal(localCalls.length, 1)
-  assert.equal(localCalls[0].cmd, 'pi')
-  assert.ok(localCalls[0].args.includes('--session'))
-  assert.ok(localCalls[0].args.includes(dispatched.sessionFile))
+test('managed terminal: no precommit success, cleanup on missing Pi proof or Fish startup failure; repair after commit', async t => {
+  const { port, view, tool, runtime, wire, operator } = await lab(t)
+  port.failStart = true
+  await assert.rejects(tool('dispatch', { trackId, preset: 'neon' }), /NOT_READY/)
+  port.failStart = false
+  await assert.rejects(tool('dispatch', { trackId, preset: 'astra' }), /NOT_READY/)
+  assert.deepEqual(readdirSync(join(runtime, 'keys')), [])
+  assert.equal(port.panes.length, 0)
+  assert.equal((await view()).now[0].assignment, null)
+  assert.equal(ok(await wire(operator, 'history', { trackId })).length, 1)
+  port.onReady = async () => { assert.equal((await view()).now[0].assignment, null) }
+  port.failPrompt = true
+  const committed = await tool('dispatch', { trackId, preset: 'neon', opId: 'once' })
+  assert.equal(committed.followUp.status, 'repair')
+  assert.equal((await view()).deliveries[0].reconcile, true)
+  await tool('dispatch', { trackId, preset: 'neon', opId: 'once' })
+  assert.equal(port.tabs.length, 3)
+  assert.equal(port.panes.length, 1)
 })
 
-test('interactive agy Mate: zero Herdr conversationId probing, CreateConversation + anchor session set persistence, --no-focus tab and handover', async t => {
-  const r = rig(t)
-  const { fm } = await r.setup()
-  ok(await r.wire(fm, 'track.open', { trackId: 'agy-1', title: 'Agy Track A', status: 'active', lifetime: 'one_shot' }))
-  ok(await r.wire(fm, 'track.open', { trackId: 'agy-2', title: 'Agy Track B', status: 'active', lifetime: 'one_shot' }))
-
-  const cfgDir = join(r.base, 'cfg')
-  process.env.ANCHOR_CONFIG_DIR = cfgDir
-  process.env.ANCHOR_RUNTIME = r.runtime
-  t.after(() => { delete process.env.ANCHOR_CONFIG_DIR; delete process.env.ANCHOR_RUNTIME })
-
-  saveGlobalConfig({
-    presets: {
-      'agy-xhigh': { host: 'agy', model: 'gemini-neon', mode: 'interactive', effort: 'xhigh' },
-      'pi-mate': { host: 'pi', model: 'deepseek/deepseek-chat', mode: 'interactive', thinking: 'medium' },
-    },
-    roles: { firstmate: 'pi-mate', mate: 'agy-xhigh' },
-    allowModelNetwork: false,
-    surface: { terminal: 'herdr' },
-    workspaces: {},
-  })
-
-  // Track 1: Pre-allocated agy conversation via ConversationService creator + Herdr opt-in (--no-focus, zero snapshot/verify-agent probe!)
-  const herdrCalls = []
-  const herdrSpy = createHerdrSurface({ terminal: 'herdr' }, async args => {
-    herdrCalls.push([...args])
-    if (args[0] === 'api' && args[1] === 'snapshot') {
-      return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [] } } }), stderr: '' }
-    }
-    if (args[0] === 'workspace' && args[1] === 'create') {
-      return { stdout: JSON.stringify({ result: { workspace: { workspace_id: 'w-agy-1' }, tab: { tab_id: 't-agy-1' }, root_pane: { pane_id: 'p-agy-1' } } }), stderr: '' }
-    }
-    return { stdout: '{}', stderr: '' }
-  })
-
-  const opSecret = (await import('node:fs')).readFileSync(r.operator.file, 'utf8')
-  const launchedA = await launchInteractiveMate({
-    kind: 'dispatch',
-    trackId: 'agy-1',
-    workspace: r.root,
-    runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret },
-    config: loadGlobalConfig(),
-    preset: 'agy-xhigh',
-    herdr: herdrSpy,
-    createAgyConversation: async () => 'conv-agy-1111',
-  })
-  assert.equal(launchedA.host, 'agy')
-  assert.equal(launchedA.conversationId, 'conv-agy-1111')
-  assert.equal(launchedA.herdr?.tabId, 't-agy-1')
-  assert.deepEqual(launchedA.command.slice(0, 8), [
-    'agy', '--dangerously-skip-permissions', '--model', 'gemini-neon', '--effort', 'xhigh', '--conversation', 'conv-agy-1111',
-  ])
-  // Verify Herdr workspace create used --no-focus and NEVER queried pane agentSessionId after pane run
-  const wsCreateIdx = herdrCalls.findIndex(c => c[0] === 'workspace' && c[1] === 'create')
-  const paneRunIdx = herdrCalls.findIndex(c => c[0] === 'pane' && c[1] === 'run')
-  assert.ok(wsCreateIdx >= 0 && paneRunIdx > wsCreateIdx)
-  assert.ok(herdrCalls[wsCreateIdx].includes('--no-focus'))
-  assert.equal(herdrCalls.slice(paneRunIdx + 1).length, 0, 'Must NEVER poll Herdr or inspect agentSessionId after launching agy')
-
-  // Resume via openStation({ trackId: 'agy-1' }) passes exact --conversation conv-agy-1111
-  const localResumed = []
-  const openRes = await openStation({
-    workspace: r.root,
-    trackId: 'agy-1',
-    herdr: createHerdrSurface({ terminal: 'none' }),
-    runLocal: (cmd, args) => { localResumed.push([cmd, ...args]); return { status: 0 } },
-  })
-  assert.equal(openRes.ok, true)
-  assert.equal(openRes.host, 'agy')
-  assert.deepEqual(localResumed[0], [
-    'agy', '--dangerously-skip-permissions', '--model', 'gemini-neon', '--effort', 'xhigh', '--conversation', 'conv-agy-1111',
-  ])
-
-  // Handover agy-1 (gen 1) -> pi (gen 2) cleanly rotates key & session record
-  const handed = await launchInteractiveMate({
-    kind: 'handover',
-    trackId: 'agy-1',
-    workspace: r.root,
-    runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret },
-    config: loadGlobalConfig(),
-    preset: 'pi-mate',
-    takeoverBasis: 'hand over to interactive pi',
-    herdr: createHerdrSurface({ terminal: 'none' }),
-    runLocal: () => ({ status: 0 }),
-  })
-  assert.equal(handed.host, 'pi')
-  assert.equal(handed.generation, 2)
-  assert.equal(readInteractiveSession(r.root, 'agy-1').host, 'pi')
-
-  // Track 2: Plain terminal agy launch (no ConversationService) -> fail-closed resume before record -> `anchor session set` -> resume succeeds
-  const launchedB = await launchInteractiveMate({
-    kind: 'dispatch',
-    trackId: 'agy-2',
-    workspace: r.root,
-    runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret },
-    config: loadGlobalConfig(),
-    preset: 'agy-xhigh',
-    herdr: createHerdrSurface({ terminal: 'none' }),
-    createAgyConversation: async () => undefined,
-    runLocal: () => ({ status: 0 }),
-  })
-  assert.equal(launchedB.conversationId, undefined)
-  assert.ok(launchedB.command.some(a => a.includes('anchor session set agy-2 --conversation "$ANTIGRAVITY_CONVERSATION_ID"')))
-
-  await assert.rejects(launchInteractiveMate({
-    kind: 'resume', trackId: 'agy-2', workspace: r.root, runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret }, config: loadGlobalConfig(),
-    herdr: createHerdrSurface({ terminal: 'none' }),
-  }), err => err?.code === 'NO_SESSION_REFERENCE')
-
-  const recorded = setAgyConversationId(r.root, 'agy-2', 'conv-agy-2222')
-  assert.equal(recorded.conversationId, 'conv-agy-2222')
-  const resumedB = []
-  await launchInteractiveMate({
-    kind: 'resume', trackId: 'agy-2', workspace: r.root, runtime: r.runtime,
-    access: { socketPath: r.socketPath, secret: opSecret }, config: loadGlobalConfig(),
-    herdr: createHerdrSurface({ terminal: 'none' }),
-    runLocal: (cmd, args) => { resumedB.push([cmd, ...args]); return { status: 0 } },
-  })
-  assert.ok(resumedB[0].includes('--conversation') && resumedB[0].includes('conv-agy-2222'))
+test('AGY tool dispatch, registration via Wire, callbacks, busy fence, exact resume, Pi handover, key and tab release', async t => {
+  const { port, view, mate, wire, tool, fm, tell, root, runtime, socketPath } = await lab(t)
+  const first = await tool('dispatch', { trackId, preset: 'neon' })
+  assert.equal(first.assignment.mode, 'managed')
+  assert.equal(first.assignment.launchMode, 'interactive')
+  assert.deepEqual(port.tabs[0].argv, ['--model', 'gemini-neon', '--effort', 'xhigh'])
+  assert.equal(port.agents[0].display_agent, 'sample / mate')
+  const m = mate()
+  assert.equal(statSync(m.file).mode & 0o777, 0o600)
+  const ack = async tag => {
+    const batch = await until(async () => (await view()).deliveries.find(d => d.status === 'accepted'))
+    const { items } = ok(await wire(mate(), 'mailbox.review', { batchId: batch.batchId }))
+    assert.ok(items.some(i => i._tag === tag))
+    assert.ok(port.prompts.at(-1).includes(batch.batchId))
+    ok(await wire(mate(), 'mailbox.ack', { items: items.map(i => i.id) }))
+  }
+  await ack('Brief')
+  const env = { PATH: process.env.PATH, HOME: root, ANCHOR_RUNTIME: runtime, ANCHOR_AUTH_FILE: m.file, ANCHOR_GENERATION: '1' }
+  const cli = async args => JSON.parse((await promisify(execFile)(process.execPath, ['bin/anchor', '-w', root, ...args], { env })).stdout)
+  assert.equal(ok(await cli(['session', 'set', trackId, '--conversation', 'conv-1'])).conversationId, 'conv-1')
+  assert.equal(ok(await cli(['session', 'get', trackId])).conversationId, 'conv-1')
+  denied(await wire(m, 'session.set', { trackId, conversation: 'conv-2' }), 'SESSION_MISMATCH')
+  ok(await tell()); await ack('Tell')
+  const { pendingId } = ok(await wire(m, 'pending.open', { trackId, question }))
+  ok(await wire(fm, 'pending.resolve', { trackId, pendingId, resolution: 'do it' })); await ack('PendingResolved')
+  const { eventId } = ok(await wire(m, 'report', { trackId, report }))
+  const { returnId } = ok(await wire(m, 'return', { trackId, reportEventId: eventId, message: 'result' }))
+  ok(await wire(fm, 'accept', { trackId, returnId, judgment })); await ack('ReturnRejected')
+  port.agents[0].agent_status = 'working'
+  denied(await wire(fm, 'assignment.suspend', { trackId, expectedGeneration: 1 }), 'MANAGED_BUSY')
+  await assert.rejects(tool('resume', resume), /ALREADY_RUNNING/)
+  assert.equal(port.tabs.length, 1)
+  port.agents[0].agent_status = 'idle'
+  ok(await wire(fm, 'assignment.suspend', { trackId, expectedGeneration: 1 }))
+  assert.equal(existsSync(m.file), false)
+  await assert.rejects(tool('resume', { ...resume, conversation: 'conv-wrong' }), /SESSION_MISMATCH/)
+  const races = await Promise.allSettled([tool('resume', resume), tool('resume', resume)])
+  assert.equal(races.filter(x => x.status === 'fulfilled').length, 1)
+  assert.deepEqual(port.tabs[1].argv.slice(-2), ['--conversation', 'conv-1'])
+  assert.equal(port.prompts.length, 4)
+  port.onReady = piReady
+  const handover = await tool('handover_managed', { trackId, mode: 'managed', preset: 'astra', expectedGeneration: 1, takeoverBasis: 'switch' })
+  assert.equal(handover.assignment.generation, 2)
+  await ack('Brief')
+  assert.equal(port.panes.length, 1)
+  assert.ok(port.tabs[2].argv.includes('--session'))
+  assert.equal(port.tabs[2].env.ANCHOR_OPERATOR_FILE, '')
+  await assert.rejects(tool('resume', resume), /STALE_BINDING/)
+  const file = port.tabs[2].env.ANCHOR_SESSION_FILE
+  ok(await wire(fm, 'assignment.suspend', { trackId, expectedGeneration: 2 }))
+  await tool('resume', { ...resume, expectedGeneration: 2 })
+  assert.equal(port.tabs[3].env.ANCHOR_SESSION_FILE, file)
+  ok(await wire(fm, 'assignment.revoke', { trackId, expectedGeneration: 2, reason: 'end' }))
+  assert.equal(port.panes.length, 0)
+  assert.deepEqual(readdirSync(join(runtime, 'keys')), [])
+  assert.ok(existsSync(file) && socketPath)
+  assert.ok(!port.calls.some(args => args.includes('run') || args.includes('--focus') || args.includes('--dangerously-skip-permissions')))
 })
 
-test('CLI end-to-end: config preset set --host agy|pi, dispatch/handover/open --track and session set/get', async () => {
-  const base = mkdtempSync(join(tmpdir(), 'cli-mates-'))
-  const runtime = join(base, 'rt')
-  const cfgDir = join(base, 'cfg')
-  const ws = join(base, 'ws')
-  mkdirSync(ws, { recursive: true })
-  const env = {
-    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
-    HOME: base, TMPDIR: base, ANCHOR_RUNTIME: runtime, ANCHOR_CONFIG_DIR: cfgDir, PI_OFFLINE: '1',
+test('managed loss and restart: no silent wake, no old live terminal duplication; missing handle fails closed', async t => {
+  const { port, view, tool, operator, restart, wire, tell } = await lab(t)
+  await tool('dispatch', { trackId })
+  port.agents[0].interactive_ready = false
+  ok(await tell())
+  await until(async () => (await view()).inbox.some(i => i.detail.notice?.kind === 'contact-lost'))
+  await restart()
+  denied(await wire(operator, 'assignment.resume', resume), 'PRESENCE_UNKNOWN')
+  assert.equal(port.tabs.length, 1)
+  port.agents.length = port.panes.length = 0
+  denied(await wire(operator, 'assignment.resume', resume), 'NO_SESSION_REFERENCE')
+  assert.equal(port.tabs.length, 1)
+})
+
+test('real CLI and daemon: manual start, hot reload, disabled surface and disabled network never spawn an agent', async t => {
+  const r = rig(t)
+  const env = { HOME: r.base, TMPDIR: r.base, PATH: process.env.PATH, ANCHOR_CONFIG_DIR: join(r.base, 'cfg'), ANCHOR_RUNTIME: r.runtime, PI_OFFLINE: '1' }
+  async function cli(...args) {
+    const result = await promisify(execFile)(process.execPath, ['bin/anchor', '-w', r.root, '--operator', '--json', ...args], { env })
+      .catch(error => error)
+    return JSON.parse(result.stdout)
   }
-  let pid
+  const { pid } = ok(await cli('daemon', 'start'))
   try {
-    const pAgy = JSON.parse(runBin(env, ['config', 'preset', 'set', 'agy-review', '--host', 'agy', '--model', 'gemini-neon', '--effort', 'xhigh'], base))
-    assert.equal(pAgy.config.host, 'agy')
-    assert.equal(pAgy.config.mode, 'interactive')
-    assert.equal(pAgy.config.effort, 'xhigh')
+    ok(await cli('init', r.root)); ok(await cli('track', 'open', 'sample', '--title', '中文'))
+    const preset = await cli('config', 'preset', 'set', 'neon', '--host', 'agy', '--model', 'gemini-neon', '--effort', 'xhigh')
+    assert.equal(preset.config.mode, 'interactive')
+    denied(await cli('dispatch', 'sample', '--preset', 'neon'), 'MANAGED_UNAVAILABLE')
+    await cli('config', 'surface', 'set', '--terminal', 'herdr')
+    denied(await cli('dispatch', 'sample', '--preset', 'neon'), 'MODEL_UNAVAILABLE')
+    denied(await cli('dispatch', 'sample', '--preset', 'neon', '--headless'), 'PRESET_CONFLICT')
+    assert.equal(ok(await cli('view')).now[0].assignment, null)
+    assert.match((await cli('--track', 'sample', '--host', 'agy', '--effort', 'xhigh', '--conversation', 'conv', '--dry-run')).message, /conv/)
+  } finally { process.kill(pid, 'SIGTERM'); await delay(200) }
+})
 
-    assert.throws(() => runBin(env, ['config', 'preset', 'set', 'bad-agy', '--host', 'agy', '--model', 'gemini-neon', '--mode', 'headless'], base))
-
-    const pPi = JSON.parse(runBin(env, ['config', 'preset', 'set', 'pi-dev', '--host', 'pi', '--model', 'deepseek/deepseek-chat', '--mode', 'interactive', '--thinking', 'high'], base))
-    assert.equal(pPi.config.host, 'pi')
-    assert.equal(pPi.config.mode, 'interactive')
-    runBin(env, ['config', 'role', 'set', 'mate', 'agy-review'], base)
-
-    runBin(env, ['init', ws, '--name', 'mates'], base)
-    pid = JSON.parse(runBin(env, ['doctor', '--json'], ws)).daemon.pid
-    runBin(env, ['track', 'open', 'm1', '--title', 'Agy CLI Track', '--operator', '--json'], ws)
-
-    const dryAgy = JSON.parse(runBin(env, ['dispatch', 'm1', '--preset', 'agy-review', '--dry-run', '--operator', '--json'], ws))
-    assert.equal(dryAgy.mode, 'interactive')
-    assert.equal(dryAgy.host, 'agy')
-    assert.ok(dryAgy.command.includes('--dangerously-skip-permissions'))
-    assert.ok(dryAgy.command.includes('--effort') && dryAgy.command.includes('xhigh'))
-
-    // Actual interactive agy dispatch in non-TTY mode (binds Wire + persists session record)
-    const boundAgy = JSON.parse(runBin(env, ['dispatch', 'm1', '--preset', 'agy-review', '--operator', '--json'], ws))
-    assert.equal(boundAgy.ok, true)
-    assert.equal(boundAgy.generation, 1)
-    assert.ok(existsSync(boundAgy.sessionRecordPath))
-
-    // Persist conversation ID explicitly via CLI `anchor session set` & inspect via `anchor session get`
-    const setRes = JSON.parse(runBin(env, ['session', 'set', 'm1', '--conversation', 'conv-cli-777', '--json'], ws))
-    assert.equal(setRes.conversationId, 'conv-cli-777')
-    const getRes = JSON.parse(runBin(env, ['session', 'get', 'm1'], ws))
-    assert.equal(getRes.conversationId, 'conv-cli-777')
-
-    // `anchor open --track m1 --dry-run` plans exact agy --conversation resume
-    const dryResume = JSON.parse(runBin(env, ['open', '--track', 'm1', '--dry-run', '--json'], ws))
-    assert.equal(dryResume.host, 'agy')
-    assert.ok(dryResume.command.includes('--conversation') && dryResume.command.includes('conv-cli-777'))
-
-    // `anchor handover m1 --basis "switch to pi" --preset pi-dev --dry-run` plans interactive pi handover
-    const dryHandover = JSON.parse(runBin(env, ['handover', 'm1', '--basis', 'switch to pi', '--preset', 'pi-dev', '--dry-run', '--operator', '--json'], ws))
-    assert.equal(dryHandover.host, 'pi')
-    assert.equal(dryHandover.generation, 2)
-    assert.ok(dryHandover.command.includes('--session'))
-
-    runBin(env, ['daemon', 'stop'], ws)
-    pid = undefined
-  } finally {
-    if (pid) { try { process.kill(pid, 'SIGTERM') } catch {} }
-    rmSync(base, { recursive: true, force: true })
-  }
+test('background job survives SIGKILL of actual parent: Bash grammar, complete log from byte zero, one unprivileged Notice', async t => {
+  const r = rig(t)
+  const { w } = await r.setup()
+  const payload = { command: '[[ -d . ]] && printf "%08000d" 1; sleep 0.7; printf done', cwd: realpathSync(r.root),
+    workspaceRoot: r.root, workspaceId: w.workspace, socketPath: r.socketPath, waitMs: 40 }
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', `import { runAutoBackground } from './dist/surface/background.js';
+    const job = await runAutoBackground({ ...${JSON.stringify(payload)}, isActive: () => true, onActiveExit() {} });
+    process.send(job); setInterval(() => {}, 1000)`], { stdio: ['ignore','ignore','inherit','ipc'], env: { ...process.env, SHELL: '/nonexistent/fish' } })
+  t.after(() => { if (parent.exitCode == null && !parent.signalCode) parent.kill('SIGKILL') })
+  const [job] = await once(parent, 'message')
+  parent.kill('SIGKILL'); await once(parent, 'exit')
+  const notices = await until(async () => {
+    const matches = ok(await r.wire(r.operator, 'view')).inbox.filter(i => i.detail.notice?.noticeId === `bg:${job.jobId}`)
+    return matches.length && matches
+  })
+  assert.equal(notices.length, 1)
+  assert.equal(readFileSync(job.logPath, 'utf8'), '0'.repeat(7999) + '1done')
+  assert.equal(statSync(job.logPath).mode & 0o777, 0o600)
 })

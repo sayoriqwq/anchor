@@ -2,27 +2,23 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import * as S from 'effect/Schema'
-import { decode, fault, Fault, Id, Read, requireThat as check, StatusResult, TrackId, type Response } from '../wire/schema.js'
+import { decode, fault, Fault, Read, requireThat as check, StatusResult, type Response } from '../wire/schema.js'
 import { start } from './start.js'
 import { formatViewLines } from './view.js'
 import { call, digest, readSecretFile, status, watch, type Access } from './wire.js'
 import { buildFlagCommand, parseCliArgs, type CliValues } from '../surface/commands.js'
 import {
   AgyEffortLevel, configFile, findInitializedWorkspace, HostKind, LaunchMode, loadGlobalConfig,
-  registerWorkspaceInConfig, resolveRolePreset, resolveRuntimeSocket, resolveWorkspaceAddress,
+  registerWorkspaceInConfig, resolveRuntimeSocket, resolveWorkspaceAddress,
   saveGlobalConfig, ThinkingLevel, ToolProfile,
 } from '../surface/config.js'
 import { createHerdrSurface } from '../surface/herdr.js'
 import { openStation } from '../surface/launch.js'
-import {
-  launchInteractiveMate, readInteractiveSession, setAgyConversationId,
-} from '../surface/mate.js'
 import { runStandaloneOverlay } from '../surface/overlay.js'
 
 const isRead = S.is(Read)
 const isBlocked = S.is(S.Struct({ status: S.Literal('blocked') }))
 const parseStatus = decode(StatusResult)
-const parseId = decode(Id)
 const parseHost = decode(HostKind)
 const parseLaunchMode = decode(LaunchMode)
 const parseThinking = decode(ThinkingLevel)
@@ -31,7 +27,8 @@ const parseToolProfile = decode(ToolProfile)
 
 function print(response: Response, opts: { pretty?: boolean; verb?: string; rawJson?: boolean; note?: string } = {}) {
   if (response.state === 'unknown' || response.state === 'rejected') process.exitCode = 1
-  if (response.state === 'committed' && isBlocked(response.result)) process.exitCode = 2
+  if (response.state === 'committed' && (isBlocked(response.result) ||
+    (response.result as { followUp?: { status?: string } } | null)?.followUp?.status === 'repair')) process.exitCode = 2
   if (opts.pretty && response.state === 'read' && opts.verb === 'view') {
     console.log(formatViewLines(response.result).join('\n'))
     return
@@ -44,7 +41,22 @@ function print(response: Response, opts: { pretty?: boolean; verb?: string; rawJ
   console.log(JSON.stringify(response))
   if (opts.note && !opts.rawJson) console.error(opts.note)
 }
-function helpText() {
+function helpText(path: readonly string[] = []) {
+  const hints: Record<string, string> = {
+    report: '<trackId> -m TEXT --evidence TEXT [--waiting-for TEXT] [--next TEXT] [--coverage JSON-array]',
+    return: '<trackId> --report EVENT -m TEXT [--target user|firstmate]',
+    'mailbox pull': '(read only, no implicit ACK)', 'mailbox ack': '<itemId...> (all IDs after reading the full batch)',
+    'mailbox review': '<batchId>', 'mailbox retry': '<batchId> --basis TEXT',
+    'session set': '<trackId> --conversation ID (current AGY Mate only)', 'session get': '<trackId>',
+    'workspace set': '[--nudge on|urgent-only|off] [--returns user|firstmate] (operator only)',
+    'pending open': '<trackId> --kind blocked|decision --target user|firstmate -m TEXT [--evidence TEXT]',
+    'pending resolve': '<trackId> <pendingId> --resolution TEXT',
+    dispatch: '<trackId> [--preset P] [--interactive|--headless] [--expected-gen N] [--dry-run]',
+    resume: '<trackId> --expected-gen N --basis TEXT [--conversation ID]',
+    handover: '<trackId> --expected-gen N --basis TEXT [--preset P|--host NAME --model MODEL --claim HASH]',
+  }
+  const key = path.join(' ').replace(/^assignment /, '')
+  if (key) return `Usage: anchor ${path.join(' ')} ${hints[key] ?? '[options]'} [-w ROOT] [--json] [--op ID]`
   return [
     'Anchor — Local human-attention & responsibility control plane',
     '',
@@ -206,24 +218,10 @@ function resolveAuthAccess(
 }
 async function main() {
   const { positionals, values } = parseCliArgs(process.argv.slice(2))
-  if (values.help) { console.log(helpText()); return }
-  if (!positionals.length) {
-    if (process.stdin.isTTY && process.stdout.isTTY) {
-      const outcome = await openStation({
-        ...(values.workspace && { workspace: values.workspace }),
-        ...(values.track && { trackId: values.track }),
-        ...(values.new && { takeoverNew: true }),
-        ...(values.preset && { preset: values.preset }),
-        ...(values.model && { model: values.model }),
-        ...(values.thinking && { thinking: parseThinking(values.thinking) }),
-        ...(values['dry-run'] && { dryRun: true }),
-      })
-      console.log(outcome.message)
-      return
-    }
-    console.log(helpText())
-    return
-  }
+  if (values.help) { console.log(helpText(positionals)); return }
+  check(!(values.headless && values.interactive), 'PRESET_CONFLICT')
+  if (!positionals.length && ((process.stdin.isTTY && process.stdout.isTTY) || values.track || values['dry-run'])) positionals.push('open')
+  if (!positionals.length) { console.log(helpText()); return }
 
   const head = positionals[0]
   if (head === 'config') { await handleConfig(positionals.slice(1), values); return }
@@ -239,31 +237,12 @@ async function main() {
       ...(values.model && { model: values.model }),
       ...(values.thinking && { thinking: parseThinking(values.thinking) }),
       ...(values.effort && { effort: parseEffort(values.effort) }),
-      ...(values.headless && { headless: true }),
+      ...(values.headless && { headless: true }), ...(values.interactive && { interactive: true }),
       ...(values.conversation && { conversationId: values.conversation }),
       ...(values['dry-run'] && { dryRun: true }),
     })
     console.log(values.json ? JSON.stringify(outcome) : outcome.message)
     return
-  }
-  if (head === 'session') {
-    const action = positionals[1]
-    const trackId = positionals[2] ?? values.track
-    const workspace = resolveWorkspaceAddress(values.workspace)
-    if (action === 'set') {
-      check(trackId && values.conversation, 'INVALID_FIELDS', 'Usage: anchor session set <trackId> --conversation <conversationId>')
-      const updated = setAgyConversationId(workspace, trackId, values.conversation)
-      console.log(values.json ? JSON.stringify(updated) : `Recorded agy conversationId ${updated.conversationId} for track "${updated.trackId}".`)
-      return
-    }
-    if (action === 'get') {
-      check(trackId, 'INVALID_FIELDS', 'Usage: anchor session get <trackId>')
-      const rec = readInteractiveSession(workspace, trackId)
-      check(rec, 'NO_SESSION_REFERENCE', `No interactive session record for track "${trackId}"`)
-      console.log(JSON.stringify(rec, null, 2))
-      return
-    }
-    throw fault('INVALID_FIELDS', 'Usage: anchor session set|get <trackId> [--conversation <id>]')
   }
 
   const file = process.env.ANCHOR_AUTH_FILE
@@ -288,67 +267,7 @@ async function main() {
   }
 
   const workspace = resolveWorkspaceAddress(values.workspace)
-  // Interactive pi / agy Mate dispatch, handover, and resume (flag-driven surface path; never intercepts stdin-JSON Wire mode)
-  const lifecycleKind = head === 'dispatch' || (head === 'assignment' && positionals[1] === 'dispatch')
-    ? 'dispatch'
-    : head === 'handover' || (head === 'assignment' && positionals[1] === 'handover')
-      ? 'handover'
-      : head === 'resume' || (head === 'assignment' && positionals[1] === 'resume')
-        ? 'resume'
-        : undefined
-  const lifecycleTrack = lifecycleKind
-    ? ((head === 'assignment' ? positionals[2] : positionals[1]) ?? values.track)
-    : undefined
-  if (lifecycleKind && lifecycleTrack && !values.headless && !values.managed) {
-    const cfg = loadGlobalConfig()
-    const explicitHost = values.host === 'pi' || values.host === 'agy' ? values.host : undefined
-    const unknownCompanionHost = Boolean(values.host && !explicitHost)
-    const presetObj = values.preset ? cfg.presets[values.preset] : undefined
-    const profile = unknownCompanionHost
-      ? undefined
-      : resolveRolePreset(cfg, 'mate', {
-          ...(values.preset && { preset: values.preset }),
-          ...(explicitHost && { host: explicitHost }),
-          ...(values.model && { model: values.model }),
-          ...(values.thinking && { thinking: parseThinking(values.thinking) }),
-          ...(values.effort && { effort: parseEffort(values.effort) }),
-        })
-    const existingInteractive = readInteractiveSession(workspace, lifecycleTrack)
-    const shouldLaunchInteractive = !unknownCompanionHost && (
-      lifecycleKind === 'resume'
-        ? Boolean(existingInteractive)
-        : Boolean(
-            values.interactive
-            || explicitHost === 'agy'
-            || profile?.host === 'agy'
-            || presetObj?.mode === 'interactive'
-            || profile?.mode === 'interactive'
-            || (lifecycleKind === 'dispatch' && (explicitHost === 'pi' || profile?.host === 'pi') && profile?.mode !== 'headless'),
-          )
-    )
-    if (shouldLaunchInteractive) {
-      const access = resolveAuthAccess(socketPath, runtime, explicit, `assignment.${lifecycleKind}`, values)
-      const outcome = await launchInteractiveMate({
-        kind: lifecycleKind,
-        trackId: TrackId.make(parseId(lifecycleTrack)),
-        workspace,
-        runtime,
-        access,
-        config: cfg,
-        ...(values.preset && { preset: values.preset }),
-        ...(explicitHost && { host: explicitHost }),
-        ...(values.model && { model: values.model }),
-        ...(values.thinking && { thinking: parseThinking(values.thinking) }),
-        ...(values.effort && { effort: parseEffort(values.effort) }),
-        ...(values['expected-gen'] !== undefined && { expectedGeneration: Number(values['expected-gen']) }),
-        ...(values.basis && { takeoverBasis: values.basis }),
-        ...(values.conversation && { conversationId: values.conversation }),
-        ...(values['dry-run'] && { dryRun: true }),
-      })
-      console.log(values.json ? JSON.stringify(outcome) : outcome.message)
-      return
-    }
-  }
+  // Flag, tool and JSON clients submit the same intent. No in-process launcher or self-confirmation.
   if (rawVerb === 'watch') {
     const access = resolveAuthAccess(socketPath, runtime, explicit, 'watch', values)
     await watch(access, workspace, r => print(r, { pretty: Boolean(values.pretty), verb: 'view', rawJson: Boolean(values.json) }))
@@ -383,6 +302,7 @@ async function main() {
   check(!read || !values.op, 'READ_ONLY')
   const input = { workspace, command, ...(!read && { opId: values.op ?? randomUUID() }) }
   const pretty = Boolean(values.pretty) || (Boolean(parsed) && !values.json && !hasStdinJson && Boolean(process.stdout.isTTY))
+  if (values['dry-run']) { console.log(JSON.stringify({ dryRun: true, command })); return }
   print(await call(access, input), {
     pretty,
     verb,

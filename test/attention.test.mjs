@@ -118,9 +118,11 @@ test('observer, wrong object, raw events, spoofed identity, malformed and horizo
   denied(await wire(operator, 'tell', tell), 'VERTICAL_ONLY')
   denied(await wire(fm, 'event.append', { source: 'Mechanism' }), 'INVALID_SCHEMA')
   denied(await wire(null, 'approval.grant', { trackId, approval, asUser: true }), 'INVALID_SCHEMA')
-  denied(await wire(fm, 'assignment.dispatch', { trackId, host: 'test', model: 'm' }), 'MANAGED_UNAVAILABLE')
+  // Generation is checked before dynamic configuration resolution.
+  denied(await wire(fm, 'assignment.dispatch', { trackId, host: 'test', model: 'm' }), 'STALE_BINDING')
   const alt = 'other'
   ok(await wire(fm, 'track.open', { trackId: alt, title: 'Other', status: 'active', lifetime: 'standing' }))
+  denied(await wire(fm, 'assignment.dispatch', { trackId: alt, host: 'test', model: 'm' }), 'MANAGED_UNAVAILABLE')
   const peer = await r.attach(fm, 0, alt)
   const before = await items(r, mate)
   for (const bad of [{ agentContent: claim, quotedUser: 'yes' }, { agentContent: claim, quotedOrigin: 'user:1' },

@@ -1,13 +1,13 @@
 // North@3581870 architecture#client, surface.md — passive load, thin Wire client + full Tier-2 Pi surface.
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { requireThat as check } from '../wire/schema.js'
 import { awaitAdmission, deliveryBatchId, message } from '../client/message.js'
 import { invoke, tools } from '../client/tools.js'
 import { formatViewLines } from '../client/view.js'
-import { call, readSecretFile, socketPathFor } from '../client/wire.js'
+import { call, digest, readSecretFile, socketPathFor } from '../client/wire.js'
 import { runAutoBackground } from '../surface/background.js'
 import { executeBranch } from '../surface/branch.js'
 import {
@@ -64,6 +64,7 @@ function registerMateExtension(pi: ExtensionAPI) {
     return { workspace: m.workspace, access: m.access }
   }
   const heartbeat = (state: 'idle' | 'busy') => {
+    if (process.env.ANCHOR_RESOURCE) return // Managed presence belongs to StationTransport.
     try {
       const m = resolveMateStation()
       seq += 1
@@ -120,6 +121,14 @@ function registerMateExtension(pi: ExtensionAPI) {
     renderFocus(ctx)
     if (process.env.ANCHOR_AUTOCONNECT === '1') {
       const m = resolveMateStation()
+      const resource = process.env.ANCHOR_RESOURCE
+      if (resource) {
+        const file = ctx.sessionManager.getSessionFile()
+        check(file && file === process.env.ANCHOR_SESSION_FILE && ctx.cwd === m.workspace && ctx.isIdle(), 'SESSION_MISMATCH')
+        writeFileSync(`${process.env.ANCHOR_AUTH_FILE}.ready`, JSON.stringify({ resource, file, claim: digest(m.access.secret),
+          trackId: m.trackId, generation: Number(m.generation), workspace: process.env.ANCHOR_WORLD,
+          model: ctx.model && `${ctx.model.provider}/${ctx.model.id}`, thinking: pi.getThinkingLevel() }), { flag: 'wx', mode: 0o600 })
+      }
       if (ctx.hasUI) ctx.ui.setStatus('anchor', `mate:${m.trackId}@g${m.generation}`)
       heartbeat('idle')
     }

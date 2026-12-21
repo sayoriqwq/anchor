@@ -15,6 +15,7 @@ import { createHerdrSurface } from '../dist/surface/herdr.js'
 import { createAnchorOverlay } from '../dist/surface/overlay.js'
 import { configured } from '../dist/managed/pi.js'
 import { ok, rig } from './rig.mjs'
+import { terminal } from './terminal.mjs'
 
 test('global config: private storage, presets, role defaults, cwd walk-up and managed bridge', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cfg-'))
@@ -79,18 +80,13 @@ test('herdr surface: disabled mode executes zero probes; enabled mode sends exac
   assert.equal(await off.notify('t', 'b', 'request'), false)
   assert.equal((await off.openTab({ workspaceLabel: 'w', tabLabel: 't', cwd: '/tmp', command: ['pi'] })).ok, false)
   assert.equal(await off.focusTab('tab-1'), false)
-  assert.equal(await off.closeTab('tab-1'), false)
+  assert.equal(await off.metadata('pane-1', 'test'), false)
+  assert.equal(await off.focusStation('firstmate'), false)
+  assert.equal(await off.inspect({}), 'unknown')
   assert.equal(called, 0, 'disabled Herdr surface must perform ZERO probes or commands')
 
-  const calls = []
-  const fake = async args => {
-    calls.push([...args])
-    if (args[0] === 'status') return { stdout: JSON.stringify({ running: true, socket: '/tmp/herdr.sock' }), stderr: '' }
-    if (args[0] === 'api') return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [{ workspace_id: 'ws-1', label: 'firstmate' }] } } }), stderr: '' }
-    if (args[0] === 'tab' && args[1] === 'create') return { stdout: JSON.stringify({ result: { tab: { tab_id: 'tab-9' }, root_pane: { pane_id: 'pane-9' } } }), stderr: '' }
-    return { stdout: '{}', stderr: '' }
-  }
-  const on = createHerdrSurface({ terminal: 'herdr', herdrSession: 'dev' }, fake)
+  const { calls, surface: on, workspaces, panes } = terminal()
+  workspaces.push({ workspace_id: 'ws-1', label: 'firstmate' })
   assert.equal(on.enabled, true)
   const st = await on.status()
   assert.equal(st.available, true)
@@ -100,14 +96,17 @@ test('herdr surface: disabled mode executes zero probes; enabled mode sends exac
     workspaceLabel: 'firstmate', tabLabel: 'anchor:demo', cwd: '/tmp/ws',
     command: ['pi', '-e', '/tmp/anchor'], env: { ANCHOR_AUTOCONNECT: '1' }, focus: false,
   })
-  assert.deepEqual(opened, { ok: true, workspaceId: 'ws-1', tabId: 'tab-9', paneId: 'pane-9' })
-  assert.equal(await on.focusTab('tab-9'), true)
-  assert.equal(await on.closeTab('tab-9'), true)
+  assert.equal(opened.workspaceId, 'ws-1')
+  assert.equal(await on.focusStation('anchor:demo'), true)
+  panes.push({ ...panes[0], pane_id: 'split' })
+  await assert.rejects(on.release(opened), /UNOWNED_HANDLE/)
+  panes.pop()
+  await on.release(opened)
 
   assert.deepEqual(calls[1], ['notification', 'show', '--body', '2 request item(s)', '--sound', 'request', 'Anchor Inbox'])
   assert.ok(calls[3].includes('--no-focus'))
   assert.ok(calls[3].includes('ANCHOR_AUTOCONNECT=1'))
-  assert.deepEqual(calls[4], ['pane', 'run', 'pane-9', 'pi', '-e', '/tmp/anchor'])
+  assert.deepEqual(calls[4], ['agent', 'start', opened.name, '--kind', 'pi', '--pane', 'p1', '--', '-e', '/tmp/anchor'])
 })
 
 test('interactive TUI overlay: Inbox/Now ordering, keyboard navigation, refresh and live SSE update', async () => {
@@ -221,13 +220,7 @@ test('zero-model /branch: forks real Pi JSONL, cleans temp copy on cancel, never
     assert.match(raw, /"authority":"Context-Only"/)
 
     // 3) --keep with Herdr enabled skips navigateTree and opens tab
-    const herdrCalls = []
-    const herdrMock = createHerdrSurface({ terminal: 'herdr' }, async args => {
-      herdrCalls.push(args)
-      if (args[0] === 'api') return { stdout: JSON.stringify({ result: { snapshot: { workspaces: [] } } }), stderr: '' }
-      if (args[0] === 'workspace') return { stdout: JSON.stringify({ result: { workspace: { workspace_id: 'w1' }, tab: { tab_id: 't1' }, root_pane: { pane_id: 'p1' } } }), stderr: '' }
-      return { stdout: '{}', stderr: '' }
-    })
+    const { calls: herdrCalls, surface: herdrMock } = terminal()
     const kept = await executeBranch({
       rawArgs: '--keep Quick architecture check',
       ctx: ctxOk,
@@ -238,7 +231,7 @@ test('zero-model /branch: forks real Pi JSONL, cleans temp copy on cancel, never
     assert.equal(kept.ok, true)
     assert.equal(kept.openedInTab, true)
     assert.equal(navCalls, 1, '--keep must not trim original session')
-    assert.ok(herdrCalls.some(a => a[0] === 'pane' && a[1] === 'run' && a.includes('--session')))
+    assert.ok(herdrCalls.some(a => a[0] === 'agent' && a[1] === 'start' && a.includes('--session')))
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 

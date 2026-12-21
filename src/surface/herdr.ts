@@ -1,11 +1,11 @@
-// North@3581870 projects/anchor/{architecture#transport,surface#surface} — strictly opt-in Herdr container adapter.
-// When surface.terminal !== 'herdr', performs ZERO probes and ZERO process spawns.
+// North projects/anchor/surface: a terminal is optional. Never submit shell text or infer conversation IDs.
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
+import { requireThat as check } from '../wire/schema.js'
 import type { SurfaceConfig } from './config.js'
 
-const execFileAsync = promisify(execFile)
-
+const exec = promisify(execFile)
 export type HerdrRunner = (args: readonly string[]) => Promise<{ stdout: string; stderr: string }>
 export interface HerdrTabSpec {
   readonly workspaceLabel: string
@@ -13,120 +13,136 @@ export interface HerdrTabSpec {
   readonly cwd: string
   readonly command: readonly string[]
   readonly env?: Readonly<Record<string, string>>
+  readonly display?: string
+  readonly resource?: string
   readonly focus?: boolean
 }
-export interface HerdrStatus {
-  readonly enabled: boolean
-  readonly available: boolean
-  readonly socket?: string
-  readonly reason?: string
+interface Pane { workspace_id: string; tab_id: string; pane_id: string; terminal_id: string; agent?: string; display_agent?: string }
+interface Agent extends Pane { name?: string; agent_status: string; interactive_ready?: boolean; launch_pending?: boolean }
+interface Snapshot {
+  workspaces: { workspace_id: string; label: string }[]
+  panes: Pane[]
+  agents: Agent[]
 }
+export interface Tab { workspaceId: string; tabId: string; paneId: string; terminalId: string; name: string; host: string }
+export type Health = 'idle' | 'busy' | 'missing' | 'unknown'
 export interface HerdrSurface {
   readonly enabled: boolean
-  status(): Promise<HerdrStatus>
+  status(): Promise<{ enabled: boolean; available: boolean; socket?: string; reason?: string }>
   notify(title: string, body: string, level: 'request' | 'done'): Promise<boolean>
-  openTab(spec: HerdrTabSpec): Promise<{ ok: true; workspaceId: string; tabId: string; paneId: string } | { ok: false; reason: string }>
+  openTab(spec: HerdrTabSpec): Promise<({ ok: true } & Tab) | { ok: false; reason: string; residual?: Tab }>
+  metadata(pane: string, display?: string): Promise<boolean>
+  inspect(tab: Tab): Promise<Health>
+  prompt(tab: Tab, text: string): Promise<void>
   focusTab(tabId: string): Promise<boolean>
-  closeTab(tabId: string): Promise<boolean>
+  focusStation(display: string, resource?: string): Promise<boolean>
+  release(tab: Tab): Promise<void>
 }
-
 function defaultRunner(session?: string): HerdrRunner {
   return async args => {
-    const fullArgs = session ? ['--session', session, ...args] : [...args]
     const env = { ...process.env }
     if (session) delete env.HERDR_SOCKET_PATH
-    const { stdout, stderr } = await execFileAsync('herdr', fullArgs, { env, timeout: 8_000 })
+    const { stdout, stderr } = await exec('herdr', session ? ['--session', session, ...args] : [...args],
+      { env, timeout: args[1] === 'start' ? 35_000 : 8_000, maxBuffer: 8 * 1024 * 1024 })
     return { stdout, stderr }
   }
 }
-function parseJson(raw: string): Record<string, unknown> | undefined {
-  try {
-    const v: unknown = JSON.parse(raw)
-    return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
-  } catch { return undefined }
-}
-function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v.length > 0 ? v : undefined
-}
-
 export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner): HerdrSurface {
-  if (config.terminal !== 'herdr') {
-    return {
-      enabled: false,
-      status: async () => ({ enabled: false, available: false, reason: 'disabled' }),
-      notify: async () => false,
-      openTab: async () => ({ ok: false, reason: 'Herdr surface disabled (surface.terminal = none)' }),
-      focusTab: async () => false,
-      closeTab: async () => false,
-    }
-  }
+  const enabled = config.terminal === 'herdr'
   const run = runner ?? defaultRunner(config.herdrSession)
+  async function request(args: string[]) {
+    check(enabled, 'MANAGED_UNAVAILABLE', 'Herdr disabled')
+    const { stdout } = await run(args)
+    const reply = JSON.parse(stdout)
+    check(reply?.result && !reply.error, 'HOST_FAILURE', `Herdr ${args[0]} ${args[1]} failed`)
+    return reply.result
+  }
+  async function snapshot(): Promise<Snapshot> {
+    const s = (await request(['api', 'snapshot'])).snapshot
+    check(Array.isArray(s?.panes) && Array.isArray(s.agents) && Array.isArray(s.workspaces), 'BAD_SNAPSHOT')
+    return s
+  }
+  async function action(args: string[]) {
+    if (!enabled) return false
+    try { await request(args); return true } catch { return false }
+  }
+  async function inspect(tab: Tab): Promise<Health> {
+    if (!enabled) return 'unknown'
+    const s = await snapshot()
+    const panes = s.panes.filter(p => p.tab_id === tab.tabId)
+    if (!panes.length && !s.panes.some(p => p.terminal_id === tab.terminalId)) return 'missing'
+    const match = (p: Pane) => p.workspace_id === tab.workspaceId && p.tab_id === tab.tabId &&
+      p.pane_id === tab.paneId && p.terminal_id === tab.terminalId && p.agent === tab.host
+    if (panes.length !== 1 || !match(panes[0]!)) return 'unknown'
+    const agent = s.agents.find(a => a.name === tab.name && match(a))
+    if (!agent || agent.launch_pending) return 'unknown'
+    if (agent.agent_status === 'working' || agent.agent_status === 'blocked') return 'busy'
+    return agent.interactive_ready !== false && ['idle', 'done'].includes(agent.agent_status) ? 'idle' : 'unknown'
+  }
+  const metadata = (pane: string, display?: string) => action(['pane', 'report-metadata', pane, '--source', 'anchor',
+    ...(display ? ['--display-agent', display] : ['--clear-display-agent'])])
+  async function release(tab: Tab) {
+    const health = await inspect(tab)
+    if (health === 'missing') return
+    check(health === 'idle', health === 'busy' ? 'MANAGED_BUSY' : 'UNOWNED_HANDLE')
+    await request(['tab', 'close', tab.tabId])
+  }
   return {
-    enabled: true,
+    enabled, metadata, inspect, release,
     async status() {
+      if (!enabled) return { enabled, available: false, reason: 'disabled' }
       try {
-        const { stdout } = await run(['status', 'server', '--json'])
-        const data = parseJson(stdout)
-        const running = data?.running === true
-        const socket = str(data?.socket)
-        return { enabled: true, available: running, ...(socket && { socket }), ...(!running && { reason: 'server not running' }) }
-      } catch (error) {
-        return { enabled: true, available: false, reason: String(error) }
-      }
+        const data = JSON.parse((await run(['status', 'server', '--json'])).stdout)
+        return { enabled, available: data.running === true, ...(typeof data.socket === 'string' && { socket: data.socket }) }
+      } catch (error) { return { enabled, available: false, reason: String(error) } }
     },
-    async notify(title, body, level) {
-      try {
-        await run(['notification', 'show', '--body', body, '--sound', level, title])
-        return true
-      } catch { return false }
-    },
+    notify: (title, body, level) => action(['notification', 'show', '--body', body, '--sound', level, title]),
     async openTab(spec) {
+      if (!enabled) return { ok: false, reason: 'Herdr disabled' }
+      let tab: Tab | undefined
       try {
-        let workspaceId: string | undefined
-        try {
-          const snap = parseJson((await run(['api', 'snapshot'])).stdout)
-          const res = snap?.result as { snapshot?: { workspaces?: Array<{ workspace_id?: string; label?: string }> } } | undefined
-          workspaceId = res?.snapshot?.workspaces?.find(w => w.label === spec.workspaceLabel)?.workspace_id
-        } catch { /* fall through to workspace create */ }
-        const envArgs = Object.entries(spec.env ?? {}).flatMap(([k, v]) => ['--env', `${k}=${v}`])
-        const focusFlag = spec.focus ? '--focus' : '--no-focus'
-        let tabId: string | undefined
-        let paneId: string | undefined
-        if (!workspaceId) {
-          const created = parseJson((await run([
-            'workspace', 'create', '--cwd', spec.cwd, '--label', spec.workspaceLabel, focusFlag, ...envArgs,
-          ])).stdout)
-          const r = created?.result as {
-            workspace?: { workspace_id?: string }; tab?: { tab_id?: string }; root_pane?: { pane_id?: string }
-          } | undefined
-          workspaceId = str(r?.workspace?.workspace_id)
-          tabId = str(r?.tab?.tab_id)
-          paneId = str(r?.root_pane?.pane_id)
-          if (tabId && spec.tabLabel) {
-            await run(['tab', 'rename', tabId, spec.tabLabel]).catch(() => undefined)
-          }
-        } else {
-          const created = parseJson((await run([
-            'tab', 'create', '--workspace', workspaceId, '--cwd', spec.cwd, '--label', spec.tabLabel, focusFlag, ...envArgs,
-          ])).stdout)
-          const r = created?.result as { tab?: { tab_id?: string }; root_pane?: { pane_id?: string } } | undefined
-          tabId = str(r?.tab?.tab_id)
-          paneId = str(r?.root_pane?.pane_id)
-        }
-        if (!workspaceId || !tabId || !paneId) return { ok: false, reason: 'Unexpected Herdr create response' }
-        if (spec.command.length) {
-          await run(['pane', 'run', paneId, ...spec.command])
-        }
-        return { ok: true, workspaceId, tabId, paneId }
+        const [host, ...argv] = spec.command
+        check(host === 'pi' || host === 'agy', 'HOST_MISMATCH')
+        const ws = (await snapshot()).workspaces.find(w => w.label === spec.workspaceLabel)
+        const target = ws ? ['tab', 'create', '--workspace', ws.workspace_id, '--label', spec.tabLabel]
+          : ['workspace', 'create', '--label', spec.workspaceLabel]
+        const env = Object.entries(spec.env ?? {}).flatMap(([k, v]) => ['--env', `${k}=${v}`])
+        const created = await request([...target, '--cwd', spec.cwd, '--no-focus', ...env])
+        const workspaceId = ws?.workspace_id ?? created.workspace?.workspace_id
+        const tabId = created.tab?.tab_id
+        const { pane_id: paneId, terminal_id: terminalId } = created.root_pane ?? {}
+        check(workspaceId && tabId && paneId && terminalId, 'BAD_SNAPSHOT', 'Missing Herdr launch coordinates')
+        const name = `anchor-${spec.resource ?? randomUUID()}`
+        tab = { workspaceId, tabId, paneId, terminalId, name, host }
+        if (!ws) await request(['tab', 'rename', tabId, spec.tabLabel])
+        await request(['agent', 'start', name, '--kind', host, '--pane', paneId, '--', ...argv])
+        check(await inspect(tab) === 'idle', 'NOT_READY')
+        check(await metadata(paneId, spec.display ?? spec.tabLabel), 'HOST_FAILURE', 'Cannot mark Herdr station')
+        return { ok: true, ...tab }
       } catch (error) {
-        return { ok: false, reason: String(error) }
+        if (tab) {
+          try {
+            // Failed starts may leave only the *new*, still empty shell. Never close a split or replacement.
+            const s = await snapshot()
+            const panes = s.panes.filter(p => p.tab_id === tab?.tabId)
+            const p = panes[0]
+            if (p && panes.length === 1 && !p.agent && p.pane_id === tab.paneId && p.terminal_id === tab.terminalId &&
+              !s.agents.some(a => a.terminal_id === tab?.terminalId)) await request(['tab', 'close', tab.tabId])
+            else await release(tab)
+          } catch { return { ok: false, reason: `Start failed; inspect ${tab.tabId} / ${tab.name}`, residual: tab } }
+        }
+        return { ok: false, reason: error instanceof Error && error.name === 'Fault' ? error.message : 'Herdr start or readiness failed' }
       }
     },
-    async focusTab(tabId) {
-      try { await run(['tab', 'focus', tabId]); return true } catch { return false }
+    async prompt(tab, text) {
+      check(await inspect(tab) === 'idle', 'NOT_IDLE')
+      await request(['agent', 'prompt', tab.name, text])
     },
-    async closeTab(tabId) {
-      try { await run(['tab', 'close', tabId]); return true } catch { return false }
+    focusTab: tabId => action(['tab', 'focus', tabId]),
+    async focusStation(display, resource) {
+      if (!enabled) return false
+      const candidates = (await snapshot()).agents.filter(a => a.display_agent === display && (!resource || a.name === `anchor-${resource}`))
+      return candidates.length === 1 && action(['tab', 'focus', candidates[0]!.tab_id])
     },
   }
 }

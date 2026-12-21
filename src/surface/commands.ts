@@ -42,6 +42,7 @@ function parseIntFlag(raw: string | undefined, name: string): number | undefined
   return n
 }
 function provisionKey(runtime: string, trackId: string, explicitPath?: string): { keyFile: string; claim: string } {
+  parseId(trackId)
   const dir = join(runtime, 'keys')
   mkdirSync(dir, { mode: 0o700, recursive: true })
   const keyFile = explicitPath ? resolve(explicitPath) : join(dir, `${trackId}-${Date.now()}.key`)
@@ -74,6 +75,7 @@ const FLAG_SPECS = {
   reason: { type: 'string' as const },
   summary: { type: 'string' as const },
   evidence: { type: 'string' as const },
+  coverage: { type: 'string' as const },
   cleanup: { type: 'string' as const },
   review: { type: 'string' as const },
   'transfer-to': { type: 'string' as const },
@@ -149,6 +151,8 @@ export function buildFlagCommand(
   ctx: { runtime: string; workspaceRoot: string },
 ): ParsedCommand | undefined {
   const [g, a, b, c] = positionals
+  const driver = { ...(v.headless && { launchMode: 'headless' }), ...(v.interactive && { launchMode: 'interactive' }),
+    ...(v.effort && { effort: v.effort }), ...(v.conversation && { conversation: v.conversation }) }
   if (!g) return undefined
   // Short aliases: dispatch/attach/handover/confirm/resume/suspend/revoke/cleanup
   if (g === 'dispatch') return buildFlagCommand(['assignment', 'dispatch', ...positionals.slice(1)], v, ctx)
@@ -178,7 +182,7 @@ export function buildFlagCommand(
           message: req(v.message, '--message'),
           evidence: req(v.evidence, '--evidence'),
           ...(v['waiting-for'] && { waitingFor: v['waiting-for'] }),
-          ...(v.next && { next: v.next }),
+          ...(v.next && { next: v.next }), ...(v.coverage && { coverage: JSON.parse(v.coverage) }),
         },
       },
     }
@@ -290,12 +294,18 @@ export function buildFlagCommand(
           review: parseReviewFlag(v.review),
         },
       }
+    case 'session.get': case 'session.set':
+      if (!b && !v.track) return undefined
+      return { verb, fields: { trackId: b ?? v.track, ...(a === 'set' && { conversation: req(v.conversation, '--conversation') }) } }
+    case 'workspace.set':
+      if (!v.returns && !v.nudge) return undefined
+      return { verb, fields: { ...(v.returns && { returns: v.returns }), ...(v.nudge && { nudge: v.nudge }) } }
     case 'assignment.dispatch':
       if (!b && !v.track && !v.preset && !v.model) return undefined
       return {
         verb,
         fields: {
-          trackId: req(b ?? v.track, '<trackId>'),
+          ...driver, trackId: req(b ?? v.track, '<trackId>'),
           ...(v.preset && { preset: v.preset }),
           ...(v.host && { host: v.host }),
           ...(v.model && { model: v.model }),
@@ -329,11 +339,11 @@ export function buildFlagCommand(
       const trackId = req(b ?? v.track, '<trackId>')
       const expectedGeneration = parseIntFlag(v['expected-gen'], '--expected-gen') ?? 1
       const takeoverBasis = req(v.basis, '--basis')
-      if (v.managed) {
+      if (v.managed || v.headless || v.interactive || (!v.claim && !v['key-file'] && (!v.host || v.host === 'pi' || v.host === 'agy'))) {
         return {
           verb,
           fields: {
-            trackId, mode: 'managed', expectedGeneration, takeoverBasis,
+            ...driver, trackId, mode: 'managed', expectedGeneration, takeoverBasis,
             ...(v.preset && { preset: v.preset }), ...(v.host && { host: v.host }),
             ...(v.model && { model: v.model }), ...(v.thinking && { thinking: parseThinking(v.thinking) }),
           },
@@ -365,13 +375,14 @@ export function buildFlagCommand(
         },
       }
     case 'assignment.resume':
-      if (!b && !v.basis) return undefined
+      if (!b && !v.basis && !v.track) return undefined
+      check(!v.preset && !v.host && !v.model && !v.thinking, 'PRESET_CONFLICT', 'Use handover for a different profile')
       return {
         verb,
         fields: {
-          trackId: req(b ?? v.track, '<trackId>'),
+          ...driver, trackId: req(b ?? v.track, '<trackId>'),
           expectedGeneration: parseIntFlag(v['expected-gen'], '--expected-gen') ?? 1,
-          basis: req(v.basis, '--basis'),
+          basis: v.basis ?? 'Explicit resume',
         },
       }
     case 'assignment.suspend':

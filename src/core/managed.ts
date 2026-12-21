@@ -21,19 +21,21 @@ export function plan(s: Scope, c: Start): Partial<Profile> {
     check(previous.daemonId !== s.daemonId || previous.suspended, 'ALREADY_RUNNING')
     check(!s.db.all('residuals').some(r => r.resumeHandle === previous.resumeHandle), 'CLEANUP_REQUIRED')
     const { mode: _, trackId: __, generation: ___, ...profile } = existing
+    check((!c.launchMode || c.launchMode === (profile.launchMode ?? 'headless')) && (!c.effort || c.effort === profile.effort), 'PRESET_CONFLICT')
+    check(!c.conversation || previous.resumeHandle === `agy:${c.conversation}`, 'SESSION_MISMATCH')
     return profile
   }
   check(c.verb === 'assignment.dispatch' ? !existing : !!existing, 'ASSIGNMENT_CONFLICT')
-  const { model, host, thinking, preset } = c
-  return { ...(model && { model }), ...(host && { host }), ...(preset && { preset }), ...(thinking && { thinking }) }
+  const { model, host, thinking, preset, launchMode, effort } = c
+  return { ...(launchMode && { launchMode }), ...(effort && { effort }), ...(model && { model }), ...(host && { host }), ...(preset && { preset }), ...(thinking && { thinking }) }
 }
 export function launch(s: Scope, c: Start, profile: Profile): Launch {
   const base = { resourceId: s.id(), workspace: s.config.workspace, trackId: c.trackId, generation: c.expectedGeneration ?? 0,
-    daemonId: s.daemonId, profile }
+    daemonId: s.daemonId, profile, title: current(s.db, c.trackId).title, ...(c.conversation && { conversation: c.conversation }) }
   if (c.verb === 'assignment.resume') {
     const b = s.db.get('bindings', c.trackId)
     check(b, 'NO_RESUMABLE_ASSIGNMENT')
-    return { ...base, kind: 'resume', resumeHandle: b.resumeHandle }
+    return { ...base, kind: 'resume', resumeHandle: b.resumeHandle, ...(b.terminal && !b.suspended && { previousTerminal: b.terminal }) }
   }
   return { ...base, generation: base.generation + 1, kind: 'new' }
 }
@@ -59,7 +61,7 @@ export function install(s: Scope, c: Start, by: Source, { intent, evidence: e }:
   check(!db.all('bindings').some(b => b.trackId !== trackId && b.resourceId && b.resumeHandle === resumeHandle), 'HANDLE_IN_USE')
   db.put('keys', claim, { _tag: 'Managed', trackId })
   const binding: Row<'bindings'> = { trackId, daemonId: s.daemonId, claim, generation, lastSeen: s.now, seq: 0,
-    state: 'idle', resumeHandle, resourceId, ...(intent.kind === 'resume' && previous?.rotate && { rotate: previous.rotate }),
+    state: 'idle', resumeHandle, resourceId, ...(e.terminal && { terminal: e.terminal }), ...(intent.kind === 'resume' && previous?.rotate && { rotate: previous.rotate }),
     ...(previous && (intent.kind === 'new' ? { resumeFrom: previous.resumeHandle }
       : previous.resumeFrom && { resumeFrom: previous.resumeFrom })) }
   db.put('bindings', trackId, binding)

@@ -73,7 +73,8 @@ export const Remaining = S.Union([S.TaggedStruct('NoneRemaining', {}),
   S.TaggedStruct('Transferred', { to: Station, location: Text })])
 export const Echo = S.Struct({ endpoint: Text, workspace: Id, daemonId: Id, trackId: TrackId, offerId: Id })
 const offer = { ...track, ...host, claim: Fingerprint, expectedGeneration: Nat }
-const launch = { ...track, host: opt(Id), model: opt(Text), preset: opt(Id), thinking: opt(Text) }
+export const driverFields = { launchMode: opt(S.Literals(['interactive', 'headless'])), effort: opt(Id) }
+const launch = { ...track, ...driverFields, host: opt(Id), model: opt(Text), preset: opt(Id), thinking: opt(Text), conversation: opt(Id) }
 export const Bucket = S.Struct({ batchId: Id, items: S.NonEmptyArray(Id) })
 export const Admission = S.Literals(['accepted', 'rejected', 'unknown'])
 export type Admission = typeof Admission.Type
@@ -99,13 +100,14 @@ function verb<const V extends string, const F extends S.Struct.Fields>(name: V, 
   return S.Struct({ verb: S.Literal(name), ...fields })
 }
 export const Read = S.Union([
-  verb('endpoint', {}), verb('view', {}), verb('history', { trackId: opt(TrackId) }),
+  verb('session.get', track), verb('endpoint', {}), verb('view', {}), verb('history', { trackId: opt(TrackId) }),
   verb('operation.get', { id: Id }), verb('mailbox.pull', {}), verb('identity', {}),
   verb('retire.preview', track), verb('decision.list', track), verb('approval.list', track),
   verb('drift.list', { trackId: opt(TrackId) }), verb('mailbox.review', { batchId: Id }),
 ])
 export type Read = typeof Read.Type
 export const Write = S.Union([
+  verb('session.set', { ...track, conversation: Id }),
   verb('workspace.init', { name: Id, nudge: opt(Nudge), returns: opt(Target) }),
   verb('lease.acquire', { claim: Fingerprint, holder: Id, host: Id, session: Text, takeover: opt(Generation) }),
   verb('lease.release', {}), verb('nudge.calibrate', {}), verb('nudge.collect', {}),
@@ -118,7 +120,7 @@ export const Write = S.Union([
   verb('assignment.dispatch', { ...launch, expectedGeneration: opt(Nat) }),
   verb('assignment.attach', offer), verb('assignment.handover', { ...offer, takeoverBasis: Text }),
   verb('assignment.handover', { ...launch, mode: S.Literal('managed'), expectedGeneration: Generation, takeoverBasis: Text }),
-  verb('assignment.resume', { ...track, expectedGeneration: Generation, basis: Text }),
+  verb('assignment.resume', { ...track, expectedGeneration: Generation, basis: Text, conversation: opt(Id), ...driverFields }),
   verb('assignment.suspend', { ...track, expectedGeneration: Generation }),
   verb('assignment.cleanup', { ...track, resourceId: Id }),
   verb('assignment.confirm', { echo: Echo, resumeHandle: Text }),

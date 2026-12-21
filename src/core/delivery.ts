@@ -144,6 +144,7 @@ export function view(s: Scope, actor: Actor) {
     const bound = b && b.daemonId === s.daemonId && b.generation === assignment?.generation
     return { ...t, owner: { _tag: 'Mate', trackId: id }, assignment: assignment ?? null, presence: presence(s, b),
       connection: bound ? 'bound' : assignment ? 'rebind-required' : 'unbound',
+      ...(bound && b.terminal && !b.suspended && { resource: b.resourceId }),
       awaitingConfirmation: offer?.echo.daemonId === s.daemonId && (offer.issuer === s.operator ||
         (activeLease(s, lease) && lease.claim === offer.issuer)), progress: db.get('progress', id) ?? null,
       waiting: open.filter(p => p.trackId === id), review: review.filter(r => r.trackId === id) }

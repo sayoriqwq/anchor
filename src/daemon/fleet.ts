@@ -146,7 +146,8 @@ export class Fleet {
     const owned = this.#sessions.get(resourceId)
     check(r && owned && r.daemonId === this.#scope().daemonId, 'UNOWNED_HANDLE')
     try {
-      check(owned.observe().state === 'idle', 'NOT_IDLE')
+      await owned.refresh?.()
+      check(owned.observe().state === 'idle' || (owned.refresh && owned.observe().state === 'unknown'), 'NOT_IDLE')
       await owned.release()
       this.#sessions.delete(resourceId)
       this.#db.transaction(() => this.#db.remove('residuals', resourceId))
@@ -182,11 +183,19 @@ export class Fleet {
       }
       const changing = starts(c) || c.verb === 'assignment.confirm' || c.verb === 'assignment.suspend' ||
         c.verb === 'assignment.revoke' || c.verb === 'track.retire'
-      if (changing) this.#idle(old, takeover)
+      if (changing && old?.terminal && !old.suspended && old.daemonId !== s.daemonId) {
+        check(this.#driver?.reconcile, 'PRESENCE_UNKNOWN')
+        await this.#driver.reconcile(old.terminal)
+      }
+      if (changing) {
+        await this.#session(old)?.refresh?.()
+        this.#idle(old, takeover)
+      }
       const prepared = starts(c) ? await this.#prepare(c, s) : undefined
       let result
       let follow: Follow | undefined
       try {
+        if (prepared) await this.#session(old)?.refresh?.()
         if (changing) this.#idle(old, takeover)
         if (prepared) check(prepared.session.observe().state === 'idle', 'NOT_READY')
         result = this.#db.transaction(() => {
@@ -254,6 +263,7 @@ export class Fleet {
     const prepared = await this.#prepare(c, this.#scope())
     let release
     try {
+      await this.#session(b)?.refresh?.()
       this.#idle(b)
       check(prepared.session.observe().state === 'idle', 'NOT_READY')
       release = this.#db.transaction(() => {
@@ -294,13 +304,19 @@ export class Fleet {
     }
     const session = this.#session(b)
     check(session, 'PRESENCE_UNKNOWN')
+    await session.refresh?.()
+    const current = this.#binding(id)
+    check(current && current.resourceId === b.resourceId, 'STALE_BINDING')
     const observation = session.observe()
     const s = this.#scope()
     if (b.state !== observation.state || s.now - b.lastSeen >= 15_000) {
-      this.#db.transaction(() => this.#db.put('bindings', id, { ...b, state: observation.state, lastSeen: s.now, seq: b.seq + 1 }))
+      this.#db.transaction(() => this.#db.put('bindings', id, { ...current, state: observation.state, lastSeen: s.now, seq: current.seq + 1 }))
       this.#hint()
     }
-    if (observation.state === 'unknown') throw fault('PRESENCE_UNKNOWN', observation.reason)
+    if (observation.state === 'unknown') {
+      this.#notice(id, 'contact-lost', observation.reason)
+      throw fault('PRESENCE_UNKNOWN', observation.reason)
+    }
     if (lazy && b.rotate && observation.state === 'idle' && this.#hasWork(b)) return this.#rotate(b)
     const who = { _tag: 'Mate', trackId: id } as const
     const turn = observation.state === 'busy' ? observation.turn : undefined

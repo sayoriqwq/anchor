@@ -60,7 +60,8 @@ export async function status(socketPath: string, signal?: AbortSignal) {
 export async function call(access: Access, input: unknown, signal?: AbortSignal): Promise<Response> {
   const body = parseCall(input)
   try {
-    const result = await response(await open(access, `/v${version}/call`, JSON.stringify(body), signal, 5000))
+    const slow = body.command.verb.startsWith('assignment.') || body.command.verb === 'track.retire'
+    const result = await response(await open(access, `/v${version}/call`, JSON.stringify(body), signal, slow ? 90_000 : 5000))
     if (body.command.verb === 'mailbox.pull' && result.state === 'read') parsePull(result.result)
     if (result.state === 'unknown' && 'opId' in body) return { ...result, opId: body.opId }
     return result
