@@ -2,14 +2,28 @@
 
 Local human-attention and responsibility control plane. **Not installed or cut over.** Source: North `3581870`, `projects/anchor/{architecture,logbook,lifecycle,message,wake,consumer}.md`, `runtime/protocol/` and `domains/collaboration/governance/`. The daemon is companion-only unless an operator explicitly enables the headless Pi SDK driver in a private test runtime. No desktop integration, shell executor or remote control endpoint. Host admission is **not** evidence that a model has read anything.
 
-## Verify
+## Verify & Live Dogfooding
 
-Node 26 and pnpm 12. TypeScript 7.0.2 emits the build, `effect-tsgo` 0.74.1 checks with TS 7.0.2. Only the dependency graph script imports the TS 6 AST API. From this repository:
+Node 26 and pnpm 12. TypeScript 7.0.2 emits the build, `effect-tsgo` 0.74.1 checks with TS 7.0.2. Only the dependency graph script imports the TS 6 AST API. Zero external runtime dependencies beyond `effect@4.1.7`. From this repository:
 
 ```fish
 pnpm install --frozen-lockfile
 pnpm verify
+pnpm dogfood -- --smoke
 ```
+
+To spin up an **isolated live dogfooding environment** (disposable `/tmp/anchor-dogfood-*` runtime and workspace, never touching `~/.local/share/sayori/`, `~/.pi/agent/`, `~/.local/bin/`, or your active workspace):
+
+```fish
+# Optional: pass --auth /path/to/auth.json and --model provider/model (e.g. deepseek/deepseek-chat or openai/gpt-4.1)
+pnpm dogfood -- --live --model openai/gpt-4.1 --tools readonly --auth /path/to/private-auth.json
+```
+
+`pnpm dogfood` starts a real local daemon (`ANCHOR_LIVE=1`), initializes the disposable workspace, writes `managed.json` (`0600`), and prints copy-paste commands to launch:
+1. **Real interactive Pi Firstmate**: `pi -e <anchor-dir>` with `/anchor connect`, `/anchor view [off]`, `/anchor focus [topic|clear]`, `/anchor takeover <gen>`, `/anchor release`, plus portable multi-vendor `anchor_*` tools;
+2. **Real Companion Mate** (any terminal, Codex App, or `agy` session via `bin/anchor` CLI: `key`, `endpoint`, `assignment confirm`, `mailbox pull`/`ack`, `report`, `pending open`, `return`, `notice emit`);
+3. **Real Managed Pi Mate** (`managed.json` presets with optional `allowModelNetwork: true` and `tools: "anchor-only" | "readonly" | "coding"`, zero Herdr coupling);
+4. **Live human-readable watcher**: `anchor -w <workspace> view --pretty` or `watch --pretty`.
 
 🧪 Checks the dependency graph of source and emitted code, negative TypeScript examples and both protocol ports. The runner gives tests a fresh temporary HOME and only a minimal PATH. Real CLI subprocesses talk to private Unix sockets and file SQLite; fixture processes and directories are removed. Partial storage failures are injected separately. [CLI journey](test/companion.test.mjs) · [real boundaries](test/wire.test.mjs) · [attention/authority](test/attention.test.mjs) · [in-memory clock and transport](test/ports.test.mjs).
 

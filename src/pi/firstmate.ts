@@ -26,6 +26,7 @@ export interface Surface {
   status(state: string): void
   notify(level: string, count: number): void
   inject(batchId: string, items: readonly Item[]): Promise<'accepted' | 'unknown'>
+  snapshot?(view: typeof ViewSummary.Type): void
 }
 function value(result: Response) {
   if (result.state === 'committed' || result.state === 'read') return result.result
@@ -145,6 +146,7 @@ export class Firstmate {
     if (signal.aborted) return
     this.#online = true
     this.#ui.status(`${this.role} · Inbox ${view.inbox.length} · Now ${view.now.length}`)
+    this.#ui.snapshot?.(view)
     if (this.role !== 'firstmate') return
     this.#scheduleNudge(nudgeHandle, 210, signal)
     if (this.#state === 'idle' && this.#ui.idle()) await this.#drain(signal)

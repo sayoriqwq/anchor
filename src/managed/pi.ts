@@ -11,9 +11,18 @@ import { tools } from '../client/tools.js'
 import { assertPrivateDir, assertPrivateFile, digest } from '../client/wire.js'
 
 const thinking = S.Literals(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-const settings = S.Struct({ mate: S.optionalKey(Id), presets: S.NonEmptyArray(S.Struct({
-  name: Id, host: S.Literal('pi'), model: Text, thinking: S.optionalKey(thinking),
-})) })
+const toolProfile = S.Literals(['anchor-only', 'readonly', 'coding'])
+const settings = S.Struct({
+  mate: S.optionalKey(Id),
+  allowModelNetwork: S.optionalKey(S.Boolean),
+  presets: S.NonEmptyArray(S.Struct({
+    name: Id, host: S.Literal('pi'), model: Text,
+    thinking: S.optionalKey(thinking),
+    tools: S.optionalKey(toolProfile),
+  })),
+})
+const parseSettings = decode(settings)
+const parseThinking = decode(thinking)
 function reopen(manager: typeof SessionManager, dir: string, cwd: string, handle: string) {
   check(basename(handle) === handle && handle.endsWith('.jsonl'), 'BAD_RESUME_HANDLE')
   const file = join(dir, handle)
@@ -31,10 +40,11 @@ export function configured(runtime: string) {
   const file = join(runtime, 'managed.json')
   if (!existsSync(file)) return undefined
   assertPrivateFile(file, 'UNSAFE_MANAGED_CONFIG')
-  const config = decode(settings)(JSON.parse(readFileSync(file, 'utf8')))
+  const config = parseSettings(JSON.parse(readFileSync(file, 'utf8')))
   const presets = new Map(config.presets.map(p => [p.name, p]))
   check(presets.size === config.presets.length && (!config.mate || presets.has(config.mate)), 'BAD_PRESET')
   const agentDir = assertPrivateDir(join(runtime, 'pi'), 'UNSAFE_SESSION_DIRECTORY', true)
+  const allowModelNetwork = config.allowModelNetwork ?? false
   function resolve(request: Partial<Profile>): Profile {
     const preset = request.preset ?? config.mate
     const p = preset && presets.get(preset)
@@ -46,15 +56,23 @@ export function configured(runtime: string) {
   return (cwd: string, socketPath: string): Managed => ({
     mode: 'managed', resolve,
     async prepare(intent, changed) {
-      const { ModelRuntime, DefaultResourceLoader, SessionManager, SettingsManager, createAgentSession } =
-        await import('@earendil-works/pi-coding-agent')
+      const {
+        ModelRuntime, DefaultResourceLoader, SessionManager, SettingsManager, createAgentSession,
+      } = await import('@earendil-works/pi-coding-agent')
       const { profile, trackId, generation } = intent
-      const runtime = await ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'),
-        modelsStorePath: join(agentDir, 'catalog'), allowModelNetwork: false })
+      const presetConfig = profile.preset ? presets.get(profile.preset) : undefined
+      const selectedTools = presetConfig?.tools ?? 'anchor-only'
+      const modelsFile = join(agentDir, 'models.json')
+      const runtime = await ModelRuntime.create({
+        authPath: join(agentDir, 'auth.json'),
+        modelsPath: existsSync(modelsFile) ? modelsFile : null,
+        modelsStorePath: join(agentDir, 'catalog'),
+        allowModelNetwork,
+      })
       const slash = profile.model.indexOf('/')
       const model = slash > 0 && runtime.getModel(profile.model.slice(0, slash), profile.model.slice(slash + 1))
       check(model && runtime.hasConfiguredAuth(model.provider), 'MODEL_UNAVAILABLE', runtime.getError() ?? 'Model or credentials unavailable')
-      const level = profile.thinking ? decode(thinking)(profile.thinking) : undefined
+      const level = profile.thinking ? parseThinking(profile.thinking) : undefined
       const secret = randomBytes(32).toString('hex')
       const credential = { socketPath, secret, generation: String(generation) }
       const sessionsDir = assertPrivateDir(join(cwd, '.anchor', 'sessions'), 'UNSAFE_SESSION_DIRECTORY', true)
@@ -63,14 +81,24 @@ export function configured(runtime: string) {
       const path = manager.getSessionFile()
       check(path, 'NO_SESSION_REFERENCE')
       const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } })
-      const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noThemes: true,
-        noSkills: true, noPromptTemplates: true, noContextFiles: true, systemPromptOverride: () => mateInstructions,
-        appendSystemPromptOverride: () => [] })
+      const loader = new DefaultResourceLoader({
+        cwd, agentDir, settingsManager, noExtensions: true, noThemes: true,
+        noSkills: true, noPromptTemplates: true, noContextFiles: true,
+        ...(selectedTools === 'anchor-only'
+          ? { systemPromptOverride: () => mateInstructions, appendSystemPromptOverride: () => [] }
+          : { appendSystemPromptOverride: () => [mateInstructions] }),
+      })
       await loader.reload()
       const customTools = tools('mate', () => ({ workspace: cwd, access: credential }))
-      const { session, modelFallbackMessage } = await createAgentSession({ cwd, agentDir, modelRuntime: runtime, model,
+      const builtinNames = selectedTools === 'coding'
+        ? ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']
+        : selectedTools === 'readonly' ? ['read', 'grep', 'find', 'ls'] : []
+      const expectedNames = [...builtinNames, ...customTools.map(t => t.name)]
+      const { session, modelFallbackMessage } = await createAgentSession({
+        cwd, agentDir, modelRuntime: runtime, model,
         ...(level && { thinkingLevel: level }), sessionManager: manager, settingsManager, resourceLoader: loader,
-        noTools: 'builtin', customTools })
+        ...(builtinNames.length ? { tools: expectedNames } : { noTools: 'builtin' }), customTools,
+      })
       let released = false
       let turn: string | undefined
       let running = false
@@ -79,7 +107,7 @@ export function configured(runtime: string) {
       try {
         const active = new Set(session.getActiveToolNames())
         check(!modelFallbackMessage && session.model?.provider === model.provider && session.model.id === model.id &&
-          (!level || session.thinkingLevel === level) && customTools.every(t => active.has(t.name)) && active.size === customTools.length,
+          (!level || session.thinkingLevel === level) && expectedNames.every(n => active.has(n)) && active.size === expectedNames.length,
         'HOST_MISMATCH', modelFallbackMessage ?? 'Model, reasoning level or tool list changed')
         const off = session.subscribe(event => {
           if (event.type === 'turn_start') { turn = randomUUID(); changed() }

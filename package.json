@@ -13,6 +13,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "node scripts/boundaries.mjs && effect-tsgo tsc@7.0.2 --noEmit -p tsconfig.check.json",
     "test": "node scripts/test.mjs",
+    "dogfood": "node scripts/dogfood.mjs",
     "verify": "pnpm check && pnpm build && pnpm test"
   },
   "dependencies": { "effect": "4.1.7" },

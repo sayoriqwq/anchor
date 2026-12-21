@@ -32,13 +32,19 @@ function setupPi(t, r) {
 }
 function stub(r) {
   const commands = new Map(), tools = new Map(), handlers = new Map()
-  const status = [], notices = [], messages = []
-  const ctx = { sessionManager: { getSessionId: () => 'test-session' }, isIdle: () => !ctx.busy, busy: false,
+  const status = [], notices = [], messages = [], entries = []
+  const widgets = new Map()
+  const ctx = { sessionManager: { getSessionId: () => 'test-session', getEntries: () => entries }, isIdle: () => !ctx.busy, busy: false,
     hasPendingMessages: () => false, hasUI: true,
-    ui: { notify: text => notices.push(text), setStatus: (_, text) => status.push(text) } }
+    ui: {
+      notify: text => notices.push(text),
+      setStatus: (_, text) => status.push(text),
+      setWidget: (key, lines) => { if (lines === undefined) widgets.delete(key); else widgets.set(key, lines) },
+    } }
   anchor({
     registerCommand: (name, obj) => commands.set(name, obj), registerTool: def => tools.set(def.name, def),
     on: (name, handler) => handlers.set(name, handler),
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
     sendMessage(message, options) {
       messages.push({ message, options })
       handlers.get('message_end')({ message: { ...message, role: 'custom' } }, ctx)
@@ -46,7 +52,7 @@ function stub(r) {
   })
   const command = action => commands.get('anchor').handler(action, ctx)
   const run = async (name, args = {}) => ok((await tools.get('anchor_' + name).execute('call', args)).details)
-  return { tools, ctx, status, notices, messages, command, run, handlers, root: r.root }
+  return { tools, ctx, status, notices, messages, widgets, entries, command, run, handlers, root: r.root }
 }
 
 test('Pi entry: loading is passive, observer cannot write/nudge, exact role tools, coalesced zero-turn attention and targeted callback', async t => {
@@ -353,4 +359,36 @@ test('tool schemas are multi-vendor portable and execute forwards AbortSignal', 
   const viewTool = anchorTools('firstmate', () => ({ workspace: '/tmp/unused', access: { socketPath: '/tmp/unused.sock' } }))
     .find(t => t.name === 'anchor_view')
   await assert.rejects(viewTool.execute('call-1', {}, ac.signal), /WIRE_UNAVAILABLE/)
+})
+
+test('Pi surface widgets (/anchor view, /anchor focus) stay zero-turn and isolated from background SSE; readonly managed preset loads read tools', async t => {
+  const r = rig(t)
+  setupPi(t, r)
+  const ui = stub(r)
+  const { mate } = await r.setup()
+  await ui.command('takeover 1')
+  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('firstmate')))
+  await ui.command('focus Ship Anchor live')
+  assert.deepEqual(ui.widgets.get('anchor-focus'), ['Focus · Ship Anchor live'])
+  await ui.command('view')
+  assert.ok(ui.widgets.get('anchor-view')?.some(l => l.includes('sample — Sample')))
+  // Background report updates reactive view widget without clobbering foreground focus or triggering model turns.
+  ok(await r.wire(mate, 'report', { trackId, report }))
+  await waitFor(() => ui.widgets.get('anchor-view')?.some(l => l.includes('Compiled')))
+  assert.deepEqual(ui.widgets.get('anchor-focus'), ['Focus · Ship Anchor live'])
+  assert.equal(ui.messages.length, 0)
+  await ui.command('view off')
+  assert.equal(ui.widgets.has('anchor-view'), false)
+  await ui.command('focus clear')
+  assert.equal(ui.widgets.has('anchor-focus'), false)
+  await ui.command('release')
+  // Managed Pi preset with tools: 'readonly' activates Pi read-only tools alongside scoped Mate anchor_* tools.
+  mkdirSync(join(r.runtime, 'pi'), { mode: 0o700, recursive: true })
+  writeFileSync(join(r.runtime, 'managed.json'), JSON.stringify({ mate: 'ro',
+    presets: [{ name: 'ro', host: 'pi', model: 'openai/gpt-4.1', tools: 'readonly' }] }), { mode: 0o600 })
+  writeFileSync(join(r.runtime, 'pi', 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'offline-only' } }), { mode: 0o600 })
+  const driver = configured(r.runtime)(realpathSync(r.root), r.socketPath)
+  const session = await driver.prepare({ kind: 'new', resourceId: 'ro-1', workspace: 'area', trackId, generation: 1,
+    daemonId: 'd', profile: driver.resolve({}) }, () => {})
+  try { assert.equal(session.observe().state, 'idle') } finally { await session.release() }
 })
