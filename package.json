@@ -1,0 +1,17 @@
+{
+  "name": "anchor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26" },
+  "packageManager": "pnpm@12.3.4",
+  "bin": { "anchor": "bin/anchor" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "node scripts/boundaries.mjs && tsc --noEmit -p tsconfig.check.json",
+    "test": "node scripts/test.mjs",
+    "verify": "pnpm check && pnpm build && pnpm test"
+  },
+  "dependencies": { "effect": "4.1.7" },
+  "devDependencies": { "@types/node": "26.6.6", "typescript": "6.0.3" }
+}
