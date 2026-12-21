@@ -1,17 +1,39 @@
 // North@3581870 projects/anchor/logbook.md#places. Both databases must stay file-backed in rollback journal mode.
 import { lstatSync } from 'node:fs'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import type * as S from 'effect/Schema'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import * as S from 'effect/Schema'
 import { Audit, Receipt, ledger, local, tables, type Row, type Store, type Table } from '../core/model.js'
-import { decode, Fault, requireThat as check, type TrackId } from '../wire/schema.js'
+import { fault, requireThat as check, type TrackId } from '../wire/schema.js'
+
+type JsonCodec<A> = { readonly decode: (raw: string) => A; readonly encode: (value: A) => string }
+function makeJsonCodec<A, I>(schema: S.Codec<A, I>): JsonCodec<A> {
+  const wire = S.fromJsonString(schema)
+  return {
+    decode: S.decodeUnknownSync(wire, { onExcessProperty: 'error' }),
+    encode: S.encodeSync(wire, { onExcessProperty: 'error' }),
+  }
+}
+const tableCodecs: { readonly [K in Table]: JsonCodec<Row<K>> } = {
+  tracks: makeJsonCodec(tables.tracks), assignments: makeJsonCodec(tables.assignments),
+  progress: makeJsonCodec(tables.progress), pendings: makeJsonCodec(tables.pendings),
+  submissions: makeJsonCodec(tables.submissions), decisions: makeJsonCodec(tables.decisions),
+  approvals: makeJsonCodec(tables.approvals), batches: makeJsonCodec(tables.batches),
+  residuals: makeJsonCodec(tables.residuals), followups: makeJsonCodec(tables.followups),
+  offers: makeJsonCodec(tables.offers), keys: makeJsonCodec(tables.keys),
+  leases: makeJsonCodec(tables.leases), bindings: makeJsonCodec(tables.bindings),
+  mailbox: makeJsonCodec(tables.mailbox), alerts: makeJsonCodec(tables.alerts),
+  baseline: makeJsonCodec(tables.baseline), confirmations: makeJsonCodec(tables.confirmations),
+}
+const auditCodec = makeJsonCodec(Audit)
+const receiptCodec = makeJsonCodec(Receipt)
 
 export function exclusive(file: string): () => void {
   const lock = new DatabaseSync(file)
   try { lock.exec('BEGIN EXCLUSIVE') }
   catch (error) {
     lock.close()
-    throw new Fault('LOCKED', String(error))
+    throw fault('LOCKED', String(error))
   }
   return () => lock.close()
 }
@@ -40,19 +62,26 @@ function validate(db: DatabaseSync, plane: 'main' | 'local', workspace: string) 
   check(db.prepare(`PRAGMA ${plane}.journal_mode`).get()?.journal_mode === 'delete', 'UNSAFE_JOURNAL')
   check(db.prepare(`PRAGMA ${plane}.quick_check`).get()?.quick_check === 'ok', 'CORRUPT_DATABASE')
   const names = plane === 'main' ? [...Object.keys(ledger), 'audit'] : Object.keys(local)
-  for (const name of [...names, 'operations']) db.prepare(`SELECT id,body FROM ${plane}.${name} LIMIT 0`)
+  for (const name of [...names, 'operations']) {
+    try { db.prepare(`SELECT id,body FROM ${plane}.${name} LIMIT 0`) }
+    catch (error) { throw fault('SCHEMA_MISMATCH', `${plane}.${name}: ${String(error).slice(0, 300)}`) }
+  }
   db.exec(`PRAGMA ${plane}.synchronous=FULL`)
 }
-function parse<A extends S.ConstraintDecoder<unknown>>(schema: A, value: unknown, location: string): A['Type'] {
+function decodeJson<A>(codec: JsonCodec<A>, value: unknown, location: string): A {
   try {
-    return decode(schema)(typeof value === 'string' ? JSON.parse(value) : value)
+    check(typeof value === 'string', 'CORRUPT_STATE', `${location}: expected JSON text`)
+    return codec.decode(value)
   } catch (error) {
-    throw new Fault('CORRUPT_STATE', `${location}: ${String(error).slice(0, 500)}`)
+    throw fault('CORRUPT_STATE', `${location}: ${String(error).slice(0, 500)}`)
   }
 }
+function encodeJson<A>(codec: JsonCodec<A>, value: A, location: string): string {
+  try { return codec.encode(value) }
+  catch (error) { throw fault('CORRUPT_STATE', `${location}: ${String(error).slice(0, 500)}`) }
+}
 function named(table: Table) { return `${Object.hasOwn(ledger, table) ? 'main' : 'local'}.${table}` }
-function entity<K extends Table>(table: K, id: string, body: unknown): Row<K> {
-  const value = parse(tables[table], body, `${table}/${id}`)
+function assertKey<K extends Table>(table: K, id: string, value: Row<K>): Row<K> {
   const key = entityKeys[table](value)
   check(key === undefined || key === id, 'CORRUPT_STATE', `${table}/${id}: row key mismatch`)
   return value
@@ -70,6 +99,7 @@ export class SqliteStore implements Store {
   readonly degraded: string | undefined
   readonly #db: DatabaseSync
   readonly #unlock: () => void
+  readonly #stmts = new Map<string, StatementSync>()
   constructor(dir: string, workspace: string, create: boolean) {
     const main = join(dir, 'logbook.sqlite')
     const runtime = join(dir, 'local.sqlite')
@@ -98,9 +128,21 @@ export class SqliteStore implements Store {
       throw error
     }
   }
-  close() { try { this.#db.close() } finally { this.#unlock() } }
+  #stmt(sql: string): StatementSync {
+    let s = this.#stmts.get(sql)
+    if (!s) {
+      s = this.#db.prepare(sql)
+      this.#stmts.set(sql, s)
+    }
+    return s
+  }
+  close() {
+    this.#stmts.clear()
+    try { this.#db.close() } finally { this.#unlock() }
+  }
   transaction<T>(run: () => T): T {
     check(!this.degraded, 'REPAIR_REQUIRED', this.degraded)
+    check(!this.#db.isTransaction, 'NESTED_TRANSACTION')
     this.#db.exec('BEGIN IMMEDIATE')
     try {
       const result = run()
@@ -108,47 +150,48 @@ export class SqliteStore implements Store {
       this.#db.exec('COMMIT')
       return result
     } catch (error) {
-      if (!this.#db.isTransaction) throw new Fault('COMMIT_UNKNOWN', String(error))
+      if (!this.#db.isTransaction) throw fault('COMMIT_UNKNOWN', String(error))
       this.#db.exec('ROLLBACK')
       throw error
     }
   }
   get<K extends Table>(table: K, id: string): Row<K> | undefined {
-    if (this.degraded && Object.hasOwn(local, table)) throw new Fault('REPAIR_REQUIRED', this.degraded)
-    const row = this.#db.prepare(`SELECT body FROM ${named(table)} WHERE id=?`).get(id)
-    return row && entity(table, id, row.body)
+    if (this.degraded && Object.hasOwn(local, table)) throw fault('REPAIR_REQUIRED', this.degraded)
+    const row = this.#stmt(`SELECT body FROM ${named(table)} WHERE id=?`).get(id)
+    return row && assertKey(table, id, decodeJson(tableCodecs[table], row.body, `${table}/${id}`))
   }
   all<K extends Table>(table: K): readonly Row<K>[] {
-    if (this.degraded && Object.hasOwn(local, table)) throw new Fault('REPAIR_REQUIRED', this.degraded)
-    return this.#db.prepare(`SELECT id,body FROM ${named(table)} ORDER BY rowid`).all()
-      .map(row => entity(table, String(row.id), row.body))
+    if (this.degraded && Object.hasOwn(local, table)) throw fault('REPAIR_REQUIRED', this.degraded)
+    return this.#stmt(`SELECT id,body FROM ${named(table)} ORDER BY rowid`).all()
+      .map(row => assertKey(table, String(row.id), decodeJson(tableCodecs[table], row.body, `${table}/${String(row.id)}`)))
   }
   put<K extends Table>(table: K, id: string, value: Row<K>) {
-    const body = JSON.stringify(entity(table, id, value))
-    this.#db.prepare(`INSERT INTO ${named(table)} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(id, body)
+    assertKey(table, id, value)
+    const body = encodeJson(tableCodecs[table], value, `${table}/${id}`)
+    this.#stmt(`INSERT INTO ${named(table)} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(id, body)
   }
-  remove(table: Table, id: string) { this.#db.prepare(`DELETE FROM ${named(table)} WHERE id=?`).run(id) }
+  remove(table: Table, id: string) { this.#stmt(`DELETE FROM ${named(table)} WHERE id=?`).run(id) }
   append(event: Audit) {
-    const body = JSON.stringify(parse(Audit, event, 'audit'))
-    this.#db.prepare('INSERT INTO audit(id,track,body) VALUES (?,?,?)').run(event.id, event.trackId, body)
+    const body = encodeJson(auditCodec, event, 'audit')
+    this.#stmt('INSERT INTO audit(id,track,body) VALUES (?,?,?)').run(event.id, event.trackId, body)
   }
   history(track?: TrackId) {
-    const rows = track ? this.#db.prepare('SELECT * FROM audit WHERE track=? ORDER BY seq').all(track)
-      : this.#db.prepare('SELECT * FROM audit ORDER BY seq').all()
+    const rows = track ? this.#stmt('SELECT * FROM audit WHERE track=? ORDER BY seq').all(track)
+      : this.#stmt('SELECT * FROM audit ORDER BY seq').all()
     return rows.map(row => {
-      const event = parse(Audit, row.body, `audit/${row.seq}`)
+      const event = decodeJson(auditCodec, row.body, `audit/${row.seq}`)
       check(row.id === event.id && row.track === event.trackId, 'CORRUPT_STATE', `audit/${row.seq}`)
       return event
     })
   }
   receipt(id: string) {
-    const row = this.#db.prepare('SELECT body FROM main.operations WHERE id=?').get(id)
-    if (!row && this.degraded) throw new Fault('REPAIR_REQUIRED', this.degraded)
-    const found = row ?? this.#db.prepare('SELECT body FROM local.operations WHERE id=?').get(id)
-    return found && parse(Receipt, found.body, `operations/${id}`)
+    const row = this.#stmt('SELECT body FROM main.operations WHERE id=?').get(id)
+    if (!row && this.degraded) throw fault('REPAIR_REQUIRED', this.degraded)
+    const found = row ?? this.#stmt('SELECT body FROM local.operations WHERE id=?').get(id)
+    return found && decodeJson(receiptCodec, found.body, `operations/${id}`)
   }
   remember(id: string, receipt: Receipt, plane: 'main' | 'local') {
-    const body = JSON.stringify(parse(Receipt, receipt, 'operations'))
-    this.#db.prepare(`INSERT INTO ${plane}.operations VALUES (?,?)`).run(id, body)
+    const body = encodeJson(receiptCodec, receipt, 'operations')
+    this.#stmt(`INSERT INTO ${plane}.operations VALUES (?,?)`).run(id, body)
   }
 }

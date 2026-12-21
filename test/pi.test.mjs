@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { configured } from '../dist/managed/pi.js'
 import anchor from '../dist/pi/index.js'
 import { connect } from '../dist/pi/firstmate.js'
+import { tools as anchorTools } from '../dist/client/tools.js'
 import { call } from '../dist/client/wire.js'
 import { denied, ok, question, report, rig, trackId } from './rig.mjs'
 
@@ -283,4 +284,73 @@ test('actual Pi 1.10 loader reads the package entry; managed SDK uses only scope
   await next.release()
   await assert.rejects(driver.prepare({ ...resume, resumeHandle: 'missing.jsonl' }, () => {}), /ENOENT/)
   await assert.rejects(driver.prepare({ ...resume, resumeHandle: '../other.jsonl' }, () => {}), /BAD_RESUME_HANDLE/)
+})
+
+test('Pi lifecycle regression: session_before_switch/fork release lease, close during SSE outage does not throw, steer after idle rejects without starting a turn', async t => {
+  const r = rig(t)
+  setupPi(t, r)
+  const ui = stub(r)
+  await r.setup()
+  await ui.command('takeover 1')
+  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('firstmate')))
+  assert.equal(ok(await r.wire(r.operator, 'view')).lease.generation, 2)
+  await ui.handlers.get('session_before_switch')({}, ui.ctx)
+  assert.equal(ok(await r.wire(r.operator, 'view')).lease, null)
+  assert.equal(ui.status.at(-1), undefined)
+  await ui.command('connect')
+  await waitFor(() => ui.status.filter(v => typeof v === 'string' && v.startsWith('firstmate')).length >= 2)
+  await ui.handlers.get('session_before_fork')({}, ui.ctx)
+  assert.equal(ok(await r.wire(r.operator, 'view')).lease, null)
+  // Close while daemon is stopped (transient SSE outage): must resolve cleanly without throwing WIRE_UNAVAILABLE.
+  await ui.command('connect')
+  await waitFor(() => ui.status.filter(v => typeof v === 'string' && v.startsWith('firstmate')).length >= 3)
+  await r.stop()
+  await waitFor(() => ui.status.some(v => typeof v === 'string' && v.startsWith('stale')))
+  await ui.handlers.get('session_shutdown')({}, ui.ctx)
+  // Managed steer when session is idle / not streaming must return rejected without starting a turn.
+  const { ModelRuntime } = await import('@earendil-works/pi-coding-agent')
+  const turns = replaceStream(t, ModelRuntime)
+  mkdirSync(join(r.runtime, 'pi'), { mode: 0o700, recursive: true })
+  writeFileSync(join(r.runtime, 'managed.json'), JSON.stringify({ mate: 'tiny',
+    presets: [{ name: 'tiny', host: 'pi', model: 'openai/gpt-4.1' }] }), { mode: 0o600 })
+  writeFileSync(join(r.runtime, 'pi', 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'offline-only' } }), { mode: 0o600 })
+  const driver = configured(r.runtime)(realpathSync(r.root), r.socketPath)
+  const session = await driver.prepare({ kind: 'new', resourceId: 'r-steer', workspace: 'area', trackId, generation: 1,
+    daemonId: 'd', profile: driver.resolve({}) }, () => {})
+  try {
+    const reply = await session.deliver({ mode: 'steer', batchId: 'b-steer', turn: 'ended', items: [] })
+    assert.equal(reply.status, 'rejected')
+    assert.equal(turns.length, 0)
+  } finally { await session.release() }
+})
+
+test('tool schemas are multi-vendor portable and execute forwards AbortSignal', async () => {
+  const forbidden = new Set(['not', 'prefixItems', 'exclusiveMinimum', '$ref', '$defs'])
+  function assertPortable(node, path) {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) return node.forEach((v, i) => assertPortable(v, `${path}[${i}]`))
+    for (const [k, v] of Object.entries(node)) {
+      assert.equal(forbidden.has(k), false, `forbidden JSON Schema keyword "${k}" at ${path}`)
+      if (k === 'properties') {
+        assert.equal(node.additionalProperties, false, `object at ${path} must set additionalProperties: false`)
+        for (const [pk, pv] of Object.entries(v)) assertPortable(pv, `${path}.properties.${pk}`)
+        continue
+      }
+      assertPortable(v, `${path}.${k}`)
+    }
+  }
+  for (const role of ['firstmate', 'mate']) {
+    const list = anchorTools(role, () => ({ workspace: '/tmp/unused', access: { socketPath: '/tmp/unused.sock' } }))
+    assert.ok(list.length > 0)
+    for (const tool of list) {
+      assertPortable(tool.parameters, `${role}:${tool.name}`)
+      assert.equal(typeof tool.annotations?.readOnlyHint, 'boolean')
+    }
+  }
+  // Pre-aborted AbortSignal must cancel tool execution immediately with WIRE_UNAVAILABLE rather than hanging.
+  const ac = new AbortController()
+  ac.abort(new Error('cancelled by user'))
+  const viewTool = anchorTools('firstmate', () => ({ workspace: '/tmp/unused', access: { socketPath: '/tmp/unused.sock' } }))
+    .find(t => t.name === 'anchor_view')
+  await assert.rejects(viewTool.execute('call-1', {}, ac.signal), /WIRE_UNAVAILABLE/)
 })

@@ -12,7 +12,7 @@ import { boundary, install, launch, plan, starts, type Ready, type Start } from 
 import type { Row } from '../core/model.js'
 import { commit, preflight } from '../core/protocol.js'
 import type { Managed, Session } from '../core/transport.js'
-import { Fault, requireThat as check, type Call, type TrackId, type Write } from '../wire/schema.js'
+import { fault, Fault, requireThat as check, type Call, type TrackId, type Write } from '../wire/schema.js'
 import type { SqliteStore } from '../storage/sqlite.js'
 
 type Operation = Extract<Call, { opId: string }>
@@ -20,7 +20,7 @@ type Binding = Row<'bindings'>
 type Follow = Row<'followups'>
 type ScopeOf = (auth?: Pick<CoreScope, 'caller' | 'generation'>) => CoreScope
 const reason = (e: unknown) => String(e).slice(0, 1000) || 'Unspecified failure'
-const fault = (e: unknown) => e instanceof Fault ? e : new Fault('HOST_FAILURE', reason(e))
+const toFault = (e: unknown) => e instanceof Fault ? e : fault('HOST_FAILURE', reason(e))
 export function lifecycle(c: Write) {
   switch (c.verb) {
     case 'assignment.confirm': return c.echo.trackId
@@ -61,7 +61,7 @@ export class Fleet {
     const lanes = this.#lanes
     const task = Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const sem = yield* RcMap.get(lanes, id)
-      return yield* sem.withPermit(Effect.tryPromise({ try: run, catch: fault }))
+      return yield* sem.withPermit(Effect.tryPromise({ try: run, catch: toFault }))
     })))
     this.#inFlight.add(task)
     return task.finally(() => { this.#inFlight.delete(task) })
@@ -164,7 +164,7 @@ export class Fleet {
       this.#db.transaction(() => this.#db.put('residuals', resourceId, { resourceId, generation, trackId, daemonId,
         resumeHandle: session.evidence.resumeHandle, reason: reason(e) }))
       this.#hint()
-      throw new Fault('PREPARE_CLEANUP_REQUIRED', reason(e))
+      throw fault('PREPARE_CLEANUP_REQUIRED', reason(e))
     }
   }
   run(id: TrackId, call: Operation, intent: string, auth: Pick<CoreScope, 'caller' | 'generation'>) {
@@ -227,7 +227,7 @@ export class Fleet {
       this.#db.transaction(() => this.#db.put('followups', follow.opId, update))
       if (update.reason) this.#notice(follow.trackId, 'repair-required', update.reason)
       this.#hint()
-    } catch (e) { throw new Fault('COMMIT_UNKNOWN', `Reconcile ${follow.opId}: ${reason(e)}`) }
+    } catch (e) { throw fault('COMMIT_UNKNOWN', `Reconcile ${follow.opId}: ${reason(e)}`) }
   }
   // A steer is tied to the actual turn at arrival, never to the next convenient turn.
   addressSteer(id: TrackId, items: readonly string[]) {
@@ -300,7 +300,7 @@ export class Fleet {
       this.#db.transaction(() => this.#db.put('bindings', id, { ...b, state: observation.state, lastSeen: s.now, seq: b.seq + 1 }))
       this.#hint()
     }
-    if (observation.state === 'unknown') throw new Fault('PRESENCE_UNKNOWN', observation.reason)
+    if (observation.state === 'unknown') throw fault('PRESENCE_UNKNOWN', observation.reason)
     if (lazy && b.rotate && observation.state === 'idle' && this.#hasWork(b)) return this.#rotate(b)
     const who = { _tag: 'Mate', trackId: id } as const
     const turn = observation.state === 'busy' ? observation.turn : undefined
@@ -325,7 +325,7 @@ export class Fleet {
     } catch (e) { reply = { status: 'unknown' as const, reason: reason(e) } }
     this.#db.transaction(() => admitted(...this.#target(b), batchId, reply.status, reply.reason))
     this.#hint()
-    if (reply.status !== 'accepted') throw new Fault('DELIVERY_UNCERTAIN', `${batchId}: ${reply.reason ?? reply.status}`)
+    if (reply.status !== 'accepted') throw fault('DELIVERY_UNCERTAIN', `${batchId}: ${reply.reason ?? reply.status}`)
     return batchId
   }
 }

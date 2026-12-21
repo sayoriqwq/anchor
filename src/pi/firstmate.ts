@@ -7,15 +7,20 @@ import * as FiberHandle from 'effect/FiberHandle'
 import * as S from 'effect/Schema'
 import * as Schedule from 'effect/Schedule'
 import * as Scope from 'effect/Scope'
-import { Bucket, decode, Fault, Generation, Id, Pull, requireThat as check, type Item, type Response } from '../wire/schema.js'
+import {
+  Bucket, decode, fault, Fault, FaultCode, LeaseResult, NudgeResult, OperationResult, Pull,
+  requireThat as check, ViewSummary, type Item, type Response,
+} from '../wire/schema.js'
 import { invoke, type Connection } from '../client/tools.js'
 import { digest, watch } from '../client/wire.js'
 
-const lease = decode(S.Struct({ role: S.Literals(['firstmate', 'observer']), generation: Generation }))
-const nudge = decode(S.Struct({ batch: S.NullOr(S.Struct({ level: S.Literals(['request', 'done']), keys: S.Array(Id) })),
-  retryAfterMs: S.optionalKey(Generation) }))
+const parseLease = decode(LeaseResult)
+const parseNudge = decode(NudgeResult)
+const parseOperation = decode(OperationResult)
+const parseView = decode(ViewSummary)
 const parsePull = decode(Pull)
 const parseBucket = decode(Bucket)
+const isFaultCode = S.is(FaultCode)
 export interface Surface {
   idle(): boolean
   status(state: string): void
@@ -24,9 +29,10 @@ export interface Surface {
 }
 function value(result: Response) {
   if (result.state === 'committed' || result.state === 'read') return result.result
-  throw new Fault(result.code, `${result.reason}${result.opId ? ` (${result.opId})` : ''}`)
+  const code = isFaultCode(result.code) ? result.code : 'CLIENT_ERROR'
+  throw fault(code, `${result.reason}${result.opId ? ` (${result.opId})` : ''}`)
 }
-const toFault = (error: unknown) => error instanceof Fault ? error : new Fault('CLIENT_ERROR', String(error))
+const toFault = (error: unknown) => error instanceof Fault ? error : fault('CLIENT_ERROR', String(error))
 function isFatal(error: Fault) {
   return ['STALE_LEASE', 'UNBOUND', 'READ_ONLY'].includes(error.code)
 }
@@ -38,10 +44,12 @@ export async function connect(operator: Connection, session: string, surface: Su
     ...(takeover !== undefined && { takeover }) }, true)
   if (reply.state === 'unknown') {
     const lookup = await invoke(operator, 'operation.get', { id: opId }, false)
-    if (lookup.state === 'read' && lookup.result && typeof lookup.result === 'object' && 'result' in lookup.result)
-      reply = { state: 'committed', opId, result: lookup.result.result }
+    if (lookup.state === 'read') {
+      const prior = parseOperation(lookup.result)
+      if (prior.committed) reply = { state: 'committed', opId, result: prior.result }
+    }
   }
-  const { role, generation } = lease(value(reply))
+  const { role, generation } = parseLease(value(reply))
   // Do not retain the operator connection in any tool or subscription.
   return new Firstmate({ workspace: operator.workspace, access: { socketPath: operator.access.socketPath,
     secret, generation: String(generation) } }, role, surface)
@@ -107,7 +115,7 @@ export class Firstmate {
           if (signal.aborted) return
           await self.#onSnapshot(snapshot, signal, nudgeHandle)
         }, signal).then(
-          () => resume(Effect.fail(new Fault('WIRE_UNAVAILABLE', 'Subscription closed; resubscribe and reconcile'))),
+          () => resume(Effect.fail(fault('WIRE_UNAVAILABLE', 'Subscription closed; resubscribe and reconcile'))),
           error => resume(Effect.fail(toFault(error))),
         )
       })
@@ -128,9 +136,8 @@ export class Firstmate {
     )
   }
   async #onSnapshot(snapshot: Response, signal: AbortSignal, nudgeHandle: FiberHandle.FiberHandle) {
-    const view = value(snapshot)
-    check(view && typeof view === 'object' && 'role' in view && view.role === this.role &&
-      'inbox' in view && Array.isArray(view.inbox) && 'now' in view && Array.isArray(view.now), 'BAD_SNAPSHOT')
+    const view = parseView(value(snapshot))
+    check(view.role === this.role, 'BAD_SNAPSHOT')
     if (this.role === 'firstmate' && !this.#online) {
       await this.#call('nudge.calibrate', {}, true, signal)
       await this.#heartbeat(signal)
@@ -147,7 +154,7 @@ export class Firstmate {
     const collect = (wait: number): Effect.Effect<void> =>
       Effect.sleep(wait).pipe(
         Effect.andThen(Effect.tryPromise({ try: () => self.#call('nudge.collect', {}, true, signal), catch: toFault })),
-        Effect.flatMap(raw => Effect.try({ try: () => nudge(raw), catch: toFault })),
+        Effect.flatMap(raw => Effect.try({ try: () => parseNudge(raw), catch: toFault })),
         Effect.flatMap(({ batch, retryAfterMs }) => Effect.gen(function* () {
           if (batch) {
             yield* Effect.try({ try: () => self.#ui.notify(batch.level, batch.keys.length), catch: toFault }).pipe(

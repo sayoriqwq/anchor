@@ -1,5 +1,5 @@
 // North@3581870 projects/anchor/{lifecycle,logbook}.md — recheck current binding before every replay or mutation.
-import { EventId, Fault, requireThat as check, type Station, type TrackId } from '../wire/schema.js'
+import { EventId, fault, requireThat as check, type Station, type TrackId } from '../wire/schema.js'
 import type { Config, Contact, Fact, Row, Source, Store, Track } from './model.js'
 import type { Companion, Mailbox } from './transport.js'
 
@@ -45,7 +45,7 @@ export function authority(s: Scope): Actor {
       check(activeLease(s, b) && b.claim === caller && b.generation === generation, 'STALE_LEASE')
       return { role: 'firstmate', contact: b }
     }
-    case 'Invitation': throw new Fault('UNCONFIRMED')
+    case 'Invitation': throw fault('UNCONFIRMED')
     case 'Managed': case 'Companion': {
       const b = db.get('bindings', key.trackId)
       const a = db.get('assignments', key.trackId)

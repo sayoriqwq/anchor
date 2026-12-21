@@ -1,4 +1,5 @@
 // North@3581870 projects/anchor/{architecture,logbook,message,wake}.md — Wire v1, not the audit version.
+import * as Data from 'effect/Data'
 import * as S from 'effect/Schema'
 
 export const version = 1
@@ -12,7 +13,7 @@ export const EventId = Id.pipe(S.brand('EventId'))
 export type EventId = typeof EventId.Type
 export const Fingerprint = S.String.check(S.isPattern(/^[0-9a-f]{64}$/))
 export const Nat = S.Int.check(S.isGreaterThanOrEqualTo(0))
-export const Generation = S.Int.check(S.isGreaterThan(0))
+export const Generation = S.Int.check(S.isGreaterThanOrEqualTo(1))
 export const Lifetime = S.Literals(['one_shot', 'standing'])
 export const Status = S.Literals(['active', 'parked', 'done'])
 export const Target = S.Literals(['user', 'firstmate'])
@@ -68,6 +69,24 @@ const launch = { ...track, host: opt(Id), model: opt(Text), preset: opt(Id), thi
 export const Bucket = S.Struct({ batchId: Id, items: S.NonEmptyArray(Id) })
 export const Admission = S.Literals(['accepted', 'rejected', 'unknown'])
 export type Admission = typeof Admission.Type
+export const StatusResult = S.Struct({ wire: S.Literal(version), daemonId: Id, pid: Generation })
+export const LeaseResult = S.Struct({ role: S.Literals(['firstmate', 'observer']), generation: Generation })
+export const NudgeResult = S.Struct({
+  batch: S.NullOr(S.Struct({ level: S.Literals(['request', 'done']), keys: S.Array(Id) })),
+  retryAfterMs: opt(Generation),
+})
+export const OperationResult = S.Union([
+  S.Struct({ committed: S.Literal(false) }),
+  S.Struct({ committed: S.Literal(true), result: S.Json, followUp: opt(S.Json) }),
+])
+export const ViewSummary = S.Struct({
+  workspace: Id, daemonId: Id, degraded: S.NullOr(Text),
+  role: S.Literals(['operator', 'observer', 'firstmate', 'mate']),
+  station: S.NullOr(Station), lease: S.Json,
+  inbox: S.Array(S.Json), now: S.Array(S.Json),
+  deliveries: S.Array(S.Json), cleanup: S.Array(S.Json),
+})
+export const TellResult = S.Struct({ station: Station, item: Id })
 function verb<const V extends string, const F extends S.Struct.Fields>(name: V, fields: F) {
   return S.Struct({ verb: S.Literal(name), ...fields })
 }
@@ -124,10 +143,40 @@ export const Response = S.Union([
   S.Struct({ state: S.Literals(['rejected', 'unknown']), code: Text, reason: Text, opId: opt(Id) }),
 ])
 export type Response = typeof Response.Type
-export class Fault extends Error {
-  readonly code: string
-  constructor(code: string, reason = code) { super(reason); this.code = code }
+export const FaultCode = S.Literals([
+  'ABSOLUTE_WORKSPACE_REQUIRED', 'ALREADY_ACTIVE', 'ALREADY_INITIALIZED', 'ALREADY_RUNNING',
+  'APPROVAL_EXISTS', 'ASSIGNMENT_CONFLICT', 'ASYNC_TRANSACTION', 'AUTH_FILE_REQUIRED',
+  'BAD_PRESET', 'BAD_RESUME_HANDLE', 'BAD_SNAPSHOT', 'BATCH_CHANGED',
+  'CLEANUP_REQUIRED', 'CLIENT_ERROR', 'COMMIT_UNKNOWN', 'CONFIG_CHANGED', 'CONNECT_FIRST',
+  'CORRUPT_CONFIG', 'CORRUPT_DATABASE', 'CORRUPT_STATE', 'DECISION_EXISTS', 'DELIVERY_UNCERTAIN',
+  'DISCONNECTED', 'DRIVER_OWNS_PRESENCE', 'ECHO_MISMATCH', 'EXPECTED_CONNECT_TAKEOVER_OR_RELEASE',
+  'EXPLICIT_ANCHOR_CONFIGURATION_REQUIRED', 'FORBIDDEN', 'FOREIGN_SOCKET', 'HANDLE_IN_USE',
+  'HOST_FAILURE', 'HOST_MISMATCH', 'IN_FLIGHT', 'INSECURE_KEY', 'INSECURE_OPERATOR_KEY',
+  'INVALID_CREDENTIAL', 'INVALID_FIELDS', 'INVALID_GENERATION', 'INVALID_INVITATION',
+  'INVALID_KEY', 'INVALID_OPERATOR_KEY', 'INVALID_PREDECESSOR', 'INVALID_SCHEMA', 'INVALID_SESSION',
+  'ISSUER_REVOKED', 'JSON_REQUIRED', 'JUDGMENT_CONFLICT', 'KEY_ALREADY_USED', 'LAUNCH_MISMATCH',
+  'LOCKED', 'MANAGED_BUSY', 'MANAGED_PUSH_ONLY', 'MANAGED_UNAVAILABLE', 'MISSING_GENERATION',
+  'MODEL_UNAVAILABLE', 'NAME_TAKEN', 'NESTED_TRANSACTION', 'NO_ACTIVE_TRACK', 'NO_BATCH',
+  'NO_GRANT', 'NO_NOTICE', 'NO_RESIDUAL', 'NO_RESUMABLE_ASSIGNMENT', 'NO_RETURN', 'NO_ROUTE',
+  'NO_SESSION_REFERENCE', 'NOT_ACTIVE', 'NOT_AUTHOR', 'NOT_DELIVERABLE', 'NOT_DIRECTORY',
+  'NOT_IDLE', 'NOT_INITIALIZED', 'NOT_OPEN', 'NOT_READY', 'NOTICE_CONFLICT', 'OPERATION_CONFLICT',
+  'OUT_OF_ORDER', 'PARTIAL_BATCH', 'PREPARE_CLEANUP_REQUIRED', 'PRESENCE_UNKNOWN', 'PRESET_CONFLICT',
+  'PRESET_REQUIRED', 'PRIVATE_RUNTIME_REQUIRED', 'READ_ONLY', 'REPAIR_REQUIRED', 'REPORT_REQUIRED',
+  'SCHEMA_MISMATCH', 'SELF_TRANSFER', 'SESSION_CHANGED', 'SESSION_MISMATCH', 'SOCKET_BUSY',
+  'SOCKET_PATH_TOO_LONG', 'STALE_BATCH', 'STALE_BINDING', 'STALE_LEASE', 'STORAGE', 'STORAGE_MISMATCH',
+  'TOO_LARGE', 'TOO_MANY_STREAMS', 'TRACK_EXISTS', 'UNBOUND', 'UNCONFIRMED', 'UNOWNED_HANDLE',
+  'UNSAFE_DIRECTORY', 'UNSAFE_FILE', 'UNSAFE_JOURNAL', 'UNSAFE_MANAGED_CONFIG', 'UNSAFE_RUNTIME',
+  'UNSAFE_SESSION_DIRECTORY', 'UNSETTLED', 'UNSUPPORTED_TOOL_SCHEMA', 'USER_REQUIRED',
+  'VERTICAL_ONLY', 'WAITING_FOR_RESOLUTION_OR_ACK', 'WIRE_UNAVAILABLE', 'WIRE_VERSION',
+  'WORKSPACE_MISMATCH', 'WORKSPACE_REQUIRED', 'WRONG_TARGET', 'WRONG_WORKSPACE',
+])
+export type FaultCode = typeof FaultCode.Type
+export class Fault extends Data.TaggedError('Fault')<{ readonly code: FaultCode; readonly reason: string }> {
+  override get message() { return this.reason }
 }
-export function requireThat(ok: unknown, code: string, reason?: string): asserts ok {
-  if (!ok) throw new Fault(code, reason)
+export function fault(code: FaultCode, reason: string = code) {
+  return new Fault({ code, reason })
+}
+export function requireThat(ok: unknown, code: FaultCode, reason?: string): asserts ok {
+  if (!ok) throw fault(code, reason)
 }

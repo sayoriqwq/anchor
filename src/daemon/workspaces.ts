@@ -12,16 +12,19 @@ import { commit, query } from '../core/protocol.js'
 import { companion, mailbox, type Managed } from '../core/transport.js'
 import { Fleet, lifecycle } from './fleet.js'
 import { SqliteStore } from '../storage/sqlite.js'
-import { decode, Fault, Id, requireThat as check, type Call } from '../wire/schema.js'
+import { decode, fault, Fault, Id, requireThat as check, TellResult, type Call, type FaultCode } from '../wire/schema.js'
 
+const parseId = decode(Id)
+const parseConfig = decode(Config)
+const parseTellResult = decode(TellResult)
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex')
-export function assertPrivateDir(dir: string, code: string, create = false) {
+export function assertPrivateDir(dir: string, code: FaultCode, create = false) {
   if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700, recursive: true })
   const st = lstatSync(dir)
   check(st.isDirectory() && st.uid === process.getuid?.() && !(st.mode & 0o077), code)
   return dir
 }
-export function readSecretFile(file: string, modeCode: string, formatCode: string) {
+export function readSecretFile(file: string, modeCode: FaultCode, formatCode: FaultCode) {
   const st = lstatSync(file)
   check(st.isFile() && st.uid === process.getuid?.() && !(st.mode & 0o077), modeCode)
   const secret = readFileSync(file, 'utf8').trim()
@@ -71,7 +74,7 @@ export class Workspaces {
       this.#drivers?.(root, this.endpoint), () => this.#hint(workspace)) }
     Effect.runSync(Scope.addFinalizer(wsScope, Effect.tryPromise({
       try: () => workspace.fleet.close(),
-      catch: e => new Fault('HOST_FAILURE', String(e)),
+      catch: e => fault('HOST_FAILURE', String(e)),
     }).pipe(
       Effect.catch(e => Effect.sync(() => console.error(String(e)))),
     )))
@@ -85,7 +88,7 @@ export class Workspaces {
       throw error
     }
   }
-  #registration(name: string) { return join(this.runtime, `workspace-${digest(decode(Id)(name))}`) }
+  #registration(name: string) { return join(this.runtime, `workspace-${digest(parseId(name))}`) }
   #resolve(address: string, init = false) {
     const alias = address.startsWith('@')
     check(!init || !alias, 'ABSOLUTE_WORKSPACE_REQUIRED')
@@ -98,8 +101,8 @@ export class Workspaces {
     check(existsSync(file) && lstatSync(file).isFile(), 'NOT_INITIALIZED')
     const raw = readFileSync(file, 'utf8')
     let config: Config
-    try { config = decode(Config)(JSON.parse(raw)) }
-    catch (e) { throw new Fault('CORRUPT_CONFIG', `${file}: ${String(e).slice(0, 300)}`) }
+    try { config = parseConfig(JSON.parse(raw)) }
+    catch (e) { throw fault('CORRUPT_CONFIG', `${file}: ${String(e).slice(0, 300)}`) }
     check(!alias || (root === path && config.name === address.slice(1)), 'WORKSPACE_MISMATCH')
     const cached = this.#open.get(root)
     if (cached) {
@@ -125,7 +128,7 @@ export class Workspaces {
     const registration = this.#registration(command.name)
     const registered = existsSync(registration)
     check(!registered || readFileSync(registration, 'utf8') === root, 'NAME_TAKEN')
-    const config = workspace?.config ?? decode(Config)({ name: command.name, initId: opId, intent, workspace: randomUUID(),
+    const config = workspace?.config ?? parseConfig({ name: command.name, initId: opId, intent, workspace: randomUUID(),
       nudge: command.nudge ?? 'on', returns: command.returns ?? 'user' })
     check(config.initId === opId && config.intent === intent, 'ALREADY_INITIALIZED')
     const result = { workspace: config.workspace, name: config.name }
@@ -157,7 +160,7 @@ export class Workspaces {
       try {
         const followUp = w.db.get('followups', opId)
         return { state: 'committed', opId, result: followUp && result && typeof result === 'object' ? { ...result, followUp } : result }
-      } catch (e) { throw new Fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
+      } catch (e) { throw fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
     }
     const scope = this.#scopeOf(w, auth)
     const run = (failure?: string) => w.db.transaction(() => commit(scope, call, intent, failure))
@@ -173,9 +176,9 @@ export class Workspaces {
       try {
         if (command.verb === 'tell' || command.verb === 'pending.resolve' || command.verb === 'accept') {
           w.fleet.kick(command.trackId)
-          const result = outcome.result
-          if (command.verb === 'tell' && command.mode === 'steer' && result && typeof result === 'object' &&
-            'item' in result && typeof result.item === 'string') w.fleet.addressSteer(command.trackId, [result.item])
+          if (command.verb === 'tell' && command.mode === 'steer') {
+            w.fleet.addressSteer(command.trackId, [parseTellResult(outcome.result).item])
+          }
         }
         if (command.verb === 'mailbox.retry') {
           const b = w.db.get('batches', command.batchId)
@@ -184,7 +187,7 @@ export class Workspaces {
             if (b.mode === 'steer') w.fleet.addressSteer(b.station.trackId, b.items)
           }
         }
-      } catch (e) { throw new Fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
+      } catch (e) { throw fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
     }
     return { state: 'committed', opId, result: outcome.result }
   }

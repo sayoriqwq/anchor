@@ -6,7 +6,7 @@ import * as PubSub from 'effect/PubSub'
 import * as S from 'effect/Schema'
 import * as Sse from 'effect/encoding/Sse'
 import { anonymous } from '../core/protocol.js'
-import { Call, decode, Fault, requireThat as check, version } from '../wire/schema.js'
+import { Call, decode, fault, Fault, requireThat as check, version } from '../wire/schema.js'
 import { digest, type Workspaces } from './workspaces.js'
 
 const parse = decode(Call)
@@ -29,9 +29,9 @@ function fail(res: ServerResponse, error: unknown) {
   if (res.headersSent) return res.destroy()
   if (S.isSchemaError(error) || error instanceof SyntaxError)
     return send(res, 400, { state: 'rejected', code: 'INVALID_SCHEMA', reason: 'Invalid JSON or command fields' })
-  const fault = error instanceof Fault ? error : new Fault('STORAGE', String(error))
-  const unknown = fault.code === 'COMMIT_UNKNOWN'
-  return send(res, unknown ? 500 : 409, { state: unknown ? 'unknown' : 'rejected', code: fault.code, reason: fault.message })
+  const err = error instanceof Fault ? error : fault('STORAGE', String(error))
+  const unknown = err.code === 'COMMIT_UNKNOWN'
+  return send(res, unknown ? 500 : 409, { state: unknown ? 'unknown' : 'rejected', code: err.code, reason: err.message })
 }
 async function body(req: IncomingMessage) {
   check(req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() === 'application/json', 'JSON_REQUIRED')

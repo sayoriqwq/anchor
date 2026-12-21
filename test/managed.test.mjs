@@ -318,3 +318,74 @@ test('managed ↔ companion preserves unread; suspend resumes exactly, phase and
   assert.equal(sessions[4].releases, 2)
   assert.deepEqual((await view()).cleanup, [])
 })
+
+test('Workspaces.close converges in-flight prepare and still unlocks sibling workspace locks if one release throws', async t => {
+  const { wire, operator, sessions, hooks, fm, base, runtime, socketPath } = await lab(t)
+  const secondRoot = join(base, 'second')
+  mkdirSync(secondRoot)
+  ok(await wire(operator, 'workspace.init', { name: 'second' }, { workspace: secondRoot }))
+  ok(await wire(operator, 'track.open', track, { workspace: secondRoot }))
+  ok(await wire(operator, 'assignment.dispatch', dispatch, { workspace: secondRoot }))
+  const gate = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  hooks.prepare = async () => { started.resolve(); await gate.promise }
+  const inFlight = wire(fm, 'assignment.dispatch', dispatch)
+  try {
+    await started.promise
+    const probe = new Workspaces(runtime, digest(readFileSync(operator.file, 'utf8')), socketPath)
+    t.after(() => probe.close())
+    await assert.rejects(
+      probe.call({ workspace: secondRoot, command: { verb: 'view' } }, { caller: digest(readFileSync(operator.file, 'utf8')), generation: undefined }),
+      err => err?.code === 'LOCKED',
+    )
+  } finally {
+    gate.resolve()
+    hooks.prepare = undefined
+  }
+  ok(await inFlight)
+  assert.ok(sessions.length >= 2)
+  // Close a multi-workspace manager where one session release throws and one prepare is in-flight; sibling locks must still close.
+  const altDir = join(base, 'ws-a')
+  const altDir2 = join(base, 'ws-b')
+  mkdirSync(altDir)
+  mkdirSync(altDir2)
+  const opHash = digest(readFileSync(operator.file, 'utf8'))
+  const slowGate = Promise.withResolvers()
+  const slowStarted = Promise.withResolvers()
+  let prepareCalls = 0
+  const flakyDriver = {
+    mode: 'managed', resolve: ({ host, model }) => ({ host, model }),
+    async prepare(intent) {
+      prepareCalls++
+      if (prepareCalls === 2) { slowStarted.resolve(); await slowGate.promise }
+      return {
+        evidence: { ...intent, resumeHandle: `h-${intent.resourceId}`, claim: (prepareCalls === 1 ? 'a' : 'b').repeat(64) },
+        observe: () => ({ state: 'idle' }),
+        deliver: async () => ({ status: 'accepted' }),
+        release: async () => { if (intent.trackId === track.trackId) throw new Error('release boom') },
+      }
+    },
+  }
+  const mgr = new Workspaces(runtime, opHash, socketPath, () => flakyDriver)
+  const auth = { caller: opHash, generation: undefined }
+  await mgr.call({ workspace: altDir, opId: 'init-a', command: { verb: 'workspace.init', name: 'wsa' } }, auth)
+  await mgr.call({ workspace: altDir2, opId: 'init-b', command: { verb: 'workspace.init', name: 'wsb' } }, auth)
+  await mgr.call({ workspace: altDir, opId: 'open-a', command: { verb: 'track.open', ...track } }, auth)
+  await mgr.call({ workspace: altDir, opId: 'disp-a', command: { verb: 'assignment.dispatch', ...dispatch } }, auth)
+  await mgr.call({ workspace: altDir2, opId: 'open-b', command: { verb: 'track.open', ...track, trackId: 'other' } }, auth)
+  const pendingDisp = mgr.call({ workspace: altDir2, opId: 'disp-b', command: { verb: 'assignment.dispatch', ...dispatch, trackId: 'other' } }, auth)
+  await slowStarted.promise
+  let closed = false
+  const closing = mgr.close().then(() => { closed = true })
+  await delay(30)
+  assert.equal(closed, false, 'close() must wait for in-flight prepare to converge')
+  slowGate.resolve()
+  await Promise.allSettled([pendingDisp, closing])
+  assert.equal(closed, true)
+  // Both workspaces must now be unlocked and openable by a fresh manager despite release boom.
+  const verifyMgr = new Workspaces(runtime, opHash, socketPath)
+  try {
+    assert.equal((await verifyMgr.call({ workspace: altDir, command: { verb: 'view' } }, auth)).state, 'read')
+    assert.equal((await verifyMgr.call({ workspace: altDir2, command: { verb: 'view' } }, auth)).state, 'read')
+  } finally { await verifyMgr.close() }
+})

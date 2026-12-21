@@ -5,6 +5,8 @@ import { approvals } from './delivery.js'
 import type { Assignment, Row, Source } from './model.js'
 import type { Launch, Profile, Session } from './transport.js'
 
+const parseFingerprint = decode(Fingerprint)
+const parseText = decode(Text)
 export type Start = Extract<Write, { verb: 'assignment.dispatch' | 'assignment.resume' } | { mode: 'managed' }>
 export function starts(c: Write): c is Start {
   return c.verb === 'assignment.dispatch' || c.verb === 'assignment.resume' || (c.verb === 'assignment.handover' && 'mode' in c)
@@ -51,8 +53,8 @@ export function install(s: Scope, c: Start, by: Source, { intent, evidence: e }:
     same(e.profile, profile) && (intent.kind === 'resume' ? same(profile, request) && previous?.resumeHandle === e.resumeHandle &&
       e.resumeHandle === intent.resumeHandle && generation === t.generation :
       generation === t.generation + 1 && previous?.resumeHandle !== e.resumeHandle), 'LAUNCH_MISMATCH')
-  const claim = decode(Fingerprint)(e.claim)
-  const resumeHandle = decode(Text)(e.resumeHandle)
+  const claim = parseFingerprint(e.claim)
+  const resumeHandle = parseText(e.resumeHandle)
   check(claim !== s.operator && !db.get('keys', claim), 'KEY_ALREADY_USED')
   check(!db.all('bindings').some(b => b.trackId !== trackId && b.resourceId && b.resumeHandle === resumeHandle), 'HANDLE_IN_USE')
   db.put('keys', claim, { _tag: 'Managed', trackId })

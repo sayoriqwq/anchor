@@ -3,23 +3,24 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { request, type IncomingMessage } from 'node:http'
 import { isAbsolute, join } from 'node:path'
+import * as S from 'effect/Schema'
 import * as Sse from 'effect/encoding/Sse'
-import { Call, decode, Pull, requireThat as check, Response, version } from '../wire/schema.js'
+import { Call, decode, Pull, requireThat as check, Response, StatusResult, version, type FaultCode } from '../wire/schema.js'
 
 export type Access = { socketPath: string; secret?: string; generation?: string }
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex')
-export function assertPrivateDir(dir: string, code: string, create = false) {
+export function assertPrivateDir(dir: string, code: FaultCode, create = false) {
   if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700, recursive: true })
   const st = lstatSync(dir)
   check(st.isDirectory() && st.uid === process.getuid?.() && !(st.mode & 0o077), code)
   return dir
 }
-export function assertPrivateFile(file: string, code: string) {
+export function assertPrivateFile(file: string, code: FaultCode) {
   const st = lstatSync(file)
   check(st.isFile() && st.uid === process.getuid?.() && !(st.mode & 0o077), code)
   return st
 }
-export function readSecretFile(file: string, modeCode = 'INSECURE_KEY', formatCode = 'INVALID_KEY') {
+export function readSecretFile(file: string, modeCode: FaultCode = 'INSECURE_KEY', formatCode: FaultCode = 'INVALID_KEY') {
   assertPrivateFile(file, modeCode)
   const value = readFileSync(file, 'utf8').trim()
   check(/^[0-9a-f]{64}$/.test(value), formatCode)
@@ -45,6 +46,7 @@ function open(access: Access, path: string, payload?: string, signal?: AbortSign
 const parseResponse = decode(Response)
 const parseCall = decode(Call)
 const parsePull = decode(Pull)
+const isStatus = S.is(StatusResult)
 async function response(res: IncomingMessage) {
   const chunks: Buffer[] = []
   for await (const chunk of res) chunks.push(chunk)
@@ -52,8 +54,7 @@ async function response(res: IncomingMessage) {
 }
 export async function status(socketPath: string, signal?: AbortSignal) {
   const result = await response(await open({ socketPath }, `/v${version}/status`, undefined, signal, 5000))
-  check(result.state === 'read' && result.result && typeof result.result === 'object' && 'wire' in result.result &&
-    result.result.wire === version, 'WIRE_VERSION')
+  check(result.state === 'read' && isStatus(result.result), 'WIRE_VERSION')
   return result
 }
 export async function call(access: Access, input: unknown, signal?: AbortSignal): Promise<Response> {

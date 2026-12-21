@@ -1,6 +1,6 @@
 // North@3581870 projects/anchor/architecture.md#wire — identity, replay and changes share the transaction.
 import * as S from 'effect/Schema'
-import { Fault, decode, requireThat as check, type Call, type Read, type Write } from '../wire/schema.js'
+import { decode, fault, requireThat as check, type Call, type Read, type Write } from '../wire/schema.js'
 import { authority, current, isActive, station, supervisor, type Actor, type Scope } from './authority.js'
 import { acquire, confirm, heartbeat, invite } from './assignment.js'
 import { acknowledge, admitted, approvals, begin, blockers, nudge, pull, review, view } from './delivery.js'
@@ -56,7 +56,7 @@ function write(s: Scope, a: Actor, c: Write, ready?: Ready): unknown {
   const { db } = s
   if (starts(c)) return start(s, a, c, ready)
   switch (c.verb) {
-    case 'workspace.init': throw new Fault('ALREADY_INITIALIZED')
+    case 'workspace.init': throw fault('ALREADY_INITIALIZED')
     case 'lease.acquire': return acquire(s, a, c)
     case 'lease.release':
       check(a.role === 'firstmate', 'FORBIDDEN')
