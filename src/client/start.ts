@@ -12,7 +12,8 @@ export async function start(runtime: string) {
   const endpoint = join(runtime, 'control.sock')
   try { return await status(endpoint) } catch (e) { if (!absent(e)) throw e }
   const child = spawn(process.execPath, [fileURLToPath(new URL('../daemon/main.js', import.meta.url))], {
-    cwd: '/', detached: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ANCHOR_RUNTIME: runtime },
+    cwd: '/', detached: true, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ANCHOR_RUNTIME: runtime, HOME: runtime, TMPDIR: runtime, PI_CODING_AGENT_DIR: join(runtime, 'pi'), PI_OFFLINE: '1' },
   })
   let reason = ''
   child.stderr.setEncoding('utf8').on('data', chunk => { reason = (reason + chunk).slice(-1000) })

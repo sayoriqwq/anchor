@@ -1,7 +1,7 @@
 // North@3581870 projects/anchor/{lifecycle,logbook}.md — authoritative state, independent local plane.
 import * as S from 'effect/Schema'
 import {
-  Approval, Decision, Echo, EventId, Fingerprint, Generation, Id, Judgment, Letter,
+  Approval, Decision, Delivery, Echo, EventId, Fingerprint, Generation, Id, Judgment, Letter,
   Lifetime, Nat, Notice, Nudge, PendingId, Question, Remaining, Report, ReturnId, Review,
   Station, Status, Target, Text, TrackId, host,
 } from '../wire/schema.js'
@@ -36,7 +36,8 @@ export const ledger = { tracks: Track, assignments: Assignment, progress: Progre
 const Fact = S.Union([
   tag('TrackOpened', { track: Track }), tag('StatusChanged', { status: Status, reason: Text }),
   tag('LifetimeChanged', { lifetime: Lifetime, reason: Text }),
-  tag('Attached', { assignment: Assignment }), tag('HandedOver', { assignment: Assignment, basis: Text }),
+  tag('Attached', { assignment: Assignment }), tag('Dispatched', { assignment: Assignment }),
+  tag('HandedOver', { assignment: Assignment, basis: Text }),
   tag('Revoked', { generation: Generation, reason: Text }), tag('Reported', { report: Report }),
   tag('PendingOpened', { pendingId: PendingId, question: Question }),
   tag('PendingResolved', { pendingId: PendingId, resolution: Text }),
@@ -57,16 +58,23 @@ export type Audit = typeof Audit.Type
 
 const Offer = S.Struct({ ...host, echo: Echo, claim: Fingerprint, generation: Nat, issuer: Fingerprint, basis: opt(Text) })
 export type Offer = typeof Offer.Type
-const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { ...track, offerId: Id }), tag('Companion', track)])
+const Key = S.Union([tag('Observer', {}), tag('Lease', {}), tag('Invitation', { ...track, offerId: Id }), tag('Companion', track), tag('Managed', track)])
 const contact = { daemonId: Id, claim: Fingerprint, generation: Generation, lastSeen: Nat, seq: Nat,
   state: S.Literals(['unknown', 'idle', 'busy']) }
 const Lease = S.Struct({ ...contact, holder: Id, host: Id, session: Text, released: S.Boolean })
-const Binding = S.Struct({ ...contact, ...track, resumeHandle: Text, resumeFrom: opt(Text) })
+const Binding = S.Struct({ ...contact, ...track, resumeHandle: Text, resumeFrom: opt(Text),
+  resourceId: opt(Id), rotate: opt(Text), suspended: opt(S.Boolean) })
 export type Contact = typeof Binding.Type | typeof Lease.Type
 const Alert = S.Struct({ id: Id, notice: Notice, source: S.Literal('Notice'), authority: S.Literal('Context-Only'), at: Nat, acknowledged: S.Boolean })
 const Baseline = S.Struct({ generation: Generation, keys: S.Array(Id) })
 const Confirmation = S.Struct({ station: Station, generation: Generation, at: Nat })
-export const local = { offers: Offer, keys: Key, leases: Lease, bindings: Binding, mailbox: Letter, alerts: Alert,
+const Batch = S.Struct({ ...Confirmation.fields, batchId: Id, daemonId: Id, resourceId: opt(Id), mode: Delivery, items: S.NonEmptyArray(Id),
+  status: S.Literals(['sending', 'accepted', 'rejected', 'unknown', 'confirmed', 'retry']), reason: opt(Text) })
+const Resource = S.Struct({ ...track, generation: Generation, daemonId: Id, resourceId: Id, resumeHandle: Text, reason: Text })
+const FollowUp = S.Struct({ opId: Id, ...track, generation: Generation, status: S.Literals(['pending', 'ready', 'repair']),
+  reason: opt(Text), resourceId: opt(Id), batchId: opt(Id) })
+export const local = { batches: Batch, residuals: Resource, followups: FollowUp,
+  offers: Offer, keys: Key, leases: Lease, bindings: Binding, mailbox: Letter, alerts: Alert,
   baseline: Baseline, confirmations: Confirmation }
 export const tables = { ...ledger, ...local }
 export type Table = keyof typeof tables

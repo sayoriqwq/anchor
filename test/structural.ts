@@ -1,6 +1,6 @@
 import type { Envelope, PendingId, ReturnId, Station, TrackId } from '../src/wire/schema.js'
 import type { Assignment } from '../src/core/model.js'
-import type { Companion } from '../src/core/transport.js'
+import type { Companion, Launch, Packet, Session } from '../src/core/transport.js'
 
 declare const id: TrackId
 declare const pending: typeof PendingId.Type
@@ -20,3 +20,13 @@ export const incomplete: Assignment = { mode: 'companion', trackId: id }
 host.release('app')
 // @ts-expect-error A companion cannot push a turn.
 host.deliver('steer', [])
+// @ts-expect-error Urgent delivery must address a particular active turn.
+export const blind: Packet = { mode: 'steer', batchId: 'b', items: [] }
+declare const launch: Omit<Launch, 'kind' | 'resumeHandle'>
+// @ts-expect-error Resume cannot mean start a new context when no exact reference is available.
+export const restart: Launch = { ...launch, kind: 'resume' }
+declare const session: Session
+// @ts-expect-error Releasing a driver resource cannot accept an arbitrary caller-selected handle.
+session.release('external')
+// @ts-expect-error A companion cannot even probe a host.
+host.observe()

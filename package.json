@@ -6,12 +6,21 @@
   "engines": { "node": ">=26" },
   "packageManager": "pnpm@12.3.4",
   "bin": { "anchor": "bin/anchor" },
+  "pi": { "extensions": ["./dist/pi/index.js"] },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
+  "peerDependenciesMeta": { "@earendil-works/pi-coding-agent": { "optional": true } },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "check": "node scripts/boundaries.mjs && tsc --noEmit -p tsconfig.check.json",
+    "check": "node scripts/boundaries.mjs && effect-tsgo tsc@7.0.2 --noEmit -p tsconfig.check.json",
     "test": "node scripts/test.mjs",
     "verify": "pnpm check && pnpm build && pnpm test"
   },
   "dependencies": { "effect": "4.1.7" },
-  "devDependencies": { "@types/node": "26.6.6", "typescript": "6.0.3" }
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@effect/tsgo": "0.74.1",
+    "@types/node": "26.6.6",
+    "@typescript/typescript6": "6.0.2",
+    "typescript": "7.0.2"
+  }
 }

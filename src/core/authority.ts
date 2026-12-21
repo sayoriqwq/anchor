@@ -1,11 +1,12 @@
 // North@3581870 projects/anchor/{lifecycle,logbook}.md — recheck current binding before every replay or mutation.
 import { EventId, Fault, requireThat as check, type Station, type TrackId } from '../wire/schema.js'
 import type { Config, Contact, Fact, Row, Source, Store, Track } from './model.js'
-import type { Companion } from './transport.js'
+import type { Companion, Mailbox } from './transport.js'
 
 export interface Scope {
   readonly db: Store
-  readonly transport: Companion
+  readonly companion: Companion
+  readonly mailbox: Mailbox
   readonly config: Config
   readonly daemonId: string
   readonly endpoint: string
@@ -45,11 +46,12 @@ export function authority(s: Scope): Actor {
       return { role: 'firstmate', contact: b }
     }
     case 'Invitation': throw new Fault('UNCONFIRMED')
-    case 'Companion': {
+    case 'Managed': case 'Companion': {
       const b = db.get('bindings', key.trackId)
       const a = db.get('assignments', key.trackId)
       check(b && b.claim === caller && b.daemonId === daemonId && b.generation === generation &&
-        a?.mode === 'companion' && a.generation === generation && current(db, key.trackId).generation === generation, 'STALE_BINDING')
+        !b.suspended && a?.mode === (key._tag === 'Managed' ? 'managed' : 'companion') &&
+        a.generation === generation && current(db, key.trackId).generation === generation, 'STALE_BINDING')
       return { role: 'mate', contact: b, host: a.host }
     }
   }
@@ -73,5 +75,6 @@ export function record(s: Scope, trackId: TrackId, from: Source, fact: Fact): Ev
 }
 export function presence(s: Scope, b?: Contact) {
   const stale = !b || b.daemonId !== s.daemonId || s.now - b.lastSeen > contactWindow || ('released' in b && b.released)
-  return { state: stale ? 'unknown' : b.state, lastSeen: b?.lastSeen ?? null, observedAt: s.now }
+  return { state: stale ? 'unknown' : 'suspended' in b && b.suspended ? 'suspended' : b.state,
+    lastSeen: b?.lastSeen ?? null, observedAt: s.now }
 }

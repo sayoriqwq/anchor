@@ -43,13 +43,14 @@ export function http(workspaces: Workspaces) {
     check(req.method === 'POST' && url.pathname === '/v1/call', 'NO_ROUTE')
     const call = await body(req)
     const auth = call.command.verb === 'notice.emit' ? { caller: anonymous, generation: undefined } : credentials(req)
-    return send(res, 200, workspaces.call(call, auth))
+    return send(res, 200, await workspaces.call(call, auth))
   }
   return createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
-    const request = Effect.tryPromise({ try: () => dispatch(req, res), catch: error => error })
+    const request = Effect.tryPromise({ try: () => dispatch(req, res),
+      catch: cause => ({ _tag: 'RequestFailure' as const, cause }) })
     void Effect.runPromise(Effect.match(request, {
       onSuccess: () => undefined,
-      onFailure: error => {
+      onFailure: ({ cause: error }) => {
         if (res.headersSent) return res.destroy()
         if (S.isSchemaError(error) || error instanceof SyntaxError)
           return send(res, 400, { state: 'rejected', code: 'INVALID_SCHEMA', reason: 'Invalid JSON or command fields' })

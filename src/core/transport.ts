@@ -1,29 +1,46 @@
 // North@3581870 projects/anchor/architecture.md#transport — no process capabilities on the companion arm.
-import type { Item, Letter, Station, TrackId } from '../wire/schema.js'
-import type { Row, Store } from './model.js'
+import type { Admission, Item, Letter, Station, TrackId } from '../wire/schema.js'
+import type { Assignment, Row, Store } from './model.js'
 
 export type StationTransport = Companion | Managed
-export interface Companion {
+export interface Companion extends Mailbox {
   readonly mode: 'companion'
   bind(binding: Row<'bindings'>): void
   revoke(trackId: TrackId): void
+}
+export interface Mailbox {
   letters(trackId: TrackId): readonly Letter[]
   confirm(id: string, receipt: Row<'confirmations'>): void
   relay(trackId: TrackId, item: string): { station: Station; item: string }
 }
+export type Profile = Pick<Assignment, 'host' | 'model' | 'preset' | 'thinking'>
+export type Launch = { resourceId: string; workspace: string; trackId: TrackId; generation: number;
+  daemonId: string; profile: Profile } & ({ kind: 'new' } | { kind: 'resume'; resumeHandle: string })
+export type Observation = { state: 'idle' } | { state: 'busy'; turn?: string } | { state: 'unknown'; reason: string }
+export type Packet = { batchId: string; items: readonly Item[] } & ({ mode: 'queue' } | { mode: 'steer'; turn: string })
+export interface Session {
+  readonly evidence: Launch & { claim: string; resumeHandle: string }
+  /** A synchronous snapshot of the driver's own state, never a blocking probe. */
+  observe(): Observation
+  /** Admission only. Never wait for the model turn, or invoke an ACK on its behalf. */
+  deliver(packet: Packet): Promise<{ status: Admission; reason?: string }>
+  /** Only this attempt's newly owned resource, never the saved conversation. */
+  release(): Promise<void>
+}
 export interface Managed {
   readonly mode: 'managed'
-  prepare(intent: { kind: 'new' } | { kind: 'resume'; resumeHandle: string }): Promise<{ resumeHandle: string; evidence: string }>
-  deliver(bucket: 'queue' | 'steer', items: readonly Item[]): Promise<'accepted' | 'rejected' | 'unknown'>
-  release(ownedHandle: string): Promise<'released' | 'unknown'>
+  resolve(request: Partial<Profile>): Profile
+  prepare(intent: Launch, changed: (signal?: { pressure: true } | { failure: string }) => void): Promise<Session>
 }
-export function companion(store: Store): Companion {
+export function mailbox(store: Store): Mailbox {
   return {
-    mode: 'companion',
-    bind: b => store.put('bindings', b.trackId, b),
-    revoke: track => store.remove('bindings', track),
     letters: track => store.all('mailbox').filter(m => m.trackId === track),
     confirm: (id, receipt) => store.put('confirmations', id, receipt),
     relay: (trackId, item) => ({ station: { _tag: 'Mate', trackId }, item }),
   }
+}
+export function companion(store: Store): Companion {
+  return { ...mailbox(store), mode: 'companion',
+    bind: b => store.put('bindings', b.trackId, b),
+    revoke: track => store.remove('bindings', track) }
 }

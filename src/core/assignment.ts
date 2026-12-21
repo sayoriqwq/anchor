@@ -27,13 +27,14 @@ export function acquire(s: Scope, a: Actor, c: Extract<Write, { verb: 'lease.acq
 }
 export function heartbeat(s: Scope, a: Actor, c: Extract<Write, { verb: 'heartbeat' }>) {
   check(isActive(a), 'FORBIDDEN')
+  check(a.role !== 'mate' || !a.contact.resourceId, 'DRIVER_OWNS_PRESENCE')
   check(c.seq > a.contact.seq, 'OUT_OF_ORDER')
   const update = { lastSeen: s.now, seq: c.seq, state: c.state }
   if (a.role === 'mate') s.db.put('bindings', a.contact.trackId, { ...a.contact, ...update })
   else s.db.put('leases', 'root', { ...a.contact, ...update })
   return { station: station(a), seq: c.seq }
 }
-export function invite(s: Scope, a: Actor, c: Extract<Write, { verb: 'assignment.attach' | 'assignment.handover' }>) {
+export function invite(s: Scope, a: Actor, c: Extract<Write, { verb: 'assignment.attach' | 'assignment.handover'; claim: string }>) {
   supervisor(a)
   const t = current(s.db, c.trackId)
   const existing = s.db.get('assignments', t.trackId)
@@ -68,7 +69,7 @@ export function confirm(s: Scope, c: Extract<Write, { verb: 'assignment.confirm'
   db.put('tracks', trackId, { ...t, generation })
   db.put('assignments', trackId, assignment)
   db.put('keys', s.caller, { _tag: 'Companion', trackId })
-  s.transport.bind({ ...initial(s, s.caller, generation), trackId, resumeHandle: c.resumeHandle,
+  s.companion.bind({ ...initial(s, s.caller, generation), trackId, resumeHandle: c.resumeHandle,
     ...(old && { resumeFrom: old.resumeHandle }) })
   db.remove('offers', trackId)
   const id = s.id()
@@ -95,6 +96,8 @@ export function detach(s: Scope, a: Actor, t: Track, c: Extract<Write, { verb: '
     : { _tag: 'Retired', reason: c.reason, review: c.review, remaining: c.remaining })
   s.db.remove('assignments', trackId)
   s.db.remove('offers', trackId)
-  s.transport.revoke(trackId)
-  return { eventId, released: 'binding-only' }
+  const managed = !!s.db.get('bindings', trackId)?.resourceId
+  if (managed) s.db.remove('bindings', trackId)
+  else s.companion.revoke(trackId)
+  return { eventId, released: managed ? 'ownership-fenced' : 'binding-only' }
 }

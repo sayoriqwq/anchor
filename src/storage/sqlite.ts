@@ -63,6 +63,7 @@ const entityKeys: { [P in Table]: (x: Row<P>) => string | undefined } = {
   approvals: g => g.approval.approvalId, offers: o => o.echo.trackId, bindings: b => b.trackId,
   alerts: a => a.notice.noticeId, mailbox: m => m.id, leases: () => 'root', baseline: () => 'root',
   keys: () => undefined, confirmations: () => undefined,
+  batches: v => v.batchId, residuals: v => v.resourceId, followups: v => v.opId,
 }
 
 export class SqliteStore implements Store {

@@ -3,6 +3,7 @@ import { PendingId, ReturnId, requireThat as check, type Decision, type TrackId,
 import { current, owns, record, source, supervisor, type Actor, type Scope } from './authority.js'
 import { detach } from './assignment.js'
 import { waiting } from './delivery.js'
+import { boundary } from './managed.js'
 import type { Pending, Source, Track } from './model.js'
 
 function decide(s: Scope, trackId: TrackId, by: Source, decision: typeof Decision.Type) {
@@ -66,6 +67,14 @@ function judge(s: Scope, a: Actor, t: Track, c: Extract<Write, { verb: 'accept' 
   const version = record(s, trackId, by, { _tag: 'Judged', returnId, judgment, ...(corrects && { corrects }) })
   s.db.put('submissions', returnId, { ...r, _tag: 'Settled', version, judgment, at: s.now })
   if (c.scopeRevision) decide(s, trackId, by, c.scopeRevision)
+  if (judgment.outcome === 'accepted') boundary(s, trackId, version)
+  else if (corrects) {
+    const live = s.db.get('bindings', trackId)
+    if (live?.rotate === corrects) {
+      const { rotate: _, ...binding } = live
+      s.db.put('bindings', trackId, binding)
+    }
+  }
   if (t.lifetime === 'one_shot' && !s.db.all('submissions').some(v => v.trackId === trackId && v._tag === 'Submitted')) {
     const last = t.lastReturn && s.db.get('submissions', t.lastReturn)
     const done = last && last._tag === 'Settled' && last.judgment.outcome === 'accepted'
@@ -78,7 +87,8 @@ function judge(s: Scope, a: Actor, t: Track, c: Extract<Write, { verb: 'accept' 
   return { eventId: version, outcome: judgment.outcome }
 }
 
-type Command = Exclude<Extract<Write, { trackId: TrackId }>, { verb: 'tell' | 'assignment.dispatch' | 'assignment.attach' | 'assignment.handover' }>
+type Command = Exclude<Extract<Write, { trackId: TrackId }>, { verb: 'tell' | 'assignment.dispatch' | 'assignment.attach' |
+  'assignment.handover' | 'assignment.resume' | 'assignment.suspend' | 'assignment.cleanup' }>
 export function govern(s: Scope, a: Actor, c: Command) {
   const { db } = s
   const { trackId } = c
@@ -106,7 +116,9 @@ export function govern(s: Scope, a: Actor, c: Command) {
       check(!waiting(s, trackId).length, 'WAITING_FOR_RESOLUTION_OR_ACK')
       const { summary, review, evidence, cleanup } = c
       db.put('tracks', trackId, { ...t, status: 'active' })
-      return { eventId: record(s, trackId, by, { _tag: 'PhaseClosed', summary, review, evidence, cleanup }) }
+      const eventId = record(s, trackId, by, { _tag: 'PhaseClosed', summary, review, evidence, cleanup })
+      boundary(s, trackId, eventId)
+      return { eventId }
     }
     case 'track.retire': case 'assignment.revoke': return detach(s, a, t, c)
     case 'report': {

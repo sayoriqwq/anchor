@@ -3,7 +3,8 @@ import * as S from 'effect/Schema'
 import { Fault, decode, requireThat as check, type Call, type Read, type Write } from '../wire/schema.js'
 import { authority, current, isActive, station, supervisor, type Actor, type Scope } from './authority.js'
 import { acquire, confirm, heartbeat, invite } from './assignment.js'
-import { acknowledge, approvals, blockers, nudge, pull, view } from './delivery.js'
+import { acknowledge, admitted, approvals, begin, blockers, nudge, pull, review, view } from './delivery.js'
+import { start, starts, suspend, type Ready } from './managed.js'
 import { govern, missingReport } from './governance.js'
 
 const json = decode(S.Json)
@@ -17,7 +18,8 @@ export function query(s: Scope, c: Read): unknown {
   if (c.verb === 'endpoint') return { workspace: s.config.workspace, endpoint: s.endpoint, daemonId: s.daemonId }
   if (c.verb === 'operation.get') {
     const receipt = lookup(s, c.id)
-    return receipt ? { committed: true, result: receipt.result } : { committed: false }
+    return receipt ? { committed: true, result: receipt.result,
+      ...(!s.db.degraded && { followUp: s.db.get('followups', c.id) }) } : { committed: false }
   }
   const a = authority(s)
   if (c.verb === 'view') return view(s, a)
@@ -34,17 +36,25 @@ export function query(s: Scope, c: Read): unknown {
     case 'decision.list':
       if (a.role === 'mate') check(c.trackId === a.contact.trackId, 'FORBIDDEN')
       return s.db.all('decisions').filter(d => d.trackId === c.trackId)
-    case 'retire.preview':
-      current(s.db, c.trackId)
+    case 'retire.preview': {
       supervisor(a)
-      return blockers(s, c.trackId)
+      check(s.db.get('tracks', c.trackId), 'NO_ACTIVE_TRACK')
+      const b = s.db.get('bindings', c.trackId)
+      return { ...blockers(s, c.trackId), ...(b?.resourceId && { state: b.daemonId === s.daemonId ? b.state : 'unknown' }),
+        cleanup: s.db.all('residuals').filter(r => r.trackId === c.trackId).map(({ resourceId, reason }) => ({ resourceId, reason })) }
+    }
+    case 'mailbox.review':
+      check(isActive(a), 'FORBIDDEN')
+      return review(s, a, c.batchId)
     case 'mailbox.pull':
       check(isActive(a), 'FORBIDDEN')
+      check(a.role !== 'mate' || !a.contact.resourceId, 'MANAGED_PUSH_ONLY')
       return pull(s, a)
   }
 }
-function write(s: Scope, a: Actor, c: Write): unknown {
+function write(s: Scope, a: Actor, c: Write, ready?: Ready): unknown {
   const { db } = s
+  if (starts(c)) return start(s, a, c, ready)
   switch (c.verb) {
     case 'workspace.init': throw new Fault('ALREADY_INITIALIZED')
     case 'lease.acquire': return acquire(s, a, c)
@@ -58,17 +68,43 @@ function write(s: Scope, a: Actor, c: Write): unknown {
       return nudge(s, a.contact.generation, c.verb === 'nudge.calibrate')
     case 'assignment.attach': case 'assignment.handover': return invite(s, a, c)
     case 'assignment.confirm': return confirm(s, c)
-    case 'assignment.dispatch': throw new Fault('MANAGED_UNAVAILABLE')
+    case 'assignment.suspend': supervisor(a); return suspend(s, c)
+    case 'assignment.cleanup': {
+      supervisor(a)
+      check(db.get('residuals', c.resourceId)?.trackId === c.trackId, 'NO_RESIDUAL')
+      return { resourceId: c.resourceId }
+    }
     case 'tell': {
       check(a.role === 'firstmate', 'VERTICAL_ONLY')
       current(db, c.trackId)
       const id = s.id()
       db.put('mailbox', id, { _tag: 'Tell', trackId: c.trackId, mode: c.mode, envelope: c.envelope,
         id, at: s.now, senderGeneration: a.contact.generation })
-      return s.transport.relay(c.trackId, id)
+      return s.mailbox.relay(c.trackId, id)
+    }
+    case 'mailbox.begin': {
+      check(a.role === 'firstmate' && a.contact.state === 'idle', 'NOT_IDLE')
+      const { batch } = begin(s, a, 'queue', c.items)
+      return { batchId: batch.batchId, items: batch.items }
+    }
+    case 'mailbox.outcome':
+      check(a.role === 'firstmate', 'FORBIDDEN')
+      return admitted(s, a, c.batchId, c.status, c.reason)
+    case 'mailbox.retry': {
+      supervisor(a)
+      const b = db.get('batches', c.batchId)
+      check(b && b.status !== 'confirmed' && b.status !== 'retry', 'NO_BATCH')
+      check(b.status !== 'sending' || b.daemonId !== s.daemonId || (b.station._tag === 'Firstmate' &&
+        db.get('leases', 'root')?.generation !== b.generation), 'IN_FLIGHT')
+      db.put('batches', b.batchId, { ...b, status: 'retry', reason: c.basis })
+      return { station: b.station }
     }
     case 'mailbox.ack':
       check(isActive(a), 'FORBIDDEN')
+      if (a.role === 'mate' && a.contact.resourceId) {
+        const covered = db.all('batches').filter(b => b.station._tag === 'Mate' && b.station.trackId === a.contact.trackId)
+        check(c.items.every(id => covered.some(b => b.items.includes(id))), 'NOT_DELIVERABLE')
+      }
       return acknowledge(s, a, c.items)
     case 'notice.emit': {
       const { notice } = c
@@ -91,13 +127,16 @@ function write(s: Scope, a: Actor, c: Write): unknown {
 }
 function plane(c: Write) {
   switch (c.verb) {
-    case 'assignment.attach': case 'assignment.handover': case 'lease.acquire': case 'lease.release':
+    case 'assignment.handover': return 'mode' in c ? 'main' : 'local'
+    case 'assignment.resume': case 'assignment.suspend': case 'assignment.cleanup':
+    case 'mailbox.begin': case 'mailbox.outcome': case 'mailbox.retry':
+    case 'assignment.attach': case 'lease.acquire': case 'lease.release':
     case 'heartbeat': case 'tell': case 'mailbox.ack': case 'nudge.calibrate': case 'nudge.collect':
     case 'notice.emit': case 'notice.ack': return 'local'
     default: return 'main'
   }
 }
-export function commit(s: Scope, call: Extract<Call, { opId: string }>, intent: string, reportFailure?: string) {
+export function preflight(s: Scope, call: Extract<Call, { opId: string }>, intent: string) {
   check(!s.db.degraded, 'REPAIR_REQUIRED', s.db.degraded)
   const { command: c, opId } = call
   const admission = c.verb === 'notice.emit' || c.verb === 'assignment.confirm'
@@ -110,10 +149,15 @@ export function commit(s: Scope, call: Extract<Call, { opId: string }>, intent: 
       const b = s.db.get('bindings', c.echo.trackId)
       check(b?.claim === s.caller && b.daemonId === s.daemonId, 'STALE_BINDING')
     }
-    return { result: prior.result, changed: false }
   }
+  return { actor, prior }
+}
+export function commit(s: Scope, call: Extract<Call, { opId: string }>, intent: string, reportFailure?: string, ready?: Ready) {
+  const { command: c, opId } = call
+  const { actor, prior } = preflight(s, call, intent)
+  if (prior) return { result: prior.result, changed: false }
   const result = json(c.verb === 'report' && reportFailure
-    ? missingReport(s, actor, c.trackId, reportFailure) : write(s, actor, c))
+    ? missingReport(s, actor, c.trackId, reportFailure) : write(s, actor, c, ready))
   s.db.remember(opId, { caller: s.caller, intent, result }, plane(c))
   return { result, changed: c.verb !== 'nudge.collect' && c.verb !== 'nudge.calibrate' }
 }

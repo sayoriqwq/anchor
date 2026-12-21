@@ -5,6 +5,7 @@ import { createConnection } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import { exclusive } from '../storage/sqlite.js'
+import { configured } from '../managed/pi.js'
 import { requireThat as check } from '../wire/schema.js'
 import { http } from './http.js'
 import { digest, Workspaces } from './workspaces.js'
@@ -52,8 +53,9 @@ const program = Effect.scoped(Effect.gen(function* () {
   check(Buffer.byteLength(endpoint) < 103, 'SOCKET_PATH_TOO_LONG')
   yield* Effect.acquireRelease(Effect.sync(() => exclusive(join(root, 'daemon.lock.sqlite'))), close => Effect.sync(close))
   yield* Effect.promise(() => recover(endpoint, marker))
+  const driver = configured(root)
   const workspaces = yield* Effect.acquireRelease(
-    Effect.sync(() => new Workspaces(root, operator(root), endpoint)), ws => Effect.sync(() => ws.close()))
+    Effect.sync(() => new Workspaces(root, operator(root), endpoint, driver)), ws => Effect.promise(() => ws.close()))
   const server = http(workspaces)
   yield* Effect.acquireRelease(Effect.promise(() => new Promise<void>((resolve, reject) => {
     server.once('error', reject)
@@ -65,8 +67,14 @@ const program = Effect.scoped(Effect.gen(function* () {
   chmodSync(endpoint, 0o600)
   writeFileSync(marker, identity(endpoint), { mode: 0o600, flush: true })
   yield* Effect.promise(() => new Promise<void>(resolve => {
-    process.once('SIGTERM', () => resolve())
-    process.once('SIGINT', () => resolve())
+    function stop() {
+      if (workspaces.busy) { console.error('Managed host busy; request shutdown again when idle'); return }
+      process.off('SIGTERM', stop)
+      process.off('SIGINT', stop)
+      resolve()
+    }
+    process.on('SIGTERM', stop)
+    process.on('SIGINT', stop)
   }))
 }))
 Effect.runPromise(program).catch(error => { console.error(String(error)); process.exitCode = 1 })

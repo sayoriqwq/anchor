@@ -64,6 +64,10 @@ export const Remaining = S.Union([S.TaggedStruct('NoneRemaining', {}),
   S.TaggedStruct('Transferred', { to: Station, location: Text })])
 export const Echo = S.Struct({ endpoint: Text, workspace: Id, daemonId: Id, trackId: TrackId, offerId: Id })
 const offer = { ...track, ...host, claim: Fingerprint, expectedGeneration: Nat }
+const launch = { ...track, host: opt(Id), model: opt(Text), preset: opt(Id), thinking: opt(Text) }
+export const Bucket = S.Struct({ batchId: Id, items: S.NonEmptyArray(Id) })
+export const Admission = S.Literals(['accepted', 'rejected', 'unknown'])
+export type Admission = typeof Admission.Type
 function verb<const V extends string, const F extends S.Struct.Fields>(name: V, fields: F) {
   return S.Struct({ verb: S.Literal(name), ...fields })
 }
@@ -71,6 +75,7 @@ export const Read = S.Union([
   verb('endpoint', {}), verb('view', {}), verb('history', { trackId: opt(TrackId) }),
   verb('operation.get', { id: Id }), verb('mailbox.pull', {}), verb('identity', {}),
   verb('retire.preview', track), verb('decision.list', track), verb('approval.list', track),
+  verb('mailbox.review', { batchId: Id }),
 ])
 export type Read = typeof Read.Type
 export const Write = S.Union([
@@ -83,8 +88,12 @@ export const Write = S.Union([
   verb('track.lifetime', { ...track, lifetime: Lifetime, reason: Text }),
   verb('phase.close', { ...track, summary: Text, review: Review, evidence: Text, cleanup: Text }),
   verb('track.retire', { ...track, reason: Text, review: Review, remaining: Remaining }),
-  verb('assignment.dispatch', { ...track, ...host }),
+  verb('assignment.dispatch', { ...launch, expectedGeneration: opt(Nat) }),
   verb('assignment.attach', offer), verb('assignment.handover', { ...offer, takeoverBasis: Text }),
+  verb('assignment.handover', { ...launch, mode: S.Literal('managed'), expectedGeneration: Generation, takeoverBasis: Text }),
+  verb('assignment.resume', { ...track, expectedGeneration: Generation, basis: Text }),
+  verb('assignment.suspend', { ...track, expectedGeneration: Generation }),
+  verb('assignment.cleanup', { ...track, resourceId: Id }),
   verb('assignment.confirm', { echo: Echo, resumeHandle: Text }),
   verb('assignment.revoke', { ...track, expectedGeneration: Generation, reason: Text }),
   verb('report', { ...track, report: Report }),
@@ -96,6 +105,9 @@ export const Write = S.Union([
   verb('approval.grant', { ...track, approval: Approval }), verb('approval.revoke', { ...track, approvalId: Id, origin: Text, reason: Text }),
   verb('tell', { ...track, envelope: Envelope, mode: Delivery }),
   verb('mailbox.ack', { items: S.NonEmptyArray(Id) }),
+  verb('mailbox.begin', { items: S.NonEmptyArray(Id) }),
+  verb('mailbox.outcome', { batchId: Id, status: Admission, reason: opt(Text) }),
+  verb('mailbox.retry', { batchId: Id, basis: Text }),
   verb('notice.emit', { notice: Notice }), verb('notice.ack', { noticeId: Id }),
 ])
 export type Write = typeof Write.Type

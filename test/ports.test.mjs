@@ -28,7 +28,7 @@ function fixture() {
   const operator = '3'.repeat(64)
   const scope = { db, operator, daemonId: 'current', endpoint: '/private/fake', now: 1000,
     id: () => `id-${++seq}`, config: { workspace: 'alpha', nudge: 'on', returns: 'user' },
-    transport: { ...local, letters(id) { reads++; return local.letters(id) } } }
+    companion: local, mailbox: { ...local, letters(id) { reads++; return local.letters(id) } } }
   function write(caller, verb, fields) {
     const input = decode(Call)({ opId: scope.id(), workspace: 'alpha', command: { verb, ...fields } })
     return commit({ ...scope, caller, generation: 1 }, input, '0'.repeat(64)).result

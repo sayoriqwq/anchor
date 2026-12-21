@@ -1,33 +1,45 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, relative, resolve, sep } from 'node:path'
-import ts from 'typescript'
+import ts from '@typescript/typescript6'
 
 // All modules, not just the reachable barrel, obey the same cut. Node builtins are opt-in per layer.
 const matrix = {
   wire: ['wire'], core: ['wire', 'core'], storage: ['wire', 'core', 'storage'],
   client: ['wire', 'client'], daemon: ['daemon', 'core', 'storage', 'wire'],
+  pi: ['pi', 'wire'], managed: ['managed', 'wire'],
 }
 const builtins = {
   wire: [], core: [], storage: ['sqlite', 'fs', 'path'],
   client: ['http', 'path', 'fs', 'crypto', 'util', 'timers/promises', 'url'],
   daemon: ['fs', 'http', 'crypto', 'net', 'path'],
+  pi: ['crypto', 'path', 'fs'], managed: ['crypto', 'path', 'fs'],
 }
 function inspect(root, file, source) {
   const layer = file.split(sep)[0]
   const fail = detail => { throw new Error(`forbidden: ${file} → ${detail}`) }
   if (!Object.hasOwn(matrix, layer)) fail('unclassified module')
-  function edge(target) {
+  function edge(target, typeOnly = false) {
     if (['effect/Effect', 'effect/Schema'].includes(target)) return
+    if (target === 'effect/Semaphore' && layer === 'daemon') return
+    if (target === '@earendil-works/pi-coding-agent' && typeOnly && ['pi', 'managed'].includes(layer)) return
     if (target === 'node:child_process' && /^client\/start\.(ts|js)$/.test(file)) return
     if (target.startsWith('node:') && builtins[layer].includes(target.slice(5))) return
     if (!target.startsWith('.') || !target.endsWith('.js')) fail(target)
     const path = relative(resolve(root), resolve(root, dirname(file), target))
+    if (['pi', 'managed'].includes(layer) && /^client\/(wire|tools|message)\.js$/.test(path)) return
+    if (layer === 'managed' && path === 'core/transport.js' && typeOnly) return
+    if (layer === 'client' && (path === 'client/cli.js' || (path === 'client/start.js' && !/^client\/cli\./.test(file)))) fail(target)
+    if (/^daemon\/main\.(ts|js)$/.test(file) && path === 'managed/pi.js') return
     if (!matrix[layer].includes(path.split(sep)[0])) fail(target)
   }
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
   function visit(node) {
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) edge(node.moduleSpecifier.text)
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier)
+      edge(node.moduleSpecifier.text, ts.isImportDeclaration(node) && node.importClause?.isTypeOnly)
+    if (node.kind === ts.SyntaxKind.ImportKeyword && /^managed\/pi\.(ts|js)$/.test(file) &&
+        ts.isCallExpression(node.parent) && node.parent.arguments.length === 1 &&
+        ts.isStringLiteral(node.parent.arguments[0]) && node.parent.arguments[0].text === '@earendil-works/pi-coding-agent') return
     if (ts.isImportEqualsDeclaration(node) || ts.isImportTypeNode(node) || node.kind === ts.SyntaxKind.ImportKeyword) fail('dynamic module')
     if (ts.isIdentifier(node) && ['require', 'eval', 'Function', 'getBuiltinModule', 'dlopen'].includes(node.text)) fail(node.text)
     if (ts.isIdentifier(node) && ['core', 'wire'].includes(layer) && ['process', 'fetch', 'globalThis'].includes(node.text)) fail(node.text)
@@ -43,8 +55,17 @@ for (const [file, source] of [
   ['client/x.ts', `import './barrel.js'; export * from '../core/model.js'`], ['wire/barrel.ts', `import '../daemon/http.js'`],
   ['core/rule.ts', `const x = import('node:fs')`], ['daemon/x.ts', `import 'node:child_process'`],
   ['client/x.ts', `process.getBuiltinModule('node:sqlite')`], ['client/x.ts', `require('node:sqlite')`],
+  ['pi/x.ts', `import '../client/start.js'`], ['pi/x.ts', `export * from '../storage/sqlite.js'`],
+  ['pi/x.ts', `import '../managed/pi.js'`], ['managed/x.ts', `import '../core/protocol.js'`],
+  ['managed/pi.ts', `import('node:child_process')`], ['managed/x.ts', `import 'node:sqlite'`],
+  ['core/model.ts', `export * from '../managed/pi.js'`], ['daemon/x.ts', `import '../managed/pi.js'`],
+  ['managed/x.ts', `export * from '../core/transport.js'`], ['client/tools.ts', `import './start.js'`],
+  ['client/barrel.ts', `export * from './cli.js'`], ['client/barrel.ts', `export * from './start.js'`],
+  ['pi/x.ts', `import '@earendil-works/pi-coding-agent'`],
 ]) assert.throws(() => inspect('src', file, source), /forbidden/)
-assert.deepEqual(JSON.parse(readFileSync('package.json')).bin, { anchor: 'bin/anchor' })
+const manifest = JSON.parse(readFileSync('package.json'))
+assert.deepEqual(manifest.bin, { anchor: 'bin/anchor' })
+assert.deepEqual(manifest.pi, { extensions: ['./dist/pi/index.js'] })
 assert.equal(readFileSync('bin/anchor', 'utf8').trim(), "#!/usr/bin/env node\nimport '../dist/client/cli.js'")
 const root = process.argv.includes('--built') ? 'dist' : 'src'
 for (const file of readdirSync(root, { recursive: true })) {

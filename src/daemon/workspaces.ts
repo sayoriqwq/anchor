@@ -6,14 +6,16 @@ import type { ServerResponse } from 'node:http'
 import { authority, type Scope } from '../core/authority.js'
 import { Config } from '../core/model.js'
 import { commit, query } from '../core/protocol.js'
-import { companion } from '../core/transport.js'
+import { companion, mailbox, type Managed } from '../core/transport.js'
+import { Fleet, lifecycle } from './fleet.js'
 import { SqliteStore } from '../storage/sqlite.js'
 import { decode, Fault, Id, requireThat as check, type Call } from '../wire/schema.js'
 
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex')
 type Credentials = Pick<Scope, 'caller' | 'generation'>
 type Stream = { response: ServerResponse; credentials: Credentials }
-type Workspace = { db: SqliteStore; config: Config; streams: Set<Stream> }
+type Workspace = { db: SqliteStore; config: Config; streams: Set<Stream>; fleet: Fleet }
+export type Drivers = (root: string, endpoint: string) => Managed
 function rootOf(path: string, init: boolean) {
   check(isAbsolute(path), 'ABSOLUTE_WORKSPACE_REQUIRED')
   let root = realpathSync(path)
@@ -35,10 +37,20 @@ export class Workspaces {
   readonly runtime: string
   readonly operator: string
   readonly endpoint: string
-  constructor(runtime: string, operator: string, endpoint: string) {
+  readonly #drivers: Drivers | undefined
+  constructor(runtime: string, operator: string, endpoint: string, drivers?: Drivers) {
+    this.#drivers = drivers
     this.runtime = runtime
     this.operator = operator
     this.endpoint = endpoint
+  }
+  #register(root: string, config: Config, db: SqliteStore) {
+    const workspace: Workspace = { db, config, streams: new Set(), fleet: new Fleet(db,
+      (auth = { caller: '', generation: undefined }) => this.#scope(workspace, auth),
+      this.#drivers?.(root, this.endpoint), () => this.#hint(workspace)) }
+    workspace.fleet.recover()
+    this.#open.set(root, workspace)
+    return workspace
   }
   #registration(name: string) { return join(this.runtime, `workspace-${digest(decode(Id)(name))}`) }
   #resolve(address: string, init = false) {
@@ -61,9 +73,9 @@ export class Workspaces {
       check(JSON.stringify(cached.config) === JSON.stringify(config), 'CONFIG_CHANGED')
       return { root, dir, workspace: cached }
     }
-    const workspace: Workspace = { db: new SqliteStore(dir, config.workspace, false), config, streams: new Set() }
-    this.#open.set(root, workspace)
-    return { root, dir, workspace }
+    const db = new SqliteStore(dir, config.workspace, false)
+    try { return { root, dir, workspace: this.#register(root, config, db) } }
+    catch (error) { db.close(); throw error }
   }
   #at(address: string) {
     const { workspace } = this.#resolve(address)
@@ -71,7 +83,7 @@ export class Workspaces {
     return workspace
   }
   #scope(w: Workspace, auth: Credentials): Scope {
-    return { ...auth, db: w.db, transport: companion(w.db), config: w.config, operator: this.operator,
+    return { ...auth, db: w.db, companion: companion(w.db), mailbox: mailbox(w.db), config: w.config, operator: this.operator,
       daemonId: this.daemonId, endpoint: this.endpoint, now: Date.now(), id: randomUUID }
   }
   #init(call: Extract<Call, { opId: string }>, caller: string, intent: string) {
@@ -91,7 +103,7 @@ export class Workspaces {
       try {
         db.transaction(() => db.remember(opId, { caller, intent, result }, 'main'))
         writeFileSync(join(dir, 'config.json'), JSON.stringify(config), { mode: 0o600, flag: 'wx', flush: true })
-        this.#open.set(root, { db, config, streams: new Set() })
+        this.#register(root, config, db)
       } catch (e) { db.close(); throw e }
     }
     try {
@@ -99,12 +111,20 @@ export class Workspaces {
     } catch (e) { return { ...result, repair: `Registration: ${String(e)}` } }
     return result
   }
-  call(call: Call, auth: Credentials) {
+  async call(call: Call, auth: Credentials) {
     if (!('opId' in call)) return { state: 'read', result: query(this.#scope(this.#at(call.workspace), auth), call.command) }
     const { command, opId } = call
     const intent = digest(JSON.stringify(command))
     if (command.verb === 'workspace.init') return { state: 'committed', opId, result: this.#init(call, auth.caller, intent) }
     const w = this.#at(call.workspace)
+    const trackId = lifecycle(command)
+    if (trackId) {
+      const result = await w.fleet.run(trackId, call, intent, auth)
+      try {
+        const followUp = w.db.get('followups', opId)
+        return { state: 'committed', opId, result: followUp && result && typeof result === 'object' ? { ...result, followUp } : result }
+      } catch (e) { throw new Fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
+    }
     const scope = this.#scope(w, auth)
     const run = (failure?: string) => w.db.transaction(() => commit(scope, call, intent, failure))
     let outcome
@@ -113,7 +133,25 @@ export class Workspaces {
       if (command.verb !== 'report' || e instanceof Fault) throw e
       outcome = run(String(e))
     }
-    if (outcome.changed) this.#hint(w)
+    if (outcome.changed) {
+      this.#hint(w)
+      // Delivery is a post-commit action. A probe failure cannot turn the durable write into a rejection.
+      try {
+        if (command.verb === 'tell' || command.verb === 'pending.resolve' || command.verb === 'accept') {
+          w.fleet.kick(command.trackId)
+          const result = outcome.result
+          if (command.verb === 'tell' && command.mode === 'steer' && result && typeof result === 'object' &&
+            'item' in result && typeof result.item === 'string') w.fleet.addressSteer(command.trackId, [result.item])
+        }
+        if (command.verb === 'mailbox.retry') {
+          const b = w.db.get('batches', command.batchId)
+          if (b?.station._tag === 'Mate') {
+            w.fleet.kick(b.station.trackId)
+            if (b.mode === 'steer') w.fleet.addressSteer(b.station.trackId, b.items)
+          }
+        }
+      } catch (e) { throw new Fault('COMMIT_UNKNOWN', `Reconcile ${opId}: ${String(e)}`) }
+    }
     return { state: 'committed', opId, result: outcome.result }
   }
   subscribe(address: string, credentials: Credentials, response: ServerResponse) {
@@ -134,9 +172,11 @@ export class Workspaces {
       } catch { response.destroy() }
     }
   }
-  close() {
+  get busy() { return [...this.#open.values()].some(w => w.fleet.busy) }
+  async close() {
     for (const w of this.#open.values()) {
       for (const stream of w.streams) stream.response.destroy()
+      await w.fleet.close()
       w.db.close()
     }
     this.#open.clear()

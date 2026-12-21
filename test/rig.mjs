@@ -23,7 +23,7 @@ export function denied(reply, code) {
   assert.equal(reply.state, 'rejected', JSON.stringify(reply))
   if (code) assert.equal(reply.code, code, JSON.stringify(reply))
 }
-const reads = new Set(['view', 'history', 'operation.get', 'identity', 'endpoint', 'mailbox.pull', 'decision.list', 'approval.list', 'retire.preview'])
+const reads = new Set(['view', 'history', 'operation.get', 'identity', 'endpoint', 'mailbox.pull', 'decision.list', 'approval.list', 'retire.preview', 'mailbox.review'])
 export function rig(t) {
   assert.equal(process.env.HOME, tmpdir(), 'run using pnpm test in an isolated environment')
   assert.equal(Object.keys(process.env).some(k => /^(SY_|HERDR_|ANCHOR_)/.test(k)), false)
