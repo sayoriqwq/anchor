@@ -1,36 +1,66 @@
 // North@3581870 projects/anchor/architecture.md#wire — clients never open the workspace store.
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { request, type IncomingMessage } from 'node:http'
+import { isAbsolute, join } from 'node:path'
+import * as Sse from 'effect/encoding/Sse'
 import { Call, decode, Pull, requireThat as check, Response, version } from '../wire/schema.js'
 
 export type Access = { socketPath: string; secret?: string; generation?: string }
-function open(access: Access, path: string, payload?: string, signal?: AbortSignal): Promise<IncomingMessage> {
+export const digest = (value: string) => createHash('sha256').update(value).digest('hex')
+export function assertPrivateDir(dir: string, code: string, create = false) {
+  if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700, recursive: true })
+  const st = lstatSync(dir)
+  check(st.isDirectory() && st.uid === process.getuid?.() && !(st.mode & 0o077), code)
+  return dir
+}
+export function assertPrivateFile(file: string, code: string) {
+  const st = lstatSync(file)
+  check(st.isFile() && st.uid === process.getuid?.() && !(st.mode & 0o077), code)
+  return st
+}
+export function readSecretFile(file: string, modeCode = 'INSECURE_KEY', formatCode = 'INVALID_KEY') {
+  assertPrivateFile(file, modeCode)
+  const value = readFileSync(file, 'utf8').trim()
+  check(/^[0-9a-f]{64}$/.test(value), formatCode)
+  return value
+}
+export function socketPathFor(runtime: string | undefined) {
+  check(runtime && isAbsolute(runtime), 'PRIVATE_RUNTIME_REQUIRED')
+  const socketPath = join(runtime, 'control.sock')
+  check(Buffer.byteLength(socketPath) < 103, 'SOCKET_PATH_TOO_LONG')
+  return socketPath
+}
+function open(access: Access, path: string, payload?: string, signal?: AbortSignal, timeoutMs?: number): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     const req = request({ socketPath: access.socketPath, path, signal, method: payload ? 'POST' : 'GET', agent: false,
       headers: { ...(payload && { 'content-type': 'application/json' }),
         ...(access.secret && { authorization: `Bearer ${access.secret}` }),
         ...(access.generation && { 'x-anchor-generation': access.generation }) } }, resolve)
-    req.setTimeout(5000, () => req.destroy(new Error('Endpoint timeout')))
+    if (timeoutMs) req.setTimeout(timeoutMs, () => req.destroy(new Error('Endpoint timeout')))
     req.on('error', reject)
     req.end(payload)
   })
 }
-const parse = decode(Response)
+const parseResponse = decode(Response)
+const parseCall = decode(Call)
+const parsePull = decode(Pull)
 async function response(res: IncomingMessage) {
   const chunks: Buffer[] = []
   for await (const chunk of res) chunks.push(chunk)
-  return parse(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+  return parseResponse(JSON.parse(Buffer.concat(chunks).toString('utf8')))
 }
-export async function status(socketPath: string) {
-  const result = await response(await open({ socketPath }, `/v${version}/status`))
+export async function status(socketPath: string, signal?: AbortSignal) {
+  const result = await response(await open({ socketPath }, `/v${version}/status`, undefined, signal, 5000))
   check(result.state === 'read' && result.result && typeof result.result === 'object' && 'wire' in result.result &&
     result.result.wire === version, 'WIRE_VERSION')
   return result
 }
-export async function call(access: Access, input: unknown): Promise<Response> {
-  const body = decode(Call)(input)
+export async function call(access: Access, input: unknown, signal?: AbortSignal): Promise<Response> {
+  const body = parseCall(input)
   try {
-    const result = await response(await open(access, `/v${version}/call`, JSON.stringify(body)))
-    if (body.command.verb === 'mailbox.pull' && result.state === 'read') decode(Pull)(result.result)
+    const result = await response(await open(access, `/v${version}/call`, JSON.stringify(body), signal, 5000))
+    if (body.command.verb === 'mailbox.pull' && result.state === 'read') parsePull(result.result)
     if (result.state === 'unknown' && 'opId' in body) return { ...result, opId: body.opId }
     return result
   } catch (error) {
@@ -41,16 +71,19 @@ export async function call(access: Access, input: unknown): Promise<Response> {
 export async function watch(access: Access, workspace: string, update: (value: Response) => void | Promise<void>, signal?: AbortSignal) {
   const res = await open(access, `/v${version}/changes?workspace=${encodeURIComponent(workspace)}`, undefined, signal)
   if (res.statusCode !== 200) { await update(await response(res)); return }
-  res.setTimeout(0)
   // The event body is not a cursor. Subscribe first, then refresh once on ready and once per dirty batch.
   res.setEncoding('utf8')
-  let buffer = ''
+  let dirty = false
+  // @effect-diagnostics-next-line unstableApiUsage:off
+  const parser = Sse.makeParser(event => {
+    if (event._tag === 'Event' && (event.event === 'ready' || event.event === 'change')) dirty = true
+  }, { maxEventSize: 64 * 1024 })
   for await (const part of res) {
-    buffer += part
-    const end = buffer.lastIndexOf('\n\n')
-    if (end < 0) continue
-    buffer = buffer.slice(end + 2)
-    const snapshot = await call(access, { workspace, command: { verb: 'view' } })
+    const err = parser.feed(part)
+    if (err) throw err
+    if (!dirty) continue
+    dirty = false
+    const snapshot = await call(access, { workspace, command: { verb: 'view' } }, signal)
     await update(snapshot)
     if (snapshot.state !== 'read') break
   }

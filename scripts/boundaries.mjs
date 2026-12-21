@@ -15,13 +15,25 @@ const builtins = {
   daemon: ['fs', 'http', 'crypto', 'net', 'path'],
   pi: ['crypto', 'path', 'fs'], managed: ['crypto', 'path', 'fs'],
 }
+const effectByLayer = {
+  wire: ['effect/Schema', 'effect/Data'],
+  core: ['effect/Schema', 'effect/Data'],
+  storage: ['effect/Schema', 'effect/Data'],
+  client: ['effect/Effect', 'effect/Schema', 'effect/Data', 'effect/Scope', 'effect/Fiber', 'effect/FiberHandle',
+    'effect/Schedule', 'effect/Exit', 'effect/Option', 'effect/encoding/Sse'],
+  daemon: ['effect/Effect', 'effect/Schema', 'effect/Data', 'effect/Scope', 'effect/Semaphore', 'effect/RcMap',
+    'effect/Fiber', 'effect/FiberHandle', 'effect/FiberMap', 'effect/PubSub', 'effect/Schedule', 'effect/Stream',
+    'effect/Exit', 'effect/Option', 'effect/encoding/Sse'],
+  pi: ['effect/Effect', 'effect/Schema', 'effect/Data', 'effect/Scope', 'effect/Fiber', 'effect/FiberHandle',
+    'effect/Schedule', 'effect/Exit', 'effect/Option'],
+  managed: ['effect/Effect', 'effect/Schema', 'effect/Data', 'effect/Scope', 'effect/Option'],
+}
 function inspect(root, file, source) {
   const layer = file.split(sep)[0]
   const fail = detail => { throw new Error(`forbidden: ${file} → ${detail}`) }
   if (!Object.hasOwn(matrix, layer)) fail('unclassified module')
   function edge(target, typeOnly = false) {
-    if (['effect/Effect', 'effect/Schema'].includes(target)) return
-    if (target === 'effect/Semaphore' && layer === 'daemon') return
+    if (effectByLayer[layer].includes(target)) return
     if (target === '@earendil-works/pi-coding-agent' && typeOnly && ['pi', 'managed'].includes(layer)) return
     if (target === 'node:child_process' && /^client\/start\.(ts|js)$/.test(file)) return
     if (target.startsWith('node:') && builtins[layer].includes(target.slice(5))) return

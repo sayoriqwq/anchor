@@ -1,25 +1,19 @@
 // North@3581870 architecture#transport. Explicit, headless Pi SDK, never a terminal or a shell.
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import * as S from 'effect/Schema'
 import type { SessionManager } from '@earendil-works/pi-coding-agent'
 import type { Managed, Observation, Profile } from '../core/transport.js'
 import { decode, Id, requireThat as check, Text } from '../wire/schema.js'
-import { mateInstructions, message } from '../client/message.js'
+import { awaitAdmission, deliveryBatchId, mateInstructions, message } from '../client/message.js'
 import { tools } from '../client/tools.js'
+import { assertPrivateDir, assertPrivateFile, digest } from '../client/wire.js'
 
 const thinking = S.Literals(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const settings = S.Struct({ mate: S.optionalKey(Id), presets: S.NonEmptyArray(S.Struct({
   name: Id, host: S.Literal('pi'), model: Text, thinking: S.optionalKey(thinking),
 })) })
-const digest = (value: string) => createHash('sha256').update(value).digest('hex')
-function privateDir(dir: string) {
-  if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 })
-  const stat = lstatSync(dir)
-  check(stat.isDirectory() && stat.uid === process.getuid?.() && !(stat.mode & 0o077), 'UNSAFE_SESSION_DIRECTORY')
-  return dir
-}
 function reopen(manager: typeof SessionManager, dir: string, cwd: string, handle: string) {
   check(basename(handle) === handle && handle.endsWith('.jsonl'), 'BAD_RESUME_HANDLE')
   const file = join(dir, handle)
@@ -36,12 +30,11 @@ function reopen(manager: typeof SessionManager, dir: string, cwd: string, handle
 export function configured(runtime: string) {
   const file = join(runtime, 'managed.json')
   if (!existsSync(file)) return undefined
-  const st = lstatSync(file)
-  check(st.isFile() && st.uid === process.getuid?.() && !(st.mode & 0o077), 'UNSAFE_MANAGED_CONFIG')
+  assertPrivateFile(file, 'UNSAFE_MANAGED_CONFIG')
   const config = decode(settings)(JSON.parse(readFileSync(file, 'utf8')))
   const presets = new Map(config.presets.map(p => [p.name, p]))
   check(presets.size === config.presets.length && (!config.mate || presets.has(config.mate)), 'BAD_PRESET')
-  const agentDir = privateDir(join(runtime, 'pi'))
+  const agentDir = assertPrivateDir(join(runtime, 'pi'), 'UNSAFE_SESSION_DIRECTORY', true)
   function resolve(request: Partial<Profile>): Profile {
     const preset = request.preset ?? config.mate
     const p = preset && presets.get(preset)
@@ -64,7 +57,8 @@ export function configured(runtime: string) {
       const level = profile.thinking ? decode(thinking)(profile.thinking) : undefined
       const secret = randomBytes(32).toString('hex')
       const credential = { socketPath, secret, generation: String(generation) }
-      const dir = privateDir(join(privateDir(join(cwd, '.anchor', 'sessions')), digest(trackId)))
+      const sessionsDir = assertPrivateDir(join(cwd, '.anchor', 'sessions'), 'UNSAFE_SESSION_DIRECTORY', true)
+      const dir = assertPrivateDir(join(sessionsDir, digest(trackId)), 'UNSAFE_SESSION_DIRECTORY', true)
       const manager = intent.kind === 'resume' ? reopen(SessionManager, dir, cwd, intent.resumeHandle) : SessionManager.create(cwd, dir)
       const path = manager.getSessionFile()
       check(path, 'NO_SESSION_REFERENCE')
@@ -98,27 +92,30 @@ export function configured(runtime: string) {
           async deliver(packet) {
             const state = observe()
             if (packet.mode === 'steer') {
-              if (state.state !== 'busy' || state.turn !== packet.turn) return { status: 'rejected', reason: 'Turn changed' }
-              await session.sendCustomMessage(message(packet.batchId, packet.items), { deliverAs: 'steer', triggerTurn: true })
-            } else {
-              if (state.state !== 'idle') return { status: 'rejected', reason: 'Session not idle' }
-              running = true
-              // The SDK promise spans the entire run. Observe this exact native message instead; never wait for a model.
-              const receipt = Promise.withResolvers<'accepted' | 'unknown'>()
-              const timer = setTimeout(() => receipt.resolve('unknown'), 2500)
-              const unsubscribe = session.subscribe(event => {
-                if (event.type !== 'message_end' || event.message.role !== 'custom' || event.message.customType !== 'anchor.delivery') return
-                const data = event.message.details
-                if (data && typeof data === 'object' && 'batchId' in data && data.batchId === packet.batchId) receipt.resolve('accepted')
-              })
-              try {
-                void session.sendCustomMessage(message(packet.batchId, packet.items), { deliverAs: 'followUp', triggerTurn: true })
-                  .catch(e => { receipt.reject(e); changed({ failure: String(e) }) })
-                  .finally(() => { running = false; changed() })
-                if (await receipt.promise === 'unknown') return { status: 'unknown', reason: 'No matching Pi message event' }
-              } finally { clearTimeout(timer); unsubscribe() }
+              // Check session.isStreaming synchronously right before sendCustomMessage so Pi never enters _startRun().
+              if (state.state !== 'busy' || state.turn !== packet.turn || !session.isStreaming)
+                return { status: 'rejected', reason: 'Turn changed' }
+              await session.sendCustomMessage(message(packet.batchId, packet.items), { deliverAs: 'steer' })
+              return { status: 'accepted' }
             }
-            return { status: 'accepted' }
+            if (state.state !== 'idle') return { status: 'rejected', reason: 'Session not idle' }
+            running = true
+            // The SDK promise spans the entire run. Observe this exact native message instead; never wait for a model.
+            const status = await awaitAdmission(
+              onBatch => session.subscribe(event => {
+                if (event.type !== 'message_end') return
+                const id = deliveryBatchId(event.message)
+                if (id) onBatch(id)
+              }),
+              fail => {
+                void session.sendCustomMessage(message(packet.batchId, packet.items), { deliverAs: 'followUp', triggerTurn: true })
+                  .catch(e => { fail(e); changed({ failure: String(e) }) })
+                  .finally(() => { running = false; changed() })
+              },
+              packet.batchId,
+              2500,
+            )
+            return status === 'accepted' ? { status: 'accepted' } : { status: 'unknown', reason: 'No matching Pi message event' }
           },
           async release() {
             if (released) return

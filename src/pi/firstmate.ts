@@ -1,9 +1,9 @@
 // North@3581870 architecture#client, wake#nudge. No session identity or receipt is inferred from SSE.
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import * as S from 'effect/Schema'
 import { decode, Fault, Generation, Id, Pull, requireThat as check, type Item, type Response } from '../wire/schema.js'
 import { invoke, type Connection } from '../client/tools.js'
-import { watch } from '../client/wire.js'
+import { digest, watch } from '../client/wire.js'
 
 const lease = decode(S.Struct({ role: S.Literals(['firstmate', 'observer']), generation: Generation }))
 const nudge = decode(S.Struct({ batch: S.NullOr(S.Struct({ level: S.Literals(['request', 'done']), keys: S.Array(Id) })),
@@ -20,7 +20,7 @@ function value(result: Response) {
 }
 export async function connect(operator: Connection, session: string, surface: Surface, takeover?: number) {
   const secret = randomBytes(32).toString('hex')
-  const claim = createHash('sha256').update(secret).digest('hex')
+  const claim = digest(secret)
   const opId = randomUUID()
   let reply = await invoke(operator, 'lease.acquire', { claim, session, host: 'pi', holder: randomUUID(), opId,
     ...(takeover !== undefined && { takeover }) }, true)

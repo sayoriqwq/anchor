@@ -1,6 +1,6 @@
 // North@3581870 projects/anchor/architecture.md#daemon — locks outlive the listener and all workspace handles.
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import * as Effect from 'effect/Effect'
@@ -8,25 +8,18 @@ import { exclusive } from '../storage/sqlite.js'
 import { configured } from '../managed/pi.js'
 import { requireThat as check } from '../wire/schema.js'
 import { http } from './http.js'
-import { digest, Workspaces } from './workspaces.js'
+import { assertPrivateDir, digest, readSecretFile, Workspaces } from './workspaces.js'
 
 process.umask(0o077)
 function privateRoot() {
   const path = process.env.ANCHOR_RUNTIME
   check(path && isAbsolute(path), 'PRIVATE_RUNTIME_REQUIRED')
-  if (!existsSync(path)) mkdirSync(path, { mode: 0o700, recursive: true })
-  const st = lstatSync(path)
-  check(st.isDirectory() && st.uid === process.getuid?.() && !(st.mode & 0o077), 'UNSAFE_RUNTIME')
-  return realpathSync(path)
+  return realpathSync(assertPrivateDir(path, 'UNSAFE_RUNTIME', true))
 }
 function operator(root: string) {
   const file = join(root, 'operator.key')
   if (!existsSync(file)) writeFileSync(file, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' })
-  const st = lstatSync(file)
-  check(st.isFile() && !(st.mode & 0o077) && st.uid === process.getuid?.(), 'INSECURE_OPERATOR_KEY')
-  const secret = readFileSync(file, 'utf8').trim()
-  check(/^[0-9a-f]{64}$/.test(secret), 'INVALID_OPERATOR_KEY')
-  return digest(secret)
+  return digest(readSecretFile(file, 'INSECURE_OPERATOR_KEY', 'INVALID_OPERATOR_KEY'))
 }
 function identity(file: string) {
   const st = lstatSync(file, { bigint: true })
@@ -57,24 +50,29 @@ const program = Effect.scoped(Effect.gen(function* () {
   const workspaces = yield* Effect.acquireRelease(
     Effect.sync(() => new Workspaces(root, operator(root), endpoint, driver)), ws => Effect.promise(() => ws.close()))
   const server = http(workspaces)
-  yield* Effect.acquireRelease(Effect.promise(() => new Promise<void>((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(endpoint, () => { server.off('error', reject); resolve() })
-  })), () => Effect.promise(() => new Promise<void>(resolve => {
+  yield* Effect.acquireRelease(Effect.callback<void, Error>(resume => {
+    const onError = (err: Error) => resume(Effect.fail(err))
+    server.once('error', onError)
+    server.listen(endpoint, () => { server.off('error', onError); resume(Effect.void) })
+  }), () => Effect.promise(() => new Promise<void>(resolve => {
     server.close(() => resolve())
     server.closeAllConnections()
   })))
   chmodSync(endpoint, 0o600)
   writeFileSync(marker, identity(endpoint), { mode: 0o600, flush: true })
-  yield* Effect.promise(() => new Promise<void>(resolve => {
+  yield* Effect.callback<void>(resume => {
     function stop() {
       if (workspaces.busy) { console.error('Managed host busy; request shutdown again when idle'); return }
       process.off('SIGTERM', stop)
       process.off('SIGINT', stop)
-      resolve()
+      resume(Effect.void)
     }
     process.on('SIGTERM', stop)
     process.on('SIGINT', stop)
-  }))
+    return Effect.sync(() => {
+      process.off('SIGTERM', stop)
+      process.off('SIGINT', stop)
+    })
+  })
 }))
 Effect.runPromise(program).catch(error => { console.error(String(error)); process.exitCode = 1 })

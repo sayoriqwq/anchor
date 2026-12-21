@@ -3,13 +3,13 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { status } from './wire.js'
+import { socketPathFor, status } from './wire.js'
 
 function absent(error: unknown) {
   return error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ECONNREFUSED')
 }
 export async function start(runtime: string) {
-  const endpoint = join(runtime, 'control.sock')
+  const endpoint = socketPathFor(runtime)
   try { return await status(endpoint) } catch (e) { if (!absent(e)) throw e }
   const child = spawn(process.execPath, [fileURLToPath(new URL('../daemon/main.js', import.meta.url))], {
     cwd: '/', detached: true, stdio: ['ignore', 'ignore', 'pipe'],

@@ -1,12 +1,18 @@
 // North@3581870 projects/anchor/architecture.md#wire — no event submission or ambient identity.
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import * as Effect from 'effect/Effect'
+import * as Fiber from 'effect/Fiber'
+import * as PubSub from 'effect/PubSub'
 import * as S from 'effect/Schema'
+import * as Sse from 'effect/encoding/Sse'
 import { anonymous } from '../core/protocol.js'
 import { Call, decode, Fault, requireThat as check, version } from '../wire/schema.js'
 import { digest, type Workspaces } from './workspaces.js'
 
 const parse = decode(Call)
+// @effect-diagnostics-next-line unstableApiUsage:off
+const changeFrame = Sse.encoder.write({ _tag: 'Event', event: 'change', id: undefined, data: '{}' })
+
 function credentials(req: IncomingMessage) {
   const auth = req.headers.authorization
   const gen = req.headers['x-anchor-generation']
@@ -19,8 +25,16 @@ function send(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
   res.end(JSON.stringify(value))
 }
+function fail(res: ServerResponse, error: unknown) {
+  if (res.headersSent) return res.destroy()
+  if (S.isSchemaError(error) || error instanceof SyntaxError)
+    return send(res, 400, { state: 'rejected', code: 'INVALID_SCHEMA', reason: 'Invalid JSON or command fields' })
+  const fault = error instanceof Fault ? error : new Fault('STORAGE', String(error))
+  const unknown = fault.code === 'COMMIT_UNKNOWN'
+  return send(res, unknown ? 500 : 409, { state: unknown ? 'unknown' : 'rejected', code: fault.code, reason: fault.message })
+}
 async function body(req: IncomingMessage) {
-  check(req.headers['content-type']?.split(';')[0] === 'application/json', 'JSON_REQUIRED')
+  check(req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() === 'application/json', 'JSON_REQUIRED')
   const chunks: Buffer[] = []
   let size = 0
   for await (const part of req) {
@@ -30,6 +44,30 @@ async function body(req: IncomingMessage) {
   }
   return parse(JSON.parse(Buffer.concat(chunks).toString('utf8')))
 }
+function streamChanges(workspaces: Workspaces, workspace: string, req: IncomingMessage, res: ServerResponse) {
+  const sub = workspaces.subscribe(workspace, credentials(req))
+  // @effect-diagnostics-next-line unstableApiUsage:off
+  const readyFrame = Sse.encoder.write({ _tag: 'Event', event: 'ready', id: undefined,
+    data: JSON.stringify({ daemonId: sub.daemonId }) })
+  const fiber = Effect.runFork(Effect.scoped(Effect.gen(function* () {
+    const queue = yield* PubSub.subscribe(sub.changes)
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
+    if (!res.write(readyFrame)) return
+    while (true) {
+      yield* PubSub.take(queue)
+      if (!sub.authorized() || !res.write(changeFrame)) return
+    }
+  })).pipe(Effect.ensuring(Effect.sync(() => {
+    sub.release()
+    if (!res.destroyed) res.destroy()
+  }))))
+  const close = () => {
+    sub.release()
+    Effect.runFork(Fiber.interrupt(fiber))
+  }
+  res.once('error', () => { res.destroy(); close() })
+  res.once('close', close)
+}
 export function http(workspaces: Workspaces) {
   async function dispatch(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', 'http://localhost')
@@ -38,7 +76,8 @@ export function http(workspaces: Workspaces) {
       return send(res, 200, { state: 'read', result: { wire: version, daemonId: workspaces.daemonId, pid: process.pid } })
     }
     if (req.method === 'GET' && url.pathname === '/v1/changes') {
-      return workspaces.subscribe(url.searchParams.get('workspace') ?? '', credentials(req), res)
+      streamChanges(workspaces, url.searchParams.get('workspace') ?? '', req, res)
+      return
     }
     check(req.method === 'POST' && url.pathname === '/v1/call', 'NO_ROUTE')
     const call = await body(req)
@@ -46,18 +85,6 @@ export function http(workspaces: Workspaces) {
     return send(res, 200, await workspaces.call(call, auth))
   }
   return createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
-    const request = Effect.tryPromise({ try: () => dispatch(req, res),
-      catch: cause => ({ _tag: 'RequestFailure' as const, cause }) })
-    void Effect.runPromise(Effect.match(request, {
-      onSuccess: () => undefined,
-      onFailure: ({ cause: error }) => {
-        if (res.headersSent) return res.destroy()
-        if (S.isSchemaError(error) || error instanceof SyntaxError)
-          return send(res, 400, { state: 'rejected', code: 'INVALID_SCHEMA', reason: 'Invalid JSON or command fields' })
-        const fault = error instanceof Fault ? error : new Fault('STORAGE', String(error))
-        const unknown = fault.code === 'COMMIT_UNKNOWN'
-        return send(res, unknown ? 500 : 409, { state: unknown ? 'unknown' : 'rejected', code: fault.code, reason: fault.message })
-      },
-    }))
+    void dispatch(req, res).catch(error => fail(res, error))
   })
 }

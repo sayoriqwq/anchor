@@ -2,7 +2,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
-import type { ServerResponse } from 'node:http'
+import * as Effect from 'effect/Effect'
+import * as PubSub from 'effect/PubSub'
 import { authority, type Scope } from '../core/authority.js'
 import { Config } from '../core/model.js'
 import { commit, query } from '../core/protocol.js'
@@ -12,9 +13,27 @@ import { SqliteStore } from '../storage/sqlite.js'
 import { decode, Fault, Id, requireThat as check, type Call } from '../wire/schema.js'
 
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex')
-type Credentials = Pick<Scope, 'caller' | 'generation'>
-type Stream = { response: ServerResponse; credentials: Credentials }
-type Workspace = { db: SqliteStore; config: Config; streams: Set<Stream>; fleet: Fleet }
+export function assertPrivateDir(dir: string, code: string, create = false) {
+  if (create && !existsSync(dir)) mkdirSync(dir, { mode: 0o700, recursive: true })
+  const st = lstatSync(dir)
+  check(st.isDirectory() && st.uid === process.getuid?.() && !(st.mode & 0o077), code)
+  return dir
+}
+export function readSecretFile(file: string, modeCode: string, formatCode: string) {
+  const st = lstatSync(file)
+  check(st.isFile() && st.uid === process.getuid?.() && !(st.mode & 0o077), modeCode)
+  const secret = readFileSync(file, 'utf8').trim()
+  check(/^[0-9a-f]{64}$/.test(secret), formatCode)
+  return secret
+}
+export type Credentials = Pick<Scope, 'caller' | 'generation'>
+export interface Subscription {
+  readonly daemonId: string
+  readonly changes: PubSub.PubSub<void>
+  authorized(): boolean
+  release(): void
+}
+type Workspace = { db: SqliteStore; config: Config; changes: PubSub.PubSub<void>; subscribers: number; fleet: Fleet }
 export type Drivers = (root: string, endpoint: string) => Managed
 function rootOf(path: string, init: boolean) {
   check(isAbsolute(path), 'ABSOLUTE_WORKSPACE_REQUIRED')
@@ -26,10 +45,6 @@ function rootOf(path: string, init: boolean) {
     root = dirname(root)
   }
   return root
-}
-function validDir(dir: string) {
-  const st = lstatSync(dir)
-  check(st.isDirectory() && st.uid === process.getuid?.() && (st.mode & 0o077) === 0, 'UNSAFE_DIRECTORY')
 }
 export class Workspaces {
   readonly #open = new Map<string, Workspace>()
@@ -45,7 +60,8 @@ export class Workspaces {
     this.endpoint = endpoint
   }
   #register(root: string, config: Config, db: SqliteStore) {
-    const workspace: Workspace = { db, config, streams: new Set(), fleet: new Fleet(db,
+    const changes = Effect.runSync(PubSub.sliding<void>(1))
+    const workspace: Workspace = { db, config, changes, subscribers: 0, fleet: new Fleet(db,
       (auth = { caller: '', generation: undefined }) => this.#scope(workspace, auth),
       this.#drivers?.(root, this.endpoint), () => this.#hint(workspace)) }
     workspace.fleet.recover()
@@ -60,7 +76,7 @@ export class Workspaces {
     const root = rootOf(path, init)
     const dir = join(root, '.anchor')
     if (init && !existsSync(dir)) return { root, dir }
-    validDir(dir)
+    assertPrivateDir(dir, 'UNSAFE_DIRECTORY')
     const file = join(dir, 'config.json')
     check(existsSync(file) && lstatSync(file).isFile(), 'NOT_INITIALIZED')
     const raw = readFileSync(file, 'utf8')
@@ -154,31 +170,38 @@ export class Workspaces {
     }
     return { state: 'committed', opId, result: outcome.result }
   }
-  subscribe(address: string, credentials: Credentials, response: ServerResponse) {
+  subscribe(address: string, credentials: Credentials): Subscription {
     const w = this.#at(address)
-    authority(this.#scope(w, credentials))
-    check(w.streams.size < 64, 'TOO_MANY_STREAMS')
-    response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
-    const stream = { credentials, response }
-    w.streams.add(stream)
-    response.on('close', () => w.streams.delete(stream))
-    response.write(`event: ready\ndata: ${JSON.stringify({ daemonId: this.daemonId })}\n\n`)
+    const checkAuth = () => { authority(this.#scope(w, credentials)) }
+    checkAuth()
+    check(w.subscribers < 64, 'TOO_MANY_STREAMS')
+    w.subscribers++
+    let released = false
+    return {
+      daemonId: this.daemonId,
+      changes: w.changes,
+      authorized() {
+        try { checkAuth(); return true } catch { return false }
+      },
+      release() {
+        if (released) return
+        released = true
+        w.subscribers = Math.max(0, w.subscribers - 1)
+      },
+    }
   }
   #hint(w: Workspace) {
-    for (const { credentials, response } of w.streams) {
-      try {
-        authority(this.#scope(w, credentials))
-        if (!response.write('event: change\ndata: {}\n\n')) response.destroy()
-      } catch { response.destroy() }
-    }
+    Effect.runSync(PubSub.publish(w.changes, undefined))
   }
   get busy() { return [...this.#open.values()].some(w => w.fleet.busy) }
   async close() {
-    for (const w of this.#open.values()) {
-      for (const stream of w.streams) stream.response.destroy()
-      await w.fleet.close()
-      w.db.close()
-    }
+    const open = [...this.#open.values()]
     this.#open.clear()
+    for (const w of open) {
+      Effect.runSync(PubSub.shutdown(w.changes))
+      try { await w.fleet.close() }
+      catch (e) { console.error(String(e)) }
+      finally { w.db.close() }
+    }
   }
 }
