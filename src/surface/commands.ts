@@ -297,6 +297,7 @@ export function buildFlagCommand(
     case 'session.get': case 'session.set':
       if (!b && !v.track) return undefined
       return { verb, fields: { trackId: b ?? v.track, ...(a === 'set' && { conversation: req(v.conversation, '--conversation') }) } }
+    case 'workspace.get': return { verb, fields: {} }
     case 'workspace.set':
       if (!v.returns && !v.nudge) return undefined
       return { verb, fields: { ...(v.returns && { returns: v.returns }), ...(v.nudge && { nudge: v.nudge }) } }

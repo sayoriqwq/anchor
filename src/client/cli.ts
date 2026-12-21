@@ -14,7 +14,7 @@ import {
 } from '../surface/config.js'
 import { createHerdrSurface } from '../surface/herdr.js'
 import { openStation } from '../surface/launch.js'
-import { runStandaloneOverlay } from '../surface/overlay.js'
+import { navigateStation, runStandaloneOverlay } from '../surface/overlay.js'
 
 const isRead = S.is(Read)
 const isBlocked = S.is(S.Struct({ status: S.Literal('blocked') }))
@@ -43,20 +43,49 @@ function print(response: Response, opts: { pretty?: boolean; verb?: string; rawJ
 }
 function helpText(path: readonly string[] = []) {
   const hints: Record<string, string> = {
+    init: '[ROOT] [--name NAME] [--nudge on|urgent-only|off] [--returns user|firstmate] [--no-herdr|--herdr-session NAME]',
+    view: '[--pretty|--tui]', watch: '[--pretty]', history: '[trackId]',
+    'operation get': '<operationId>', 'retire preview': '<trackId>',
+    'track status': '<trackId> active|parked|done [--reason TEXT]',
+    'track lifetime': '<trackId> one_shot|standing [--reason TEXT]',
+    'track retire': '<trackId> --reason TEXT [--review REVIEW] [--transfer-to STATION --transfer-where LOCATION]',
+    'decision list': '<trackId>', 'decision record': '<trackId> --id ID -m TEXT --basis TEXT --origin TEXT [--weight heavy|light] [--inferred] [--supersedes ID]',
+    'approval list': '<trackId>', 'approval revoke': '<trackId> <approvalId> --origin TEXT --reason TEXT',
+    'approval grant': '<trackId> --id ID --action TEXT --work TEXT --conditions TEXT --validity TEXT --quote TEXT --origin TEXT [--only-gen N]',
+    'drift list': '[trackId]', 'drift status': '<trackId> <driftId> open|verified|recurred|retired --evidence TEXT [--note TEXT]',
+    'drift record': '<trackId> --id ID --expected TEXT --actual TEXT --evidence TEXT [--epistemic Fact|Inference] [--layer LAYER] [--product PRODUCT]',
+    'notice emit': '--id ID --kind KIND --summary TEXT --evidence TEXT [--track ID] [--workspace-id ID]',
+    'notice ack': '<noticeId>', 'config preset set': '<name> --model MODEL [--host pi|agy] [--mode interactive|headless] [--thinking LEVEL|--effort LEVEL] [--tools PROFILE] [--pi-agent-dir DIR]',
+    'config preset rm': '<name>', 'config surface set': '--terminal none|herdr [--herdr-session NAME]',
+    'config role set': 'firstmate|mate PRESET', 'config network': 'on|off', daemon: 'start|status|stop',
     report: '<trackId> -m TEXT --evidence TEXT [--waiting-for TEXT] [--next TEXT] [--coverage JSON-array]',
     return: '<trackId> --report EVENT -m TEXT [--target user|firstmate]',
     'mailbox pull': '(read only, no implicit ACK)', 'mailbox ack': '<itemId...> (all IDs after reading the full batch)',
     'mailbox review': '<batchId>', 'mailbox retry': '<batchId> --basis TEXT',
     'session set': '<trackId> --conversation ID (current AGY Mate only)', 'session get': '<trackId>',
     'workspace set': '[--nudge on|urgent-only|off] [--returns user|firstmate] (operator only)',
+    'workspace get': '(current workspace preferences)',
+    'track open': '<trackId> --title TEXT [--status active|parked] [--lifetime one_shot|standing]',
+    'phase close': '<trackId> --summary TEXT --evidence TEXT [--cleanup TEXT] [--review REVIEW]',
+    tell: '<trackId> --text TEXT [--mode queue|steer] [--form Fact|Inference|Proposal] [--quote TEXT --quote-origin TEXT]',
+    accept: '<trackId> <returnId> --outcome accepted|rejected --reason TEXT --user-basis TEXT --origin TEXT',
+    attach: '<trackId> --host HOST --model MODEL [--key-file FILE] [--expected-gen N]',
+    confirm: '--echo JSON --handle SESSION (from the invited session only)',
+    suspend: '<trackId> [--expected-gen N]', revoke: '<trackId> --reason TEXT [--expected-gen N]',
+    cleanup: '<trackId> <resourceId>',
+    open: '[ROOT|@name] [--track ID] [-n] [--preset P] [--thinking LEVEL|--effort LEVEL] [--dry-run]',
     'pending open': '<trackId> --kind blocked|decision --target user|firstmate -m TEXT [--evidence TEXT]',
     'pending resolve': '<trackId> <pendingId> --resolution TEXT',
-    dispatch: '<trackId> [--preset P] [--interactive|--headless] [--expected-gen N] [--dry-run]',
+    dispatch: '<trackId> [--preset P] [--thinking LEVEL|--effort LEVEL] [--interactive|--headless] [--expected-gen N] [--dry-run]',
     resume: '<trackId> --expected-gen N --basis TEXT [--conversation ID]',
-    handover: '<trackId> --expected-gen N --basis TEXT [--preset P|--host NAME --model MODEL --claim HASH]',
+    handover: '<trackId> --expected-gen N --basis TEXT [--preset P|--host NAME --model MODEL --claim HASH] [--thinking LEVEL|--effort LEVEL]',
   }
   const key = path.join(' ').replace(/^assignment /, '')
-  if (key) return `Usage: anchor ${path.join(' ')} ${hints[key] ?? '[options]'} [-w ROOT] [--json] [--op ID]`
+  if (key) {
+    const children = Object.keys(hints).filter(k => k.startsWith(`${key} `)).map(k => k.slice(key.length + 1))
+    const read = Read.members.some(m => m.fields.verb.literal === key.replaceAll(' ', '.'))
+    return `Usage: anchor ${path.join(' ')} ${hints[key] ?? (children.join('|') || '[options]')} [-w ROOT] [--json]${read ? '' : ' [--op ID]'}`
+  }
   return [
     'Anchor — Local human-attention & responsibility control plane',
     '',
@@ -71,6 +100,7 @@ function helpText(path: readonly string[] = []) {
     '  anchor mailbox pull|ack|review|retry ...           anchor notice emit|ack ...',
     '  anchor history [trackId]                           anchor daemon start|status|stop',
     '  anchor config show|preset|role|surface|network|workspace',
+    '  anchor workspace get|set [--nudge on|urgent-only|off] [--returns user|firstmate]',
     '  anchor doctor [--json]                             anchor key',
     '',
     'Machine/Wire mode (backward compatible):',
@@ -154,7 +184,7 @@ async function handleDoctor(jsonMode: boolean) {
     node: process.version,
     runtime: { dir: runtime, explicit, exists: existsSync(runtime), socketExists: existsSync(socketPath) },
     config: { file: configFile(), exists: existsSync(configFile()), presets: Object.keys(cfg.presets), roles: cfg.roles,
-      allowModelNetwork: cfg.allowModelNetwork ?? false, surface: cfg.surface },
+      allowModelNetwork: cfg.allowModelNetwork ?? false, interactivePolicy: cfg.allowModelNetwork === false ? 'disabled' : 'configured-host', surface: cfg.surface },
     daemon,
     herdr,
     workspace: { discovered: cwdWorkspace ?? null, registered: Object.keys(cfg.workspaces).length },
@@ -175,7 +205,6 @@ async function handleInit(args: readonly string[], v: CliValues) {
   const dir = resolve(args[0] ?? process.cwd())
   const name = v.name ?? (basename(dir).replace(/[^a-zA-Z0-9_.:-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'workspace')
   const { runtime, socketPath, explicit } = resolveRuntimeSocket()
-  if (!explicit && process.env.ANCHOR_LIVE === undefined && process.env.PI_OFFLINE !== '1') process.env.ANCHOR_LIVE = '1'
   await start(runtime)
   const opFile = process.env.ANCHOR_AUTH_FILE ?? join(runtime, 'operator.key')
   const access: Access = { socketPath, secret: readSecretFile(opFile, 'INSECURE_OPERATOR_KEY', 'INVALID_OPERATOR_KEY') }
@@ -280,7 +309,9 @@ async function main() {
       check(r.state === 'read', 'BAD_SNAPSHOT', r.state === 'rejected' || r.state === 'unknown' ? r.reason : 'Unexpected reply state')
       return r.result
     }
-    await runStandaloneOverlay({ initialView: await fetchView(), onRefresh: fetchView })
+    const surface = createHerdrSurface(loadGlobalConfig().surface)
+    await runStandaloneOverlay({ initialView: await fetchView(), onRefresh: fetchView,
+      onSelectTrack: id => navigateStation(id, fetchView, surface) })
     return
   }
 

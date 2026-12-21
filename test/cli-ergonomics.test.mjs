@@ -115,10 +115,21 @@ test('ergonomic flag-driven CLI: zero stdin-JSON, cwd auto-discovery, companion 
     const driftList = runJson(env, ['drift', 'list', 'feat-1', '--operator'], nested)
     assert.equal(driftList.result.length, 1)
 
-    const rep = runJson(boundMate, ['report', 'feat-1', '-m', 'Implemented flag CLI', '--evidence', 'test:pass'], nested)
+    for (const [path, pattern] of [['report', /--coverage/], ['return', /--target/], ['mailbox ack', /itemId/]])
+      assert.match(run(env, [...path.split(' '), '--help'], nested), pattern)
+    const prefs = runJson(env, ['workspace', 'set', '--returns', 'firstmate', '--nudge', 'urgent-only', '--operator'], nested)
+    assert.deepEqual(prefs.result, { nudge: 'urgent-only', returns: 'firstmate' })
+    assert.deepEqual(runJson(env, ['workspace', 'get', '--operator'], nested).result, prefs.result)
+    runJson(env, ['workspace', 'set', '--returns', 'user', '--operator'], nested)
+    const coverage = [{ scope: 'Outside', done: false, subject: '部署需另批' }]
+    const rep = runJson(boundMate, ['report', 'feat-1', '-m', 'Implemented flag CLI', '--evidence', 'test:pass', '--coverage', JSON.stringify(coverage)], nested)
     assert.equal(rep.state, 'committed')
     const ret = runJson(boundMate, ['return', 'feat-1', '--report', rep.result.eventId, '-m', 'Ready for acceptance'], nested)
     assert.equal(ret.state, 'committed')
+    assert.equal(ret.result.target, 'user')
+    runJson(boundMate, ['report', 'feat-1', '-m', 'Later update', '--evidence', 'later'], nested)
+    assert.deepEqual(runJson(env, ['view', '--operator'], nested).result.inbox[0].coverage, coverage)
+    assert.match(run(env, ['view', '--pretty', '--operator'], nested), /Outside · open · 部署需另批/)
 
     const acc = runJson(env, [
       'accept', 'feat-1', ret.result.returnId,
