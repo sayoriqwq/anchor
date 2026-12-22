@@ -111,6 +111,38 @@ test('herdr surface: disabled mode executes zero probes; enabled mode sends exac
   assert.deepEqual(calls[4], ['agent', 'start', opened.name, '--kind', 'pi', '--pane', 'p1', '--', '-e', '/tmp/anchor'])
 })
 
+test('Herdr: silent metadata set/clear keeps the station, failed metadata still aborts launch', async () => {
+  const port = terminal()
+  const spec = { workspaceLabel: 'firstmate', tabLabel: 'demo', cwd: '/tmp', command: ['pi'] }
+  const opened = await port.surface.openTab(spec)
+  assert.equal(opened.ok, true, opened.reason)
+  assert.equal(port.agents[0].display_agent, 'demo')
+  assert.equal(await port.surface.metadata(opened.paneId), true)
+  assert.equal(port.agents[0].display_agent, null)
+  assert.deepEqual(port.calls.filter(args => args[1] === 'report-metadata'), [
+    ['pane', 'report-metadata', opened.paneId, '--source', 'anchor', '--display-agent', 'demo'],
+    ['pane', 'report-metadata', opened.paneId, '--source', 'anchor', '--clear-display-agent'],
+  ])
+  port.failMetadata = true
+  assert.equal(await port.surface.metadata(opened.paneId), false)
+  const failed = await port.surface.openTab(spec)
+  assert.equal(failed.ok, false)
+  assert.match(failed.reason, /Cannot mark Herdr station/)
+  assert.deepEqual(port.panes.map(p => p.pane_id), [opened.paneId])
+})
+
+test('Herdr: only metadata accepts empty output, never diagnostics or malformed replies', async () => {
+  const surface = (stdout, stderr = '') => createHerdrSurface({ terminal: 'herdr' }, async () => ({ stdout, stderr }))
+  assert.equal(await surface('').metadata('p', 'demo'), true)
+  assert.equal(await surface('').focusTab('t'), false)
+  assert.equal(await surface('').notify('title', 'body', 'request'), false)
+  assert.equal(await surface('', 'failure').metadata('p'), false)
+  assert.equal(await surface('not json').metadata('p'), false)
+  assert.equal(await surface('{"error":{"code":"no_pane"}}').metadata('p'), false)
+  assert.equal(await surface('{"result":{},"error":{}}').metadata('p'), false)
+  assert.equal(await surface('{"result":{"type":"ok"}}').metadata('p'), true)
+})
+
 test('interactive TUI overlay: Inbox/Now ordering, keyboard navigation, refresh and live SSE update', async () => {
   const sampleView = {
     workspace: 'ws-1', daemonId: 'd-1', degraded: null, role: 'firstmate', station: { _tag: 'Firstmate' },

@@ -49,9 +49,11 @@ export function terminal() {
       if (port.failPrompt) throw Error('uncertain prompt')
       port.prompts.push(args[3])
       return reply({ type: 'agent_prompted', agent: agents.find(a => a.name === name) })
-    } else if (action === 'report-metadata') {
+    } else if (noun === 'pane' && action === 'report-metadata') {
+      if (port.failMetadata) throw Object.assign(new Error('metadata failed'), { code: 1, stdout: '', stderr: '' })
       const a = agents.find(a => a.pane_id === name)
       if (a) a.display_agent = args.includes('--display-agent') ? arg('--display-agent') : null
+      return { stdout: '', stderr: '' } // Herdr 0.9.5: both setting and clearing are silent.
     } else if (action === 'close') {
       if (port.failClose) throw Error('release failed')
       for (const list of [panes, agents]) {

@@ -99,8 +99,18 @@ export function createHerdrSurface(config: SurfaceConfig, runner?: HerdrRunner):
     if (agent.agent_status === 'working') return 'busy'
     return agent.interactive_ready !== false && ['idle', 'done'].includes(agent.agent_status) ? 'idle' : 'unknown'
   }
-  const metadata = (pane: string, display?: string) => action(['pane', 'report-metadata', pane, '--source', 'anchor',
-    ...(display ? ['--display-agent', display] : ['--clear-display-agent'])])
+  async function metadata(pane: string, display?: string) {
+    if (!enabled) return false
+    try {
+      const { stdout, stderr } = await run(['pane', 'report-metadata', pane, '--source', 'anchor',
+        ...(display ? ['--display-agent', display] : ['--clear-display-agent'])])
+      // Herdr 0.9.5 exits 0 with both streams empty for this command only. Nonzero exits reject.
+      if (stderr !== '') return false
+      if (stdout === '') return true
+      const reply = JSON.parse(stdout)
+      return !!reply?.result && !reply.error
+    } catch { return false }
+  }
   async function release(tab: Tab) {
     const health = await inspect(tab)
     if (health === 'missing') return
