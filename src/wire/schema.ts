@@ -475,6 +475,7 @@ export const AssignmentDispatchPayload = Schema.Struct({
   instruction: Text,
   preset: opt(Id),
 })
+export type AssignmentDispatchPayload = typeof AssignmentDispatchPayload.Type
 
 export const AssignmentDispatchResponse = Schema.Struct({
   assignment: Assignment,
@@ -490,6 +491,7 @@ export const AssignmentHandoverPayload = Schema.Struct({
   instruction: Text,
   target: AssignmentHandoverTarget,
 })
+export type AssignmentHandoverPayload = typeof AssignmentHandoverPayload.Type
 
 export const AssignmentHandoverResponse = Schema.Struct({
   assignment: Assignment,

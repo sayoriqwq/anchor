@@ -1,0 +1,350 @@
+import type { WorkspaceRuntime } from './workspaces'
+import type { WorkspaceStore } from '@/storage/store'
+import type { ManagedLifecyclePort } from '@/wake/ports'
+import type {
+  AssignmentDispatchPayload,
+  AssignmentHandoverPayload,
+  AssignmentTarget,
+  Caller,
+  DispatchInput,
+  ManagedCliHandle,
+  TrackId,
+  WorkspaceId,
+} from '@/wire'
+import { Effect, Option } from 'effect'
+import { authorizeControlWrite } from '@/core/auth'
+import { hostSessionKey, mateStationKey } from '@/core/keys'
+import {
+  buildDispatchTransition,
+  buildHandoverTransition,
+  validateDispatchPreconditions,
+  validateHandoverPreconditions,
+} from '@/core/transitions'
+import { withStationLock } from '@/wake/dispatcher'
+import {
+  AssignmentDispatchResponse,
+  AssignmentHandoverResponse,
+  Fault,
+} from '@/wire'
+
+function releasePreparedOnAbort(lifecycle: ManagedLifecyclePort, handle: ManagedCliHandle) {
+  return lifecycle.release(handle).pipe(
+    Effect.tapError(err => Effect.logWarning(`Failed to release prepared managed handle after abort: ${err.message}`)),
+    Effect.orElseSucceed(() => undefined),
+  )
+}
+
+interface PreparedManagedState {
+  readonly handle: ManagedCliHandle
+  transferred: boolean
+}
+
+const acquireManagedHandle = Effect.fn('daemon/assignments/acquireManagedHandle')(function* (
+  store: WorkspaceStore,
+  lifecycle: ManagedLifecyclePort,
+  input: DispatchInput,
+) {
+  return yield* Effect.acquireRelease(
+    lifecycle.prepare(input).pipe(
+      Effect.map((handle): PreparedManagedState => ({
+        handle,
+        transferred: false,
+      })),
+    ),
+    state =>
+      state.transferred
+        ? Effect.void
+        : store
+            .findActiveAssignmentBySession(hostSessionKey(state.handle.binding))
+            .pipe(
+              Effect.flatMap(activeOwner =>
+                Option.isSome(activeOwner)
+                  ? Effect.void
+                  : releasePreparedOnAbort(lifecycle, state.handle),
+              ),
+              Effect.tapError(err =>
+                Effect.logWarning(
+                  `Skipped releasing prepared handle after abort because active-session lookup failed: ${err.message}`,
+                ),
+              ),
+              Effect.orElseSucceed(() => undefined),
+            ),
+  )
+})
+
+export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssignmentDispatch')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly workspaceId: WorkspaceId
+  readonly trackId: TrackId
+  readonly caller: Option.Option<Caller>
+  readonly payload: AssignmentDispatchPayload
+  readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+}) {
+  const { ws, workspaceId, trackId, caller, payload, lifecycleOpt } = input
+  const activeLease = yield* ws.store.getActiveLease()
+  yield* authorizeControlWrite(caller, activeLease)
+
+  const fingerprint = {
+    caller: Option.getOrNull(caller),
+    trackId,
+    instruction: payload.instruction,
+    preset: payload.preset ?? null,
+  }
+  const cached = yield* ws.store.lookupOperation({
+    opId: payload.opId,
+    verb: 'assignment.dispatch',
+    fingerprint,
+    responseSchema: AssignmentDispatchResponse,
+  })
+  if (Option.isSome(cached))
+    return cached.value
+
+  const preTrack = yield* ws.store.getTrack(trackId)
+  const preAssignment = yield* ws.store.getAssignment(trackId)
+  const preExit = yield* Effect.exit(
+    validateDispatchPreconditions({
+      track: preTrack,
+      trackId,
+      existingAssignment: preAssignment,
+      conflictingSessionOwner: Option.none(),
+    }),
+  )
+  if (preExit._tag === 'Failure') {
+    const recheck = yield* ws.store.lookupOperation({
+      opId: payload.opId,
+      verb: 'assignment.dispatch',
+      fingerprint,
+      responseSchema: AssignmentDispatchResponse,
+    })
+    if (Option.isSome(recheck))
+      return recheck.value
+    return yield* Effect.failCause(preExit.cause)
+  }
+
+  if (Option.isNone(lifecycleOpt)) {
+    return yield* Fault.make({
+      code: 'UNAVAILABLE',
+      message: 'assignment.dispatch requires a configured ManagedLifecyclePort.',
+    })
+  }
+  const lifecycle = lifecycleOpt.value
+  const dispatchInput: DispatchInput = payload.preset !== undefined
+    ? { trackId, instruction: payload.instruction, preset: payload.preset }
+    : { trackId, instruction: payload.instruction }
+  const prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
+  const sessionKey = hostSessionKey(prepared.handle.binding)
+
+  return yield* ws.store.withWriteTx(
+    Effect.gen(function* () {
+      const txLease = yield* ws.store.getActiveLease()
+      yield* authorizeControlWrite(caller, txLease)
+      return yield* ws.store.runIdempotent({
+        opId: payload.opId,
+        verb: 'assignment.dispatch',
+        fingerprint,
+        responseSchema: AssignmentDispatchResponse,
+        execute: Effect.gen(function* () {
+          const trackOpt = yield* ws.store.getTrack(trackId)
+          const existingAssignment = yield* ws.store.getAssignment(trackId)
+          const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
+          const track = yield* validateDispatchPreconditions({
+            track: trackOpt,
+            trackId,
+            existingAssignment,
+            conflictingSessionOwner: conflictingOwner,
+          })
+          const decisions = yield* ws.store.listDecisions(trackId)
+          const pendings = yield* ws.store.listPendings(trackId)
+          const updatedAt = yield* ws.store.nowMillis
+          const revision = yield* ws.store.appendAudit({
+            verb: 'assignment.dispatch',
+            trackId,
+            caller,
+            payload: {
+              instruction: payload.instruction,
+              binding: prepared.handle.binding,
+              preset: payload.preset ?? null,
+            },
+          })
+          const built = yield* buildDispatchTransition({
+            workspaceId,
+            track,
+            auditSeq: revision,
+            updatedAt,
+            instruction: payload.instruction,
+            handle: prepared.handle,
+            preset: payload.preset,
+            decisions,
+            pendings,
+          })
+          yield* ws.store.upsertAssignment(built.assignment)
+          yield* ws.store.insertWake(built.wake)
+          yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
+          yield* ws.store.afterCommit(
+            Effect.sync(() => {
+              prepared.transferred = true
+            }),
+          )
+          return {
+            assignment: built.assignment,
+            contextPack: built.contextPack,
+            wake: built.wake,
+            revision,
+          }
+        }),
+      })
+    }),
+  )
+})
+
+export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssignmentHandover')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly workspaceId: WorkspaceId
+  readonly trackId: TrackId
+  readonly caller: Option.Option<Caller>
+  readonly payload: AssignmentHandoverPayload
+  readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+}) {
+  const { ws, workspaceId, trackId, caller, payload, lifecycleOpt } = input
+  const activeLease = yield* ws.store.getActiveLease()
+  yield* authorizeControlWrite(caller, activeLease)
+
+  const fingerprint = {
+    caller: Option.getOrNull(caller),
+    trackId,
+    expectedGeneration: payload.expectedGeneration,
+    instruction: payload.instruction,
+    target: payload.target,
+  }
+  const cached = yield* ws.store.lookupOperation({
+    opId: payload.opId,
+    verb: 'assignment.handover',
+    fingerprint,
+    responseSchema: AssignmentHandoverResponse,
+  })
+  if (Option.isSome(cached))
+    return cached.value
+
+  const preTrack = yield* ws.store.getTrack(trackId)
+  const preAssignment = yield* ws.store.getAssignment(trackId)
+  const preExit = yield* Effect.exit(
+    validateHandoverPreconditions({
+      track: preTrack,
+      trackId,
+      expectedGeneration: payload.expectedGeneration,
+      existingAssignment: preAssignment,
+      conflictingSessionOwner: Option.none(),
+    }),
+  )
+  if (preExit._tag === 'Failure') {
+    const recheck = yield* ws.store.lookupOperation({
+      opId: payload.opId,
+      verb: 'assignment.handover',
+      fingerprint,
+      responseSchema: AssignmentHandoverResponse,
+    })
+    if (Option.isSome(recheck))
+      return recheck.value
+    return yield* Effect.failCause(preExit.cause)
+  }
+
+  let prepared: PreparedManagedState | undefined
+  let resolvedTarget: AssignmentTarget
+  if (payload.target._tag === 'Managed') {
+    if (Option.isNone(lifecycleOpt)) {
+      return yield* Fault.make({
+        code: 'UNAVAILABLE',
+        message: 'Managed handover requires a configured ManagedLifecyclePort.',
+      })
+    }
+    const lifecycle = lifecycleOpt.value
+    const dispatchInput: DispatchInput = payload.target.preset !== undefined
+      ? { trackId, instruction: payload.instruction, preset: payload.target.preset }
+      : { trackId, instruction: payload.instruction }
+    prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
+    resolvedTarget = payload.target.preset !== undefined
+      ? { _tag: 'Managed', handle: prepared.handle, preset: payload.target.preset }
+      : { _tag: 'Managed', handle: prepared.handle }
+  }
+  else {
+    resolvedTarget = { _tag: 'Companion', binding: payload.target.binding }
+  }
+
+  const targetBinding = resolvedTarget._tag === 'Managed'
+    ? resolvedTarget.handle.binding
+    : resolvedTarget.binding
+  const sessionKey = hostSessionKey(targetBinding)
+
+  return yield* withStationLock(
+    ws.stationLocks,
+    mateStationKey(trackId),
+    ws.store.withWriteTx(
+      Effect.gen(function* () {
+        const txLease = yield* ws.store.getActiveLease()
+        yield* authorizeControlWrite(caller, txLease)
+        return yield* ws.store.runIdempotent({
+          opId: payload.opId,
+          verb: 'assignment.handover',
+          fingerprint,
+          responseSchema: AssignmentHandoverResponse,
+          execute: Effect.gen(function* () {
+            const trackOpt = yield* ws.store.getTrack(trackId)
+            const existingAssignment = yield* ws.store.getAssignment(trackId)
+            const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
+            const { track, previousAssignment } = yield* validateHandoverPreconditions({
+              track: trackOpt,
+              trackId,
+              expectedGeneration: payload.expectedGeneration,
+              existingAssignment,
+              conflictingSessionOwner: conflictingOwner,
+            })
+            const previousWakes = yield* ws.store.listWakesWithNotesByTrack(trackId)
+            const decisions = yield* ws.store.listDecisions(trackId)
+            const pendings = yield* ws.store.listPendings(trackId)
+            const updatedAt = yield* ws.store.nowMillis
+            const revision = yield* ws.store.appendAudit({
+              verb: 'assignment.handover',
+              trackId,
+              caller,
+              payload: {
+                previousGeneration: previousAssignment.generation,
+                target: resolvedTarget,
+                instruction: payload.instruction,
+              },
+            })
+            const built = yield* buildHandoverTransition({
+              workspaceId,
+              track,
+              previousGeneration: previousAssignment.generation,
+              previousWakes,
+              auditSeq: revision,
+              updatedAt,
+              instruction: payload.instruction,
+              target: resolvedTarget,
+              decisions,
+              pendings,
+            })
+            yield* ws.store.deleteWakesByTrackAndGen(trackId, previousAssignment.generation)
+            yield* ws.store.upsertAssignment(built.assignment)
+            yield* ws.store.insertWake(built.wake, built.handoverNotes)
+            yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
+            if (prepared !== undefined) {
+              const owned = prepared
+              yield* ws.store.afterCommit(
+                Effect.sync(() => {
+                  owned.transferred = true
+                }),
+              )
+            }
+            return {
+              assignment: built.assignment,
+              contextPack: built.contextPack,
+              wake: built.wake,
+              revision,
+            }
+          }),
+        })
+      }),
+    ),
+  )
+})
