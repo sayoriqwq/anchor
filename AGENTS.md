@@ -1,9 +1,32 @@
-# Anchor
+# Anchor (v2)
 
-本机注意力与责任控制面。设计真源为 North `projects/anchor/`（基准 `3581870`）及 `runtime/protocol/`。Wire 和 StationTransport 是两条不同的边界，不能以客户端脚本绕开它们。
+人类注意力与责任控制面产品仓（重构分支 `feat/anchor-v2`）。
 
-- **构建**：Node 26、pnpm 12。新工作树先 `pnpm install --frozen-lockfile`，修改后 `pnpm verify` 及 `pnpm dogfood --smoke`。只改源文件，不手改 `dist/`。新增模块同步检查 `scripts/boundaries.mjs` 的允许边与负例。
-- **内核**：Daemon 是 SQLite 唯一写者。客户端只走 Wire。工位权限来自实时绑定和代次，不来自提示、环境声明或 SSE。授权、业务事实与幂等结果在同一短事务复核提交，宿主 I/O 在事务外按工位串行。
-- **宿主**：受管端先核实真实可输入工位，再提交、投递。未知结果先查操作与批次，不能重派。伴生端自己核身确认，绝不代签、探测或强杀用户应用。投递、阅读确认、业务结案分离，user 与 Firstmate 不是别名。
-- **隔离**：测试用临时 HOME、私有运行目录和本地 UDS，清空继承的 `ANCHOR_*`、`SY_*`、`HERDR_*` 与外部凭据。禁止触达真实终端、全局安装、桌面和生产账本。未获授权不联网、不运行 live 实验。终端关闭时零探测，启用时一页一窗格，不抢焦点。
-- **范围**：`.anchor/`、凭据、会话、日志和个人笔记不入仓；历史材料与兼容入口不随意清除。交付时区分代码验证、隔离集成和真实宿主使用验证。
+- **上游真源**：`North` 冻结基线 `main @ f8dd77e`（`~/.local/share/sayori/north/projects/anchor/index.md`、`runtime/protocol/index.md`、`domains/collaboration/`）。
+- **本轮施工基线**：所属工作区 `task/anchor-v2/spec.md`（已吸收两轮独立审阅全部 P0/P1 收口）。
+- **现役切仓红线**：`projects/sayori/anchor`（`main @ 60cd147`）与 `~/.local/bin/anchor` 仍在服役，验收并经 user 明确批准前严禁改动现役入口或归档旧仓。
+
+## Effect TypeScript 4.1.7 约定
+
+- 编写或重构 Effect 代码（含测试）前，完整阅读本仓 `node_modules/effect/AGENTS.md`；不确定的 API 以本仓 `node_modules/effect/dist/` 与 `@effect/*` 源码为准。
+- 运行时生产依赖严格锁定为三个零原生编译包：`effect@4.1.7`、`@effect/platform-node@4.1.7`、`@effect/sql-sqlite-node@4.1.7`。不引入 ORM、`proper-lockfile`、`node-notifier`、`execa`、`commander`、`PersistedQueue` 替代 `wakes`、`PartitionedSemaphore` 替代每 Station 锁，亦不换 `effect/rpc`。
+- **4 条必守实现护栏**：
+  1. SSE 借用 `RcMap` 必须在流内部用 `Stream.unwrap(RcMap.get(...))`，严禁设有限 `RcMap.capacity` 或用 `RcMap.invalidate` 强切工作区。
+  2. 单文件 `.anchor/anchor.sqlite`（WAL + `PRAGMA foreign_keys = ON` + `decisions` 复合外键）使用 `SqliteClient.make` 复用共享 `Reactivity`；写事务内必须在事务上下文中显式调用模块函数 `Reactivity.invalidate`（禁外层预捕获服务引用）。
+  3. 纯 JSON REST `HttpApiGroup`（导出给 Swift `OpenApi.fromApi`）与 `/v1/events` SSE `HttpApiGroup` 物理拆分；TS 端 UDS 长连接用 `NodeHttpClient.layerNodeHttpOptions({ socketPath })`。
+  4. Daemon/CLI 目录跨 macOS/Linux 统一采用 `UserDirectories.layerPlatform("linux")` + `ANCHOR_RUNTIME` 覆写（`tsconfig.effect.json` 保持 `unstableApiUsage: "off"`）。
+
+## 5 层单向依赖与验证门禁
+
+- `scripts/check-boundaries.mjs` 同时校验源码与产物单向依赖：`wire` -> `core` -> `{storage, wake}` -> `daemon`；`hosts/*` 仅允许依赖 `wire`，零导入存储与写内核（守卫 Seam 1）。
+- Anchor 零读写 `tracks/{id}/` 文件、零调用 Git、零 UI、零 shell 进程托管；测试统一使用 `@effect/vitest`，严格隔离环境变量与临时 `HOME` / `XDG_*`，绝不触碰真实桌面或活跃 Herdr 窗口。
+- 每次提交前完整跑通 `pnpm verify`（`check:boundaries` + `effect-tsgo` + `eslint --max-warnings 0` + `knip` + `build` + `check:boundaries --built` + `vitest`）。
+
+## 6 步垂直施工顺序
+
+1. **① 建 Track + Pi 首条指令 + 故障验收**：单文件 WAL、Wire UDS、`Sending` 认领与 Pi 去重；必验回执前断线重连不重注、换班后旧代次写入硬拒、新任接住未交接事实。
+2. **② `Ask` 三入口结案与换班答复续接**：`/crew`、Firstmate、Mate 直答（窗口内直答不自唤醒）、`to=user` 锁 `judgedBy=user`、`unhandedAnswers`。
+3. **③ `Decision` + 换班与 UTF-8 字节预算**：复合外键、默认静默 0 自唤醒、Handover 审计快照实际模型配置、UTF-8 字节预算 `buildContextPack`。
+4. **④ 交卷 · 返工链 · 放弃豁免 · 四步撤除**：重交撤回恢复前序返工、`pending.cancel(waive_rework)` 单条放弃、仅 user 可 `Accepted`、`Kit ↔ Anchor(expectedRevision)` 四步版本化撤除。
+5. **⑤ 接入 `AGY CLI`、`Codex App` 与 `Antigravity App`**：先用可弃线程实测 Codex 前台写锁，区分 `NeedsRelay` 与 `UnknownCheck`（留 `queueId` 禁重贴），同步升级 `Kit` Skill。
+6. **⑥ 可选薄 `Herdr` 工作流插件与原生 Swift macOS 协同应用**：补齐 `herdr-plugin.toml`，按需开 `127.0.0.1` + `0600` 令牌与全局 `/v1/overview`。

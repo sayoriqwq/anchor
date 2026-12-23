@@ -1,2 +1,25 @@
+minimumReleaseAgeExcludePrune: true
+minimumReleaseAgeExclude:
+  - '@effect/tsgo-darwin-arm64@0.67.4'
+  - '@effect/tsgo-darwin-x64@0.67.4'
+  - '@effect/tsgo-linux-arm64@0.67.4'
+  - '@effect/tsgo-linux-arm@0.67.4'
+  - '@effect/tsgo-linux-x64@0.67.4'
+  - '@effect/tsgo-win32-arm64@0.67.4'
+  - '@effect/tsgo-win32-x64@0.67.4'
+  - '@effect/tsgo@0.67.4'
+  - '@earendil-works/pi-agent-core@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-ai@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-codemode@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-coding-agent@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-mcp@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-schema@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-telemetry@1.7.0 || 1.9.1 || 1.11.0'
+  - '@earendil-works/pi-tui@1.7.0 || 1.9.1 || 1.11.0'
+
+trustPolicy: no-downgrade
+shellEmulator: true
+
 allowBuilds:
+  '@google/genai': false
   protobufjs: false

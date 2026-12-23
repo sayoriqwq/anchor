@@ -1,12 +1,26 @@
 {
+  "extends": "./tsconfig.effect.json",
   "compilerOptions": {
-    "target": "ES2024", "module": "NodeNext", "moduleResolution": "NodeNext",
-    "rootDir": "src", "outDir": "dist", "types": ["node"],
-    "plugins": [{ "name": "@effect/language-service", "diagnostics": true,
-      "ignoreEffectWarningsInTscExitCode": false, "ignoreEffectErrorsInTscExitCode": false }],
-    "strict": true, "exactOptionalPropertyTypes": true, "noUncheckedIndexedAccess": true,
-    "noUnusedLocals": true, "noUnusedParameters": true, "noImplicitReturns": true,
-    "verbatimModuleSyntax": true, "noEmitOnError": true, "skipLibCheck": true
+    "target": "ES2023",
+    "rootDir": "src",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    },
+    "types": [
+      "node"
+    ],
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "outDir": "dist",
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true
   },
-  "include": ["src/**/*.ts"]
+  "include": [
+    "src/**/*.ts"
+  ]
 }
