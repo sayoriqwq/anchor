@@ -95,22 +95,65 @@ if (!BUILT) {
   }
 }
 else {
-  // Built Seam 1 check: client bundles (cli & pi) must never pull node:sqlite or @effect/sql-sqlite-node.
-  const distEntry = path.join(ROOT, 'dist', 'entry')
-  const targets = [
+  // Built Seam 1 check: client bundles (cli & pi) and every reachable relative chunk
+  // must never pull node:sqlite, @effect/sql-sqlite-node, or effect/sql.
+  const distRoot = path.join(ROOT, 'dist')
+  const distEntry = path.join(distRoot, 'entry')
+  const entryTargets = [
     'cli.js',
     path.join('pi', 'index.js'),
   ]
-  for (const target of targets) {
+  const queue = []
+  const visited = new Set()
+
+  for (const target of entryTargets) {
     const full = path.join(distEntry, target)
     if (!fs.existsSync(full)) {
       errors.push(`dist/entry/${target}: missing built bundle`)
       continue
     }
-    const bundle = fs.readFileSync(full, 'utf8')
+    queue.push(full)
+  }
+
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (!current || visited.has(current))
+      continue
+    visited.add(current)
+
+    const rel = path.relative(ROOT, current)
+    const bundle = fs.readFileSync(current, 'utf8')
+    const specs = [
+      ...[
+        ...bundle.matchAll(STATIC_IMPORT_RE),
+      ].map(m => m[1]),
+      ...[
+        ...bundle.matchAll(DYNAMIC_IMPORT_RE),
+      ].map(m => m[1]),
+    ]
+
+    for (const spec of specs) {
+      if (!spec)
+        continue
+      if (FORBIDDEN_HOST_MODULES.has(spec)) {
+        errors.push(`${rel}: built client graph imports forbidden "${spec}"`)
+        continue
+      }
+      if (spec.startsWith('.')) {
+        const resolved = path.resolve(path.dirname(current), spec)
+        if (!resolved.startsWith(distRoot))
+          continue
+        if (!fs.existsSync(resolved)) {
+          errors.push(`${rel}: missing referenced chunk "${spec}"`)
+          continue
+        }
+        queue.push(resolved)
+      }
+    }
+
     for (const forbidden of FORBIDDEN_HOST_MODULES) {
       if (bundle.includes(`"${forbidden}"`) || bundle.includes(`'${forbidden}'`))
-        errors.push(`dist/entry/${target}: built client bundle references forbidden "${forbidden}"`)
+        errors.push(`${rel}: built client graph references forbidden "${forbidden}"`)
     }
   }
 }

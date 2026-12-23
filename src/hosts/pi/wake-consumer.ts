@@ -1,0 +1,342 @@
+import type {
+  AnchorSseEvent,
+  Generation,
+  Text,
+  TrackId,
+  WakeId,
+  WakeJob,
+  WorkspaceId,
+} from '@/wire'
+import { Duration, Effect, Option, Schedule, Schema, Stream } from 'effect'
+import { HttpClientError } from 'effect/http'
+import {
+  Fault,
+  Generation as GenerationSchema,
+  makeScopedAnchorUdsClient,
+  OpId,
+  Text as TextSchema,
+  TrackId as TrackIdSchema,
+  WakeId as WakeIdSchema,
+  WorkspaceId as WorkspaceIdSchema,
+} from '@/wire'
+
+export const ANCHOR_WAKE_CUSTOM_TYPE = 'anchor-wake' as const
+
+export interface PiCustomMessage {
+  readonly customType: string
+  readonly content: string
+  readonly display: boolean
+  readonly details?: unknown
+}
+
+export interface PiSendMessageOptions {
+  readonly triggerTurn?: boolean
+  readonly deliverAs?: 'steer' | 'followUp' | 'nextTurn'
+}
+
+export interface PiWakeHost {
+  readonly appendEntry: (customType: string, data?: unknown) => void
+  readonly sendMessage: (message: PiCustomMessage, options?: PiSendMessageOptions) => void
+  readonly getSessionEntries: () => ReadonlyArray<unknown>
+}
+
+const PersistedWakeEntrySchema = Schema.Struct({
+  type: Schema.Literal('custom'),
+  customType: Schema.Literal(ANCHOR_WAKE_CUSTOM_TYPE),
+  data: Schema.Struct({
+    workspaceId: WorkspaceIdSchema,
+    trackId: TrackIdSchema,
+    generation: GenerationSchema,
+    wakeId: WakeIdSchema,
+  }),
+})
+
+const decodePersistedWakeEntry = Schema.decodeUnknownOption(PersistedWakeEntrySchema)
+const decodeOpId = Schema.decodeEffect(OpId)
+const decodeText = Schema.decodeEffect(TextSchema)
+
+function wakeDedupKey(
+  workspaceId: WorkspaceId,
+  trackId: TrackId,
+  generation: Generation,
+  wakeId: WakeId,
+): string {
+  return `${workspaceId}:${trackId}:${generation}:${wakeId}`
+}
+
+const STREAM_DISCONNECT_CODES = new Set([
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ENETRESET',
+  'EHOSTUNREACH',
+  'ENOTCONN',
+  'EOF',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_SOCKET_CLOSED',
+  'ERR_HTTP2_STREAM_ERROR',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CLOSED',
+  'UND_ERR_ABORTED',
+  'ABORT_ERR',
+])
+
+function isStreamDisconnectCause(cause: unknown): boolean {
+  let current: unknown = cause
+  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth++) {
+    if (Schema.isSchemaError(current) || current instanceof SyntaxError)
+      return false
+    if (typeof current === 'object') {
+      if ('code' in current && typeof current.code === 'string' && STREAM_DISCONNECT_CODES.has(current.code))
+        return true
+      if ('name' in current && current.name === 'AbortError')
+        return true
+      if ('message' in current && current.message === 'aborted')
+        return true
+      current = 'cause' in current
+        ? current.cause
+        : undefined
+    }
+    else {
+      break
+    }
+  }
+  return false
+}
+
+export function mapPiClientError(label: string) {
+  return (err: unknown): Fault => {
+    if (typeof err === 'object' && err !== null && '_tag' in err && err._tag === 'Fault')
+      return err as Fault
+    if (HttpClientError.isHttpClientError(err)) {
+      if (err.reason._tag === 'TransportError')
+        return Fault.make({ code: 'UNAVAILABLE', message: `${label}: ${err.message}` })
+      if (err.reason._tag === 'StatusCodeError' && err.reason.response.status >= 500)
+        return Fault.make({ code: 'UNAVAILABLE', message: `${label}: ${err.message}` })
+      if (
+        err.reason._tag === 'DecodeError'
+        && err.reason.description === undefined
+        && isStreamDisconnectCause(err.reason.cause)
+      ) {
+        return Fault.make({ code: 'UNAVAILABLE', message: `${label}: ${err.message}` })
+      }
+      return Fault.make({ code: 'INVALID_STATE', message: `${label}: ${err.message}` })
+    }
+    if (Schema.isSchemaError(err))
+      return Fault.make({ code: 'INVALID_STATE', message: `${label}: ${err.message}` })
+    return Fault.make({ code: 'INTERNAL', message: `${label}: ${String(err)}` })
+  }
+}
+
+export function hydrateSeenWakeKeys(entries: ReadonlyArray<unknown>): Set<string> {
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const parsed = decodePersistedWakeEntry(entry)
+    if (Option.isSome(parsed)) {
+      const { workspaceId, trackId, generation, wakeId } = parsed.value.data
+      seen.add(wakeDedupKey(workspaceId, trackId, generation, wakeId))
+    }
+  }
+  return seen
+}
+
+export interface PiWakeConsumerOptions {
+  readonly socketPath: string
+  readonly workspaceId: WorkspaceId
+  readonly workspaceRoot?: string | undefined
+  readonly trackId: TrackId
+  readonly generation: Generation
+  readonly sessionFile: Text
+  readonly host: PiWakeHost
+  readonly autoReconnect?: boolean | undefined
+  readonly onConnected?: ((revision: number) => Effect.Effect<void>) | undefined
+  readonly onWakeInjected?: ((job: WakeJob) => Effect.Effect<void>) | undefined
+  readonly beforeAck?: ((job: WakeJob) => Effect.Effect<void, Fault>) | undefined
+}
+
+export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWakeToPiHost')(function* (input: {
+  readonly host: PiWakeHost
+  readonly seen: Set<string>
+  readonly workspaceId: WorkspaceId
+  readonly trackId: TrackId
+  readonly generation: Generation
+  readonly job: WakeJob
+  readonly ackWakeDone: (wakeId: WakeId) => Effect.Effect<void, Fault>
+  readonly onWakeInjected?: ((job: WakeJob) => Effect.Effect<void>) | undefined
+  readonly beforeAck?: ((job: WakeJob) => Effect.Effect<void, Fault>) | undefined
+}) {
+  if (
+    input.job.target._tag !== 'Mate'
+    || input.job.target.trackId !== input.trackId
+    || input.job.target.generation !== input.generation
+  ) {
+    return yield* Fault.make({
+      code: 'STALE_GENERATION',
+      message: `Wake ${input.job.wakeId} target does not match ${input.trackId} generation ${input.generation}.`,
+    })
+  }
+
+  const key = wakeDedupKey(input.workspaceId, input.trackId, input.generation, input.job.wakeId)
+  if (input.seen.has(key)) {
+    if (input.beforeAck !== undefined)
+      yield* input.beforeAck(input.job)
+    yield* input.ackWakeDone(input.job.wakeId)
+    return false
+  }
+
+  yield* Effect.try({
+    try: () =>
+      input.host.appendEntry(ANCHOR_WAKE_CUSTOM_TYPE, {
+        workspaceId: input.workspaceId,
+        wakeId: input.job.wakeId,
+        trackId: input.trackId,
+        generation: input.generation,
+      }),
+    catch: err => Fault.make({ code: 'INTERNAL', message: `pi.appendEntry failed: ${String(err)}` }),
+  })
+  input.seen.add(key)
+
+  yield* Effect.try({
+    try: () =>
+      input.host.sendMessage(
+        {
+          customType: ANCHOR_WAKE_CUSTOM_TYPE,
+          content: input.job.message,
+          display: true,
+          details: {
+            workspaceId: input.workspaceId,
+            wakeId: input.job.wakeId,
+            trackId: input.trackId,
+            generation: input.generation,
+            urgent: input.job.urgent,
+          },
+        },
+        {
+          triggerTurn: true,
+          deliverAs: input.job.urgent ? 'steer' : 'followUp',
+        },
+      ),
+    catch: err => Fault.make({ code: 'INTERNAL', message: `pi.sendMessage failed: ${String(err)}` }),
+  })
+
+  if (input.onWakeInjected !== undefined)
+    yield* input.onWakeInjected(input.job)
+  if (input.beforeAck !== undefined)
+    yield* input.beforeAck(input.job)
+  yield* input.ackWakeDone(input.job.wakeId)
+  return true
+})
+
+const reconnectSchedule = Schedule.exponential('100 millis').pipe(
+  Schedule.modifyDelay(meta => Effect.succeed(Duration.min(meta.duration, Duration.seconds(2)))),
+)
+
+export const runPiWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiWakeSubscription')(function* (
+  options: PiWakeConsumerOptions,
+) {
+  const seen = hydrateSeenWakeKeys(options.host.getSessionEntries())
+
+  const runOnce = Effect.scoped(
+    Effect.gen(function* () {
+      const client = yield* makeScopedAnchorUdsClient({
+        socketPath: options.socketPath,
+        caller: {
+          _tag: 'Mate',
+          trackId: options.trackId,
+          generation: options.generation,
+        },
+      })
+
+      if (options.workspaceRoot !== undefined) {
+        const rootPath = yield* decodeText(options.workspaceRoot).pipe(
+          Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+        )
+        const opened = yield* client.rest
+          .workspaceOpen({
+            payload: { rootPath },
+          })
+          .pipe(Effect.mapError(mapPiClientError('workspace.open failed')))
+        if (opened.workspaceId !== options.workspaceId) {
+          return yield* Fault.make({
+            code: 'WORKSPACE_UNINITIALIZED',
+            message: `Workspace root ${options.workspaceRoot} belongs to ${opened.workspaceId}, not ${options.workspaceId}.`,
+          })
+        }
+      }
+
+      const ackWakeDone = Effect.fn('hosts/pi/wake-consumer/ackWakeDone')(function* (wakeId: WakeId) {
+        const opId = yield* decodeOpId(`wake-done:${wakeId}`).pipe(
+          Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+        )
+        yield* client.rest
+          .wakeDone({
+            params: { workspaceId: options.workspaceId },
+            payload: { opId, wakeId },
+          })
+          .pipe(Effect.mapError(mapPiClientError('wake.done transport error')))
+      })
+
+      const handleEvent = Effect.fn('hosts/pi/wake-consumer/handleEvent')(function* (event: AnchorSseEvent) {
+        switch (event._tag) {
+          case 'Connected':
+            if (options.onConnected !== undefined)
+              yield* options.onConnected(event.revision)
+            return
+          case 'Invalidated':
+            return
+          case 'WakeDispatch':
+            if (event.workspaceId !== options.workspaceId)
+              return
+            yield* deliverWakeToPiHost({
+              host: options.host,
+              seen,
+              workspaceId: options.workspaceId,
+              trackId: options.trackId,
+              generation: options.generation,
+              job: event.job,
+              ackWakeDone,
+              onWakeInjected: options.onWakeInjected,
+              beforeAck: options.beforeAck,
+            })
+        }
+      })
+
+      const stream = yield* client.events
+        .subscribe({
+          params: { workspaceId: options.workspaceId },
+          query: {
+            role: 'mate' as const,
+            trackId: options.trackId,
+            generation: options.generation,
+            sessionFile: options.sessionFile,
+          },
+        })
+        .pipe(Effect.mapError(mapPiClientError('SSE connect failed')))
+
+      yield* Stream.runForEach(stream, handleEvent).pipe(
+        Effect.mapError(mapPiClientError('SSE stream error')),
+      )
+    }),
+  )
+
+  if (options.autoReconnect === true) {
+    return yield* runOnce.pipe(
+      Effect.andThen(
+        Effect.fail(
+          Fault.make({ code: 'UNAVAILABLE', message: 'SSE stream closed by server; reconnecting.' }),
+        ),
+      ),
+      Effect.tapError(err =>
+        Effect.logWarning(`Anchor Pi wake subscription disconnected (${err.code}): ${err.message}`)),
+      Effect.retry({
+        while: err => err.code === 'UNAVAILABLE',
+        schedule: reconnectSchedule,
+      }),
+    )
+  }
+  else {
+    yield* runOnce
+  }
+})

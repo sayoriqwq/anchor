@@ -1,5 +1,13 @@
 import { NodeRuntime } from '@effect/platform-node'
-import { Console } from 'effect'
-import { ANCHOR_WIRE_VERSION } from '@/wire'
+import { Effect, Layer } from 'effect'
+import { AnchorPathsEnvLayer, resolveAnchorPaths } from '@/wire'
+import { makeAnchorDaemonLayer } from './server'
 
-NodeRuntime.runMain(Console.log(`anchor daemon scaffold (${ANCHOR_WIRE_VERSION})`))
+const DaemonMainLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const paths = yield* resolveAnchorPaths()
+    return makeAnchorDaemonLayer({ paths })
+  }),
+).pipe(Layer.provide(AnchorPathsEnvLayer))
+
+Layer.launch(DaemonMainLayer).pipe(NodeRuntime.runMain)
