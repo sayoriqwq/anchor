@@ -154,6 +154,17 @@ const daemonStartCmd = Command.make(
     }),
 )
 
+function isProcessAlive(targetPid: number): boolean {
+  try {
+    kill(targetPid, 0)
+    return true
+  }
+  catch (err) {
+    const code = (err as { readonly code?: string } | undefined)?.code
+    return code === 'EPERM'
+  }
+}
+
 const daemonStopCmd = Command.make('stop', {}, () =>
   Effect.gen(function* () {
     const statusOpt = yield* withUdsClient({
@@ -170,13 +181,8 @@ const daemonStopCmd = Command.make('stop', {}, () =>
       try: () => kill(targetPid, 'SIGTERM'),
       catch: err => Fault.make({ code: 'INTERNAL', message: `Failed to stop pid ${targetPid}: ${String(err)}` }),
     })
-    for (let i = 0; i < 40; i++) {
-      const checkOpt = yield* withUdsClient({
-        caller: Option.none(),
-      }, client => client.rest.status()).pipe(
-        Effect.option,
-      )
-      if (Option.isNone(checkOpt)) {
+    for (let i = 0; i < 60; i++) {
+      if (!isProcessAlive(targetPid)) {
         yield* Console.log(`stopped pid=${targetPid}`)
         return
       }
