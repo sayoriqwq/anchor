@@ -396,21 +396,17 @@ const deliverReopenCmd = Command.make(
     deliverId: Argument.String('deliverId').pipe(Argument.withSchema(DeliverId)),
     reason: Flag.String('reason').pipe(Flag.withSchema(Text)),
     quote: Flag.String('quote').pipe(Flag.withSchema(Text), Flag.optional),
-    mate: Flag.String('mate').pipe(Flag.withSchema(MateId), Flag.optional),
     board: boardFlag,
-    gen: genFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, deliverId, reason, quote, mate, board, gen, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, deliverId, reason, quote, board, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'deliver.reopen',
         workspaceId: workspace,
         workspaceRoot,
         board,
-        mateId: Option.getOrUndefined(mate),
-        gen,
         leaseGen,
         opId,
       },

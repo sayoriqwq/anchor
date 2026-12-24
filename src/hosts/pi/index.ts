@@ -266,9 +266,9 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
                       return ctx.ui
                         .input(`Acceptance note / quote for ${item.deliverId}`, 'Optional note...')
                         .then((raw) => {
-                          const trimmed = raw !== undefined
-                            ? String.trim(raw)
-                            : ''
+                          if (raw === undefined)
+                            return undefined
+                          const trimmed = String.trim(raw)
                           return withBoardClient(client =>
                             Effect.gen(function* () {
                               const opId = yield* makeUniqueOpId('crew-deliver-acc')

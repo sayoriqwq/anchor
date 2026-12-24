@@ -362,8 +362,8 @@ describe('step 2 Firstmate single-active lease, ask/followup, coord, vertical wa
           })
           expect(viewAfterFu.followups.length).toBe(0)
 
-          // 6b. ask.reopen bumps version, rejects stale version, and succeeds with bumped version; cross-mate followup trackId rejected
-          const reopenedAsk = yield* fm1.rest.askReopen({
+          // 6b. ask.reopen (by owning active Mate) bumps version, rejects stale version, and succeeds with bumped version; cross-mate followup trackId rejected
+          const reopenedAsk = yield* mate1Gen2.rest.askReopen({
             params: { workspaceId: wsId, askId: m1AskId },
             payload: {
               opId: yield* decodeOpId('op-ask-reopen'),

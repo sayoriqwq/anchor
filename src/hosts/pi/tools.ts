@@ -858,37 +858,39 @@ export function registerAnchorPiTools(options: RegisterPiToolsOptions): Readonly
         })),
   )
 
-  register(
-    'anchor_deliver_reopen',
-    'Anchor Reopen Deliver',
-    'Reopen an Accepted or un-superseded Rejected Deliver with user confirmation.',
-    Type.Object({
-      deliverId: Type.String(),
-      reason: Type.String(),
-      quote: Type.Optional(Type.String()),
-    }),
-    params =>
-      withClient((client, ctx) =>
-        Effect.gen(function* () {
-          const opId = yield* makeToolOpId('deliver-reopen')
-          const deliverId = yield* decodeDeliverId(String(params.deliverId))
-          const reason = yield* decodeText(String(params.reason))
-          const quote = params.quote !== undefined
-            ? yield* decodeText(String(params.quote))
-            : undefined
-          const res = yield* client.rest.deliverReopen({
-            params: { workspaceId: ctx.workspaceId, deliverId },
-            payload: {
-              opId,
-              reason,
-              ...(quote !== undefined
-                ? { quote }
-                : {}),
-            },
-          })
-          return `deliver reopened id=${res.deliver.deliverId} rev=${res.revision}`
-        })),
-  )
+  if (allowFirstmate) {
+    register(
+      'anchor_deliver_reopen',
+      'Anchor Reopen Deliver',
+      'Reopen an Accepted or un-superseded Rejected Deliver with user confirmation.',
+      Type.Object({
+        deliverId: Type.String(),
+        reason: Type.String(),
+        quote: Type.Optional(Type.String()),
+      }),
+      params =>
+        withClient((client, ctx) =>
+          Effect.gen(function* () {
+            const opId = yield* makeToolOpId('deliver-reopen')
+            const deliverId = yield* decodeDeliverId(String(params.deliverId))
+            const reason = yield* decodeText(String(params.reason))
+            const quote = params.quote !== undefined
+              ? yield* decodeText(String(params.quote))
+              : undefined
+            const res = yield* client.rest.deliverReopen({
+              params: { workspaceId: ctx.workspaceId, deliverId },
+              payload: {
+                opId,
+                reason,
+                ...(quote !== undefined
+                  ? { quote }
+                  : {}),
+              },
+            })
+            return `deliver reopened id=${res.deliver.deliverId} rev=${res.revision}`
+          })),
+    )
+  }
 
   register(
     'anchor_track_retire',

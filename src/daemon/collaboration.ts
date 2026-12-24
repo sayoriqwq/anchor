@@ -495,23 +495,51 @@ export const handleAskReopen = Effect.fn('daemon/collaboration/handleAskReopen')
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
       const activeLease = yield* ws.store.getActiveLease()
-      yield* authorizeControlWrite(caller, activeLease)
+      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
+        ? yield* ws.store.getAssignment(caller.value.mateId)
+        : Option.none()
+      const resolvedCaller = yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'ask.reopen')
+      const askOpt = yield* ws.store.getAsk(askId)
+      if (Option.isNone(askOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Ask ${askId} not found.` })
+      const ask = askOpt.value
+      if (resolvedCaller._tag === 'Mate' && (ask.asker._tag !== 'Mate' || ask.asker.mateId !== resolvedCaller.mateId)) {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: `Mate ${resolvedCaller.mateId} can only reopen its own asks.`,
+        })
+      }
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'ask.reopen',
         fingerprint: {
-          caller: Option.getOrNull(caller),
+          caller: resolvedCaller,
           askId,
           reason: payload.reason,
         },
         responseSchema: AskReopenResponse,
         execute: Effect.gen(function* () {
-          const askOpt = yield* ws.store.getAsk(askId)
-          if (Option.isNone(askOpt))
-            return yield* Fault.make({ code: 'NOT_FOUND', message: `Ask ${askId} not found.` })
+          if (ask.trackId !== undefined) {
+            const trackOpt = yield* ws.store.getTrack(ask.trackId)
+            if (Option.isNone(trackOpt) || trackOpt.value.status === 'retired') {
+              return yield* Fault.make({
+                code: 'INVALID_STATE',
+                message: `Cannot reopen ask ${askId}: track ${ask.trackId} is retired or missing.`,
+              })
+            }
+          }
+          if (ask.asker._tag === 'Mate') {
+            const mateOpt = yield* ws.store.getMate(ask.asker.mateId)
+            if (Option.isNone(mateOpt) || mateOpt.value.status === 'ended') {
+              return yield* Fault.make({
+                code: 'INVALID_STATE',
+                message: `Cannot reopen ask ${askId}: mate ${ask.asker.mateId} is ended or missing.`,
+              })
+            }
+          }
           const at = yield* ws.store.nowMillis
-          const reopened = yield* prepareAskReopen({ ask: askOpt.value, at })
+          const reopened = yield* prepareAskReopen({ ask, at })
           yield* ws.store.updateAsk(reopened)
           const revision = yield* ws.store.appendAudit({
             verb: 'ask.reopen',

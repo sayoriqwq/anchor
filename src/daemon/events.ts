@@ -24,12 +24,20 @@ function toNat(value: number): Nat {
     : (0 as Nat)
 }
 
-function inboxItemToNudgeCandidate(item: InboxItem): NudgeCandidate {
+function inboxItemToNudgeCandidate(
+  item: InboxItem,
+  askVersionById: ReadonlyMap<string, number>,
+  deliverUpdatedAtById: ReadonlyMap<string, number>,
+): NudgeCandidate {
   switch (item._tag) {
-    case 'AskWaitingUser':
-      return { id: `ask:${item.askId}`, urgent: false, summary: `Ask ${item.askId}: ${item.question}` }
-    case 'DeliverWaitingUser':
-      return { id: `deliver:${item.deliverId}`, urgent: false, summary: `Deliver ${item.deliverId} ready for acceptance` }
+    case 'AskWaitingUser': {
+      const v = askVersionById.get(item.askId) ?? 1
+      return { id: `ask:${item.askId}:v${v}`, urgent: false, summary: `Ask ${item.askId}: ${item.question}` }
+    }
+    case 'DeliverWaitingUser': {
+      const ts = deliverUpdatedAtById.get(item.deliverId) ?? 0
+      return { id: `deliver:${item.deliverId}:${ts}`, urgent: false, summary: `Deliver ${item.deliverId} ready for acceptance` }
+    }
     case 'WakeNeedsRelay':
       return { id: `relay:${item.wakeId}`, urgent: true, summary: `NeedsRelay ${item.wakeId}: ${item.reason}` }
     case 'WakeUnknownCheck':
@@ -46,12 +54,14 @@ const loadInboxCandidates = Effect.fn('daemon/events/loadInboxCandidates')(funct
       const delivers = yield* ws.store.listDelivers()
       const allWakes = yield* ws.store.listAllWakes()
       const notices = yield* ws.store.listNotices()
+      const askVersionById = new Map(Array.map(asks, a => [a.askId, a.version] as const))
+      const deliverUpdatedAtById = new Map(Array.map(delivers, d => [d.deliverId, d.updatedAt] as const))
       return Array.map(deriveInbox({
         asks,
         delivers,
         wakes: allWakes,
         notices,
-      }), inboxItemToNudgeCandidate)
+      }), item => inboxItemToNudgeCandidate(item, askVersionById, deliverUpdatedAtById))
     }),
   )
 })
@@ -255,7 +265,7 @@ export const EventsHandlersLive = HttpApiBuilder.group(
               )
 
               return nudgeStream !== undefined
-                ? Stream.merge(eventsStream, nudgeStream)
+                ? Stream.merge(eventsStream, nudgeStream, { haltStrategy: 'left' })
                 : eventsStream
             }),
           )

@@ -44,7 +44,7 @@ Anchor v2 已彻底移除 `mailbox_pull` / `mailbox_ack`：
    anchor track summary <trackId> '一句话当前进展' -w <ws> --mate <mateId> --gen <N>
    ```
 3. **向 user 提问与协调分流**：
-   - 需要 user 拍板或输入：`anchor ask open <askId> -w <ws> --mate <mateId> --gen <N> [--track <trackId>] [-q '聚焦未知的问题'] [--option 'id:label:tradeoff']`
+   - 需要 user 拍板或输入：`anchor ask open <askId> -w <ws> --mate <mateId> --gen <N> [--track <trackId>] -q '聚焦未知的问题' [--option 'id:label:tradeoff']`
    - 重开已答复的 Ask：`anchor ask reopen <askId> -w <ws> --mate <mateId> --gen <N> --reason '原因'`
    - 跨 Track 依赖或转交 user 在本会话对另一条 Track 的答复（严禁直接联系其他 Mate）：
      ```sh

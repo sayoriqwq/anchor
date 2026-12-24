@@ -173,7 +173,12 @@ export const prepareDeliverSubmit = Effect.fn('core/delivers/prepareDeliverSubmi
 })
 
 function isUserAcceptanceBound(deliver: Deliver): boolean {
-  return deliver.to === 'user' || Array.some(deliver.progression, e => e._tag === 'EscalatedToUser')
+  return deliver.to === 'user'
+    || (deliver.state._tag === 'Open' && deliver.state.currentTurn === 'user')
+    || Array.some(
+      deliver.progression,
+      e => e._tag === 'EscalatedToUser' || (e._tag === 'EvidenceRequested' && e.returnTo === 'user'),
+    )
 }
 
 export const prepareDeliverEvidenceRequest = Effect.fn('core/delivers/prepareDeliverEvidenceRequest')(function* (input: {
@@ -256,6 +261,9 @@ export const prepareDeliverEvidenceRequest = Effect.fn('core/delivers/prepareDel
       callbackHint(input.workspaceId, wakeTarget, input.deliver.trackId),
       `Deliver Evidence Requested (${input.deliver.deliverId}, by: ${by}, via: ${via})`,
       input.request,
+      ...(input.quote !== undefined
+        ? [`[User Quote]: ${input.quote}`]
+        : []),
     ]
     const message = yield* decodeText(Array.join(lines, '\n')).pipe(
       Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),

@@ -130,6 +130,9 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
     return yield* Effect.failCause(preExit.cause)
   }
 
+  if (payload.preset !== undefined)
+    yield* presetResolver.getPreset(payload.preset)
+
   if (Option.isNone(lifecycleOpt)) {
     return yield* Fault.make({
       code: 'UNAVAILABLE',
@@ -277,6 +280,8 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
   let prepared: PreparedManagedState | undefined
   let resolvedTarget: AssignmentTarget
   if (payload.target._tag === 'Managed') {
+    if (payload.target.preset !== undefined)
+      yield* presetResolver.getPreset(payload.target.preset)
     if (Option.isNone(lifecycleOpt)) {
       return yield* Fault.make({
         code: 'UNAVAILABLE',

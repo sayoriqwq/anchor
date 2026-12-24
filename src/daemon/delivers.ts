@@ -246,7 +246,9 @@ export const handleDeliverEvidence = Effect.fn('daemon/delivers/handleDeliverEvi
             mateId: deliver.mateId,
             trackId: deliver.trackId,
             caller,
-            payload: { deliverId, action: payload._tag },
+            payload: payload._tag === 'Request'
+              ? { deliverId, action: payload._tag, quote: payload.quote ?? null }
+              : { deliverId, action: payload._tag },
           })
           const prepared = payload._tag === 'Request'
             ? yield* prepareDeliverEvidenceRequest({
@@ -542,6 +544,20 @@ export const handleDeliverReopen = Effect.fn('daemon/delivers/handleDeliverReope
           if (Option.isNone(deliverOpt))
             return yield* Fault.make({ code: 'NOT_FOUND', message: `Deliver ${deliverId} not found.` })
           const deliver = deliverOpt.value
+          const trackOpt = yield* ws.store.getTrack(deliver.trackId)
+          if (Option.isNone(trackOpt) || trackOpt.value.status === 'retired') {
+            return yield* Fault.make({
+              code: 'INVALID_STATE',
+              message: `Cannot reopen deliver ${deliverId}: track ${deliver.trackId} is retired or missing.`,
+            })
+          }
+          const mateOpt = yield* ws.store.getMate(deliver.mateId)
+          if (Option.isNone(mateOpt) || mateOpt.value.status === 'ended') {
+            return yield* Fault.make({
+              code: 'INVALID_STATE',
+              message: `Cannot reopen deliver ${deliverId}: mate ${deliver.mateId} is ended or missing.`,
+            })
+          }
           const trackDelivers = yield* ws.store.listDeliversByTrack(deliver.trackId)
           const at = yield* ws.store.nowMillis
           const reopened = yield* prepareDeliverReopen({
@@ -696,8 +712,6 @@ export const handleAssignmentUnbind = Effect.fn('daemon/delivers/handleAssignmen
     reason: payload.reason,
   }
 
-  const presence = yield* ws.presence.get(mateStationKey(mateId))
-
   const txResult = yield* withStationLock(
     ws.stationLocks,
     mateStationKey(mateId),
@@ -727,6 +741,7 @@ export const handleAssignmentUnbind = Effect.fn('daemon/delivers/handleAssignmen
                 message: `Mate ${mateId} assignment is already Unbound.`,
               })
             }
+            const presence = yield* ws.presence.get(mateStationKey(mateId))
             if (existing.state._tag === 'Managed' && presence.status === 'busy') {
               return yield* Fault.make({
                 code: 'CONFLICT',
@@ -811,8 +826,6 @@ export const handleMateEnd = Effect.fn('daemon/delivers/handleMateEnd')(function
     reason: payload.reason,
   }
 
-  const presence = yield* ws.presence.get(mateStationKey(mateId))
-
   const txResult = yield* withStationLock(
     ws.stationLocks,
     mateStationKey(mateId),
@@ -851,6 +864,7 @@ export const handleMateEnd = Effect.fn('daemon/delivers/handleMateEnd')(function
             let managedHandle: ManagedCliHandle | undefined
             if (Option.isSome(existingAssign) && existingAssign.value.state._tag !== 'Unbound') {
               if (existingAssign.value.state._tag === 'Managed') {
+                const presence = yield* ws.presence.get(mateStationKey(mateId))
                 if (presence.status === 'busy') {
                   return yield* Fault.make({
                     code: 'CONFLICT',

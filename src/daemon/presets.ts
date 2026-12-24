@@ -44,7 +44,18 @@ export const loadPresetMap = Effect.fn('daemon/presets/loadPresetMap')(function*
 export function makePresetResolverFromMap(presets: PresetMap): PresetResolver {
   const hasConfiguredPresets = Record.keys(presets).length > 0
   return PresetResolverService.of({
-    getPreset: preset => Effect.succeed(Record.get(presets, preset)),
+    getPreset: (preset) => {
+      const matched = Record.get(presets, preset)
+      if (Option.isNone(matched) && hasConfiguredPresets) {
+        return Effect.fail(
+          Fault.make({
+            code: 'INVALID_STATE',
+            message: `Unknown preset "${preset}" (not defined in presets.json).`,
+          }),
+        )
+      }
+      return Effect.succeed(matched)
+    },
     resolveForBinding: (binding, preset) => {
       if (preset !== undefined) {
         const matched = Record.get(presets, preset)

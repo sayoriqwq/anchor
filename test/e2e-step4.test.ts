@@ -513,6 +513,17 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
             },
           })
           expect(retired.track.status).toBe('retired')
+
+          // Reopening a deliver on a retired track MUST be rejected (INVALID_STATE)
+          const reopenRetiredDeliver = yield* board.rest
+            .deliverReopen({
+              params: { workspaceId: wsId, deliverId: d3Id },
+              payload: { opId: yield* decodeOpId('op-reopen-retired-t1'), reason: yield* decodeText('After retire') },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(reopenRetiredDeliver)).toBe(true)
+          if (Result.isFailure(reopenRetiredDeliver) && reopenRetiredDeliver.failure._tag === 'Fault')
+            expect(reopenRetiredDeliver.failure.code).toBe('INVALID_STATE')
           const viewAfterT1Retire = yield* board.rest.view({
             params: { workspaceId: wsId },
           })
