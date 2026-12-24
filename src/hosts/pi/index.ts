@@ -168,7 +168,6 @@ type ExtensionModeConfig
     readonly mode: 'firstmate'
     readonly workspaceId: WorkspaceId
     readonly holderId: string | undefined
-    readonly autoDiscovered?: boolean | undefined
   }
   | {
     readonly mode: 'mate'
@@ -338,155 +337,205 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
     runEffect: eff => runtime.runPromise(eff),
   })
 
+  const resolveOnDemandWorkspaceContext = (ctx: ExtensionContext) =>
+    Effect.gen(function* () {
+      const currentOpt = activeToolContext
+      if (Option.isSome(currentOpt))
+        return Option.some(currentOpt.value)
+      const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
+        Effect.orElseSucceed(() => Option.none()),
+      )
+      if (Option.isNone(discovered))
+        return Option.none<ActivePiToolContext>()
+      const paths = yield* resolveAnchorPaths()
+      const surfaceCfg = yield* loadSurfaceConfig(paths.configDir).pipe(
+        Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
+      )
+      const effectiveHerdr = resolveEffectiveHerdrSession(surfaceCfg, discovered.value.workspaceId)
+      const surface = options?.surface !== undefined
+        ? options.surface
+        : yield* makeHerdrTerminalSurface({
+          enabled: effectiveHerdr.enabled,
+          session: effectiveHerdr.session,
+        })
+      const herdrPaneOpt = yield* Config.option(Config.String('HERDR_PANE_ID')).pipe(
+        Effect.orElseSucceed(() => Option.none<string>()),
+      )
+      const herdrPaneId = Option.isSome(herdrPaneOpt) && String.trim(herdrPaneOpt.value).length > 0
+        ? String.trim(herdrPaneOpt.value)
+        : undefined
+      const holderOpt = yield* Config.option(Config.String('ANCHOR_HOLDER_ID')).pipe(
+        Effect.orElseSucceed(() => Option.none<string>()),
+      )
+      return Option.some<ActivePiToolContext>({
+        socketPath: paths.socketPath,
+        configDir: paths.configDir,
+        workspaceId: discovered.value.workspaceId,
+        workspaceRoot: discovered.value.rootPath,
+        cwd: ctx.cwd,
+        herdrSession: effectiveHerdr.session,
+        herdrPaneId,
+        holderIdHint: Option.getOrUndefined(holderOpt),
+        surface,
+        role: { _tag: 'Observer' },
+      })
+    }).pipe(Effect.orElseSucceed(() => Option.none<ActivePiToolContext>()))
+
   pi.registerCommand('crew', {
     description: 'Open Anchor Crew interactive Inbox & Now board',
-    handler: (_args, ctx) => {
-      const toolCtxOpt = activeToolContext
-      if (Option.isNone(toolCtxOpt)) {
-        ctx.ui.notify('Anchor Crew: session is not bound to an initialized workspace.', 'warning')
-        return Promise.resolve()
-      }
-      const toolCtx = toolCtxOpt.value
-      const promptUi = makePiPromptUi(ctx)
+    handler: (_args, ctx) =>
+      runtime.runPromise(resolveOnDemandWorkspaceContext(ctx)).then((toolCtxOpt) => {
+        if (Option.isNone(toolCtxOpt)) {
+          ctx.ui.notify('Anchor Crew: 当前目录未初始化 Anchor 工作区。', 'warning')
+          return Promise.resolve()
+        }
+        const toolCtx = toolCtxOpt.value
+        const promptUi = makePiPromptUi(ctx)
 
-      const withBoardClient = <A, E>(
-        run: (client: Effect.Success<ReturnType<typeof makeScopedAnchorUdsClient>>) => Effect.Effect<A, E>,
-      ) =>
-        runtime.runPromise(
-          Effect.scoped(
+        const withBoardClient = <A, E>(
+          run: (client: Effect.Success<ReturnType<typeof makeScopedAnchorUdsClient>>) => Effect.Effect<A, E>,
+        ) =>
+          runtime.runPromise(
+            Effect.scoped(
+              Effect.gen(function* () {
+                const client = yield* makeScopedAnchorUdsClient({
+                  socketPath: toolCtx.socketPath,
+                  caller: { _tag: 'Board' },
+                })
+                return yield* run(client)
+              }),
+            ),
+          )
+
+        const loadView = () =>
+          withBoardClient(client =>
             Effect.gen(function* () {
-              const client = yield* makeScopedAnchorUdsClient({
-                socketPath: toolCtx.socketPath,
-                caller: { _tag: 'Board' },
+              const rootPath = yield* decodeText(toolCtx.workspaceRoot)
+              yield* client.rest.workspaceOpen({
+                payload: { rootPath },
               })
-              return yield* run(client)
+              return yield* client.rest.view({
+                params: { workspaceId: toolCtx.workspaceId },
+              })
             }),
-          ),
-        )
+          )
 
-      const loadView = () =>
-        withBoardClient(client =>
-          client.rest.view({
-            params: { workspaceId: toolCtx.workspaceId },
-          }),
-        )
-
-      const runBoardLoop = (): Promise<void> =>
-        loadView().then((view): Promise<void> => {
-          if (!ctx.hasUI) {
-            ctx.ui.notify(
-              `Anchor ${view.workspaceId}: inbox=${view.inbox.length} waiting=${view.waiting.length} mates=${view.mates.length}`,
-              'info',
-            )
-            return Promise.resolve()
-          }
-
-          let latestView = view
-          let closed = false
-          let overlaySseFiber: Fiber.Fiber<void, never> | undefined
-          let stopPromise: Promise<void> | undefined
-          const stopOverlaySse = (): Promise<void> => {
-            closed = true
-            if (stopPromise !== undefined)
-              return stopPromise
-            const running = overlaySseFiber
-            overlaySseFiber = undefined
-            if (running === undefined)
+        const runBoardLoop = (): Promise<void> =>
+          loadView().then((view): Promise<void> => {
+            if (!ctx.hasUI) {
+              ctx.ui.notify(
+                `Anchor ${view.workspaceId}: inbox=${view.inbox.length} waiting=${view.waiting.length} mates=${view.mates.length}`,
+                'info',
+              )
               return Promise.resolve()
-            stopPromise = runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
-            return stopPromise
-          }
+            }
 
-          return ctx.ui
-            .custom<CrewBoardAction>((tui, theme, _kb, done) => {
-              const component = createCrewBoardComponent(
-                view,
-                (action) => {
-                  void stopOverlaySse()
-                  done(action)
-                },
-                adaptPiTheme(theme),
-              )
-              const tuiHandle = Predicate.isObject(tui)
-                ? (tui as TuiRenderHandle)
-                : undefined
-
-              overlaySseFiber = runtime.runFork(
-                Effect.scoped(
-                  Effect.gen(function* () {
-                    const client = yield* makeScopedAnchorUdsClient({
-                      socketPath: toolCtx.socketPath,
-                      caller: { _tag: 'Board' },
-                    })
-                    const stream = yield* client.events.subscribe({
-                      params: { workspaceId: toolCtx.workspaceId },
-                      query: { role: 'board' },
-                    })
-                    yield* Stream.runForEach(stream, event =>
-                      Effect.gen(function* () {
-                        if (closed || event._tag !== 'Invalidated')
-                          return
-                        const latest = yield* client.rest.view({
-                          params: { workspaceId: toolCtx.workspaceId },
-                        }).pipe(Effect.option)
-                        if (Option.isSome(latest) && !closed) {
-                          latestView = latest.value
-                          component.updateView(latest.value)
-                          if (tuiHandle !== undefined && Predicate.isFunction(tuiHandle.requestRender))
-                            tuiHandle.requestRender()
-                        }
-                      }))
-                  }),
-                ).pipe(Effect.orElseSucceed(() => undefined)),
-              )
-
-              return component
-            })
-            .finally(() => stopOverlaySse())
-            .then((action): Promise<void> => {
-              if (action._tag === 'Close')
+            let latestView = view
+            let closed = false
+            let overlaySseFiber: Fiber.Fiber<void, never> | undefined
+            let stopPromise: Promise<void> | undefined
+            const stopOverlaySse = (): Promise<void> => {
+              closed = true
+              if (stopPromise !== undefined)
+                return stopPromise
+              const running = overlaySseFiber
+              overlaySseFiber = undefined
+              if (running === undefined)
                 return Promise.resolve()
-              if (action._tag === 'Refresh')
-                return runBoardLoop()
+              stopPromise = runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
+              return stopPromise
+            }
 
-              return withBoardClient(client =>
-                executeCrewBoardAction({
-                  client,
-                  workspaceId: toolCtx.workspaceId,
-                  view: latestView,
-                  action,
-                  ui: promptUi,
-                  onFocusFirstmate: () =>
-                    toolCtx.surface.focusStation({
-                      workspaceRoot: toolCtx.workspaceRoot,
-                      displayAgent: 'firstmate',
-                      herdrSession: toolCtx.herdrSession,
-                    }),
-                  onFocusMate: (mateId, herdrTabId) =>
-                    toolCtx.surface.focusStation({
-                      workspaceRoot: toolCtx.workspaceRoot,
-                      displayAgent: mateId,
-                      herdrTabId,
-                      herdrSession: toolCtx.herdrSession,
-                    }),
-                }),
-              )
-                .then((outcome): Promise<void> => {
-                  if (outcome.closeAfter)
-                    return Promise.resolve()
-                  return runBoardLoop()
-                })
-                .catch((err) => {
-                  ctx.ui.notify(`Anchor Crew action failed: ${globalThis.String(err)}`, 'error')
-                  return runBoardLoop()
-                })
-            })
-        }).catch((err) => {
-          ctx.ui.notify(`Anchor Crew error: ${globalThis.String(err)}`, 'error')
-        })
+            return ctx.ui
+              .custom<CrewBoardAction>((tui, theme, _kb, done) => {
+                const component = createCrewBoardComponent(
+                  view,
+                  (action) => {
+                    void stopOverlaySse()
+                    done(action)
+                  },
+                  adaptPiTheme(theme),
+                )
+                const tuiHandle = Predicate.isObject(tui)
+                  ? (tui as TuiRenderHandle)
+                  : undefined
 
-      return runBoardLoop()
-    },
+                overlaySseFiber = runtime.runFork(
+                  Effect.scoped(
+                    Effect.gen(function* () {
+                      const client = yield* makeScopedAnchorUdsClient({
+                        socketPath: toolCtx.socketPath,
+                        caller: { _tag: 'Board' },
+                      })
+                      const stream = yield* client.events.subscribe({
+                        params: { workspaceId: toolCtx.workspaceId },
+                        query: { role: 'board' },
+                      })
+                      yield* Stream.runForEach(stream, event =>
+                        Effect.gen(function* () {
+                          if (closed || event._tag !== 'Invalidated')
+                            return
+                          const latest = yield* client.rest.view({
+                            params: { workspaceId: toolCtx.workspaceId },
+                          }).pipe(Effect.option)
+                          if (Option.isSome(latest) && !closed) {
+                            latestView = latest.value
+                            component.updateView(latest.value)
+                            if (tuiHandle !== undefined && Predicate.isFunction(tuiHandle.requestRender))
+                              tuiHandle.requestRender()
+                          }
+                        }))
+                    }),
+                  ).pipe(Effect.orElseSucceed(() => undefined)),
+                )
+
+                return component
+              })
+              .finally(() => stopOverlaySse())
+              .then((action): Promise<void> => {
+                if (action._tag === 'Close')
+                  return Promise.resolve()
+                if (action._tag === 'Refresh')
+                  return runBoardLoop()
+
+                return withBoardClient(client =>
+                  executeCrewBoardAction({
+                    client,
+                    workspaceId: toolCtx.workspaceId,
+                    view: latestView,
+                    action,
+                    ui: promptUi,
+                    onFocusFirstmate: () =>
+                      toolCtx.surface.focusStation({
+                        workspaceRoot: toolCtx.workspaceRoot,
+                        displayAgent: 'firstmate',
+                        herdrSession: toolCtx.herdrSession,
+                      }),
+                    onFocusMate: (mateId, herdrTabId) =>
+                      toolCtx.surface.focusStation({
+                        workspaceRoot: toolCtx.workspaceRoot,
+                        displayAgent: mateId,
+                        herdrTabId,
+                        herdrSession: toolCtx.herdrSession,
+                      }),
+                  }),
+                )
+                  .then((outcome): Promise<void> => {
+                    if (outcome.closeAfter)
+                      return Promise.resolve()
+                    return runBoardLoop()
+                  })
+                  .catch((err) => {
+                    ctx.ui.notify(`Anchor Crew action failed: ${globalThis.String(err)}`, 'error')
+                    return runBoardLoop()
+                  })
+              })
+          }).catch((err) => {
+            ctx.ui.notify(`Anchor Crew error: ${globalThis.String(err)}`, 'error')
+          })
+
+        return runBoardLoop()
+      }),
   })
 
   const clearHerdrLabelIfActive = (
@@ -662,60 +711,16 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
       lifecycleQueue = lifecycleQueue.then(() =>
         runtime.runPromise(
           Effect.gen(function* () {
-            const resolvedBase = yield* Effect.gen(function* () {
-              const currentOpt = activeToolContext
-              if (Option.isSome(currentOpt)) {
-                if (currentOpt.value.role._tag === 'Mate')
-                  return { _tag: 'Error' as const, message: 'Mate 会话不能接管 Firstmate 租约。' }
-                return { _tag: 'Ready' as const, base: currentOpt.value }
-              }
-              const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
-                Effect.orElseSucceed(() => Option.none()),
-              )
-              if (Option.isNone(discovered))
-                return { _tag: 'Error' as const, message: '当前目录未初始化 Anchor 工作区，无法接管 Firstmate。' }
-              const paths = yield* resolveAnchorPaths()
-              const surfaceCfg = yield* loadSurfaceConfig(paths.configDir).pipe(
-                Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
-              )
-              const effectiveHerdr = resolveEffectiveHerdrSession(surfaceCfg, discovered.value.workspaceId)
-              const surface = options?.surface !== undefined
-                ? options.surface
-                : yield* makeHerdrTerminalSurface({
-                  enabled: effectiveHerdr.enabled,
-                  session: effectiveHerdr.session,
-                })
-              const herdrPaneOpt = yield* Config.option(Config.String('HERDR_PANE_ID')).pipe(
-                Effect.orElseSucceed(() => Option.none<string>()),
-              )
-              const herdrPaneId = Option.isSome(herdrPaneOpt) && String.trim(herdrPaneOpt.value).length > 0
-                ? String.trim(herdrPaneOpt.value)
-                : undefined
-              const holderOpt = yield* Config.option(Config.String('ANCHOR_HOLDER_ID')).pipe(
-                Effect.orElseSucceed(() => Option.none<string>()),
-              )
-              const base: ActivePiToolContext = {
-                socketPath: paths.socketPath,
-                configDir: paths.configDir,
-                workspaceId: discovered.value.workspaceId,
-                workspaceRoot: discovered.value.rootPath,
-                cwd: ctx.cwd,
-                herdrSession: effectiveHerdr.session,
-                herdrPaneId,
-                holderIdHint: Option.getOrUndefined(holderOpt),
-                surface,
-                role: { _tag: 'Observer' },
-              }
-              return { _tag: 'Ready' as const, base }
-            }).pipe(
-              Effect.orElseSucceed(err => ({ _tag: 'Error' as const, message: `无法解析 Anchor 工作区：${globalThis.String(err)}` })),
-            )
-
-            if (resolvedBase._tag === 'Error') {
-              ctx.ui.notify(resolvedBase.message, 'warning')
+            const resolvedOpt = yield* resolveOnDemandWorkspaceContext(ctx)
+            if (Option.isNone(resolvedOpt)) {
+              ctx.ui.notify('当前目录未初始化 Anchor 工作区，无法接管 Firstmate。', 'warning')
               return
             }
-            const baseCtx = resolvedBase.base
+            const baseCtx = resolvedOpt.value
+            if (baseCtx.role._tag === 'Mate') {
+              ctx.ui.notify('Mate 会话不能接管 Firstmate 租约。', 'warning')
+              return
+            }
 
             const surfaceCfg = yield* loadSurfaceConfig(baseCtx.configDir).pipe(
               Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
@@ -933,42 +938,20 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
       .then(() => {
         const myToken = ++activeToken
         const bindEffect = Effect.gen(function* () {
-          const explicitOpt = yield* readExplicitExtensionConfig
-          let cfgOpt: Option.Option<ExtensionModeConfig> = explicitOpt
-          let matchedRoot = Option.none<string>()
-
-          if (Option.isSome(explicitOpt)) {
-            const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
-              Effect.orElseSucceed(() => Option.none()),
-            )
-            if (Option.isSome(discovered) && discovered.value.workspaceId === explicitOpt.value.workspaceId)
-              matchedRoot = Option.some(discovered.value.rootPath)
-          }
-          else {
-            const explicitMate = yield* Config.option(Config.String('ANCHOR_MATE'))
-            const explicitWs = yield* Config.option(Config.String('ANCHOR_WORKSPACE'))
-            if (Option.isNone(explicitMate) && Option.isNone(explicitWs)) {
-              const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
-                Effect.orElseSucceed(() => Option.none()),
-              )
-              if (Option.isSome(discovered)) {
-                cfgOpt = Option.some<ExtensionModeConfig>({
-                  mode: 'firstmate',
-                  workspaceId: discovered.value.workspaceId,
-                  holderId: undefined,
-                  autoDiscovered: true,
-                })
-                matchedRoot = Option.some(discovered.value.rootPath)
-              }
-            }
-          }
-
+          const cfgOpt = yield* readExplicitExtensionConfig
           if (Option.isNone(cfgOpt)) {
             syncAnchorActiveTools(pi, registeredTools, undefined)
             return Option.none<Effect.Effect<void, never, never>>()
           }
 
           const cfg = cfgOpt.value
+          const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
+            Effect.orElseSucceed(() => Option.none()),
+          )
+          const matchedRoot = Option.isSome(discovered) && discovered.value.workspaceId === cfg.workspaceId
+            ? Option.some(discovered.value.rootPath)
+            : Option.none<string>()
+
           const paths = yield* resolveAnchorPaths()
           const surfaceCfg = yield* loadSurfaceConfig(paths.configDir).pipe(
             Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
@@ -990,7 +973,7 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
 
           if (cfg.mode === 'firstmate') {
             const resolvedHolder = cfg.holderId ?? `pi-firstmate-${cfg.workspaceId}-${ctx.sessionManager.getSessionFile() ?? pid}`
-            const leaseResultOpt = yield* Effect.scoped(
+            const leaseResult = yield* Effect.scoped(
               Effect.gen(function* () {
                 const client = yield* makeScopedAnchorUdsClient({
                   socketPath: paths.socketPath,
@@ -1029,18 +1012,8 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
                 }
                 return acquired
               }),
-            ).pipe(
-              cfg.autoDiscovered === true
-                ? Effect.option
-                : Effect.map(Option.some),
             )
 
-            if (Option.isNone(leaseResultOpt)) {
-              syncAnchorActiveTools(pi, registeredTools, undefined)
-              return Option.none<Effect.Effect<void, never, never>>()
-            }
-
-            const leaseResult = leaseResultOpt.value
             if (!leaseResult.acquired) {
               const observerRole: PiToolRole = { _tag: 'Observer' }
               activeToolContext = Option.some({

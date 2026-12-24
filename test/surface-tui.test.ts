@@ -30,7 +30,9 @@ import { formatPlainCrewText, runOpenWorkspace } from '@/hosts/cli/surface-comma
 import anchorPiExtension from '@/hosts/pi/index'
 import { loadSurfaceConfig, suggestWorkspaceIdFromDir, SURFACE_CONFIG_FILENAME } from '@/hosts/surface/config'
 import {
+  buildFirstmatePaneCommand,
   findClaimableIdlePaneInSnapshot,
+  findCurrentInPlaceFirstmatePane,
   findLiveFirstmateTabInSnapshot,
   isIdleShellProcessInfo,
   makeNullTerminalSurface,
@@ -38,7 +40,6 @@ import {
   parseHerdrPluginContextJson,
   parseHerdrSnapshotJson,
   TerminalSurface,
-  toHerdrAgentName,
 } from '@/hosts/surface/terminal'
 import { executeCrewBoardAction } from '@/hosts/tui/board-actions'
 import {
@@ -1062,7 +1063,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         }),
       ))
 
-    it.effect('auto-discovers workspace on bare pi, synchronously activates role tools, yields Observer, reports Herdr label, notifies on Nudge, and live-refreshes Pi /crew over SSE', () =>
+    it.effect('keeps bare pi pure/independent, activates Firstmate only on explicit env, allows on-demand /crew and /takeover, reports/clears Herdr labels, and notifies on Nudge', () =>
       Effect.scoped(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem
@@ -1108,12 +1109,50 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             daemonScope,
           )
 
-          const envLayerWithPane = Layer.succeed(
+          const bareEnvLayer = Layer.succeed(
             ConfigProvider.ConfigProvider,
             ConfigProvider.fromEnv({
               env: {
                 ANCHOR_RUNTIME: runtimeDir,
                 XDG_CONFIG_HOME: configHome,
+                HERDR_PANE_ID: 'pane-bare',
+              },
+            }),
+          )
+
+          const spyBare = makeMemoryTerminalSurface({ enabled: true })
+          const hostBare = makeFakePiHost({
+            cwd: nestedDir,
+            sessionFile: path.join(sandbox, 's-bare.jsonl'),
+            deferCustomClose: true,
+            models: [
+              { provider: 'opencode-go', id: 'deepseek-v4.1-flash' },
+              { provider: 'openai', id: 'gpt-6.3-astra' },
+            ],
+            onSelect: (title, choices) =>
+              Str.includes('接管')(title)
+                ? Option.getOrUndefined(Array.findFirst(choices, c => Str.includes('gpt-astra')(c)))
+                : choices[0],
+            onInput: () => '通过 SSE 刷新后直接选选项',
+          })
+          anchorPiExtension(hostBare.pi, { surface: spyBare.surface, extraLayer: bareEnvLayer })
+          yield* Effect.addFinalizer(() =>
+            hostBare.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
+          )
+          yield* hostBare.emit('session_start')
+
+          expect(hostBare.getActiveTools()).toEqual(['read', 'bash'])
+          expect(spyBare.reportedLabels.length).toBe(0)
+          expect(hostBare.notifications.length).toBe(0)
+
+          const explicitFmEnv1 = Layer.succeed(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromEnv({
+              env: {
+                ANCHOR_RUNTIME: runtimeDir,
+                XDG_CONFIG_HOME: configHome,
+                ANCHOR_WORKSPACE: wsId,
+                ANCHOR_ROLE: 'firstmate',
                 HERDR_PANE_ID: 'pane-fm-1',
               },
             }),
@@ -1125,7 +1164,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             sessionFile: path.join(sandbox, 's1.jsonl'),
             customAction: { _tag: 'FocusFirstmate' },
           })
-          anchorPiExtension(host1.pi, { surface: spy1.surface, extraLayer: envLayerWithPane })
+          anchorPiExtension(host1.pi, { surface: spy1.surface, extraLayer: explicitFmEnv1 })
           yield* Effect.addFinalizer(() =>
             host1.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
           )
@@ -1147,34 +1186,25 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             { paneId: 'pane-fm-1', displayAgent: 'firstmate' },
           ])
 
-          const envLayerWithPane2 = Layer.succeed(
+          const explicitFmEnv2 = Layer.succeed(
             ConfigProvider.ConfigProvider,
             ConfigProvider.fromEnv({
               env: {
                 ANCHOR_RUNTIME: runtimeDir,
                 XDG_CONFIG_HOME: configHome,
+                ANCHOR_WORKSPACE: wsId,
+                ANCHOR_ROLE: 'firstmate',
                 HERDR_PANE_ID: 'pane-fm-2',
               },
             }),
           )
 
-          let overlayCycles = 0
           const spy2 = makeMemoryTerminalSurface({ enabled: true })
           const host2 = makeFakePiHost({
             cwd: wsRoot,
             sessionFile: path.join(sandbox, 's2.jsonl'),
-            deferCustomClose: true,
-            models: [
-              { provider: 'opencode-go', id: 'deepseek-v4.1-flash' },
-              { provider: 'openai', id: 'gpt-6.3-astra' },
-            ],
-            onSelect: (title, choices) =>
-              Str.includes('接管')(title)
-                ? Option.getOrUndefined(Array.findFirst(choices, c => Str.includes('gpt-astra')(c)))
-                : choices[0],
-            onInput: () => '通过 SSE 刷新后直接选选项',
           })
-          anchorPiExtension(host2.pi, { surface: spy2.surface, extraLayer: envLayerWithPane2 })
+          anchorPiExtension(host2.pi, { surface: spy2.surface, extraLayer: explicitFmEnv2 })
           yield* Effect.addFinalizer(() =>
             host2.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
           )
@@ -1188,22 +1218,23 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             cwd: outsideDir,
             sessionFile: path.join(sandbox, 's3.jsonl'),
           })
-          anchorPiExtension(host3.pi, { surface: spy3.surface, extraLayer: envLayerWithPane })
+          anchorPiExtension(host3.pi, { surface: spy3.surface, extraLayer: bareEnvLayer })
           yield* Effect.addFinalizer(() =>
             host3.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
           )
           yield* host3.emit('session_start')
           expect(host3.getActiveTools()).toEqual(['read', 'bash'])
 
-          const crewCmd2 = host2.commands.crew
-          expect(crewCmd2).toBeDefined()
-          const overlayPromise = crewCmd2!.handler('', host2.ctx)
+          let overlayCycles = 0
+          const crewCmdBare = hostBare.commands.crew
+          expect(crewCmdBare).toBeDefined()
+          const overlayPromise = crewCmdBare!.handler('', hostBare.ctx)
           for (let i = 0; i < 40; i++) {
-            if (host2.getOverlayOpenCount() >= 1)
+            if (hostBare.getOverlayOpenCount() >= 1)
               break
             yield* Effect.sleep('20 millis')
           }
-          expect(host2.getOverlayOpenCount()).toBe(1)
+          expect(hostBare.getOverlayOpenCount()).toBe(1)
 
           const board = yield* makeScopedAnchorUdsClient({
             socketPath: paths.socketPath,
@@ -1249,24 +1280,24 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           })
 
           for (let i = 0; i < 60; i++) {
-            const rendered = Array.join(host2.renderCurrentOverlay(80), '\n')
+            const rendered = Array.join(hostBare.renderCurrentOverlay(80), '\n')
             if (spy1.notifications.length > 0 && Str.includes('Inbox (1)')(rendered))
               break
             yield* Effect.sleep('50 millis')
           }
           expect(spy1.notifications.length).toBeGreaterThanOrEqual(1)
           expect(spy1.notifications[0]?.title).toBe('Anchor')
-          expect(host2.getRenderRequests()).toBeGreaterThanOrEqual(1)
-          host2.sendOverlayInput('\t')
-          expect(Array.join(host2.renderCurrentOverlay(80), '\n')).toContain('ask-nudge')
+          expect(hostBare.getRenderRequests()).toBeGreaterThanOrEqual(1)
+          hostBare.sendOverlayInput('\t')
+          expect(Array.join(hostBare.renderCurrentOverlay(80), '\n')).toContain('ask-nudge')
 
-          host2.sendOverlayInput('\r')
+          hostBare.sendOverlayInput('\r')
           for (let i = 0; i < 60; i++) {
-            if (host2.getOverlayOpenCount() >= 2)
+            if (hostBare.getOverlayOpenCount() >= 2)
               break
             yield* Effect.sleep('25 millis')
           }
-          expect(host2.getOverlayOpenCount()).toBe(2)
+          expect(hostBare.getOverlayOpenCount()).toBe(2)
 
           const afterOverlayAsk = yield* board.rest.view({
             params: { workspaceId: wsId },
@@ -1278,7 +1309,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             expect(answered.value.state.reply.selectedOptionId).toBe('go')
           }
           expect(overlayCycles).toBe(1)
-          host2.sendOverlayInput('\x1B')
+          hostBare.sendOverlayInput('\x1B')
           yield* Effect.promise(() => overlayPromise)
 
           const crewCmd = host1.commands.crew
@@ -1288,27 +1319,27 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           expect(spy1.focused.length).toBe(1)
           expect(spy1.focused[0]?.displayAgent).toBe('firstmate')
 
-          const takeoverCmd2 = host2.commands.takeover
-          const releaseCmd2 = host2.commands.release
-          expect(takeoverCmd2).toBeDefined()
-          expect(releaseCmd2).toBeDefined()
+          const takeoverCmdBare = hostBare.commands.takeover
+          const releaseCmdBare = hostBare.commands.release
+          expect(takeoverCmdBare).toBeDefined()
+          expect(releaseCmdBare).toBeDefined()
 
-          yield* Effect.promise(() => takeoverCmd2!.handler('', host2.ctx))
-          expect(host2.getActiveTools()).toContain('anchor_wake')
-          expect(host2.getAppliedModelEvents()).toEqual([
+          yield* Effect.promise(() => takeoverCmdBare!.handler('', hostBare.ctx))
+          expect(hostBare.getActiveTools()).toContain('anchor_wake')
+          expect(hostBare.getAppliedModelEvents()).toEqual([
             'model:openai/gpt-6.3-astra',
             'thinking:high',
           ])
 
           for (let i = 0; i < 40; i++) {
-            if (spy1.clearedLabels.length > 0 && spy2.reportedLabels.length > 0)
+            if (spy1.clearedLabels.length > 0 && spyBare.reportedLabels.length > 0)
               break
             yield* Effect.sleep('25 millis')
           }
           expect(spy1.clearedLabels).toEqual(['pane-fm-1'])
           expect(host1.getActiveTools()).toEqual(['read', 'bash', 'anchor_view'])
-          expect(spy2.reportedLabels).toEqual([
-            { paneId: 'pane-fm-2', displayAgent: 'firstmate' },
+          expect(spyBare.reportedLabels).toEqual([
+            { paneId: 'pane-bare', displayAgent: 'firstmate' },
           ])
 
           const viewAfterTakeover = yield* board.rest.view({
@@ -1317,21 +1348,21 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           const genAfterTakeover = viewAfterTakeover.firstmateLease?.leaseGen
           expect(genAfterTakeover).toBeDefined()
 
-          yield* Effect.promise(() => takeoverCmd2!.handler('ds-opencode medium', host2.ctx))
+          yield* Effect.promise(() => takeoverCmdBare!.handler('ds-opencode medium', hostBare.ctx))
           const viewAfterInPlaceSwitch = yield* board.rest.view({
             params: { workspaceId: wsId },
           })
           expect(viewAfterInPlaceSwitch.firstmateLease?.leaseGen).toBe(genAfterTakeover)
-          expect(host2.getAppliedModelEvents()).toEqual([
+          expect(hostBare.getAppliedModelEvents()).toEqual([
             'model:openai/gpt-6.3-astra',
             'thinking:high',
             'model:opencode-go/deepseek-v4.1-flash',
             'thinking:medium',
           ])
 
-          yield* Effect.promise(() => releaseCmd2!.handler('', host2.ctx))
-          expect(host2.getActiveTools()).toEqual(['read', 'bash', 'anchor_view'])
-          expect(spy2.clearedLabels).toEqual(['pane-fm-2'])
+          yield* Effect.promise(() => releaseCmdBare!.handler('', hostBare.ctx))
+          expect(hostBare.getActiveTools()).toEqual(['read', 'bash', 'anchor_view'])
+          expect(spyBare.clearedLabels).toEqual(['pane-bare'])
           const viewAfterRelease = yield* board.rest.view({
             params: { workspaceId: wsId },
           })
@@ -1339,7 +1370,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         }),
       ))
 
-    it.effect('validates Herdr snapshot/context parsing, agent name sanitization, station tab matching, and official plugins/herdr/herdr-plugin.toml manifest', () =>
+    it.effect('validates Herdr snapshot/context parsing, pane command quoting, in-place pane matching, station tab matching, and official plugins/herdr/herdr-plugin.toml manifest', () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
@@ -1370,7 +1401,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         }
         expect(parseHerdrSnapshotJson('not-json')).toEqual(Option.none())
 
-        const exitedShellWithStaleLabelSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","cwd":"/ws/alpha","display_agent":"firstmate"}],"agents":[]}}}`)
+        const exitedShellWithStaleLabelSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"},{"workspace_id":"wM","label":"m-data"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","cwd":"/ws/alpha","display_agent":"firstmate"},{"workspace_id":"wM","tab_id":"wM:t1","pane_id":"wM:p1","cwd":"/ws/alpha"}],"agents":[]}}}`)
         expect(Option.isSome(exitedShellWithStaleLabelSnap)).toBe(true)
         if (Option.isSome(exitedShellWithStaleLabelSnap)) {
           expect(
@@ -1390,6 +1421,25 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             tabId: 'wK:t4',
             paneId: 'wK:p4',
           }))
+          expect(
+            findCurrentInPlaceFirstmatePane(exitedShellWithStaleLabelSnap.value, {
+              currentPaneId: 'wK:p4',
+              workspaceRoot: '/ws/alpha',
+              workspaceLabel: 'firstmate',
+            }),
+          ).toEqual(Option.some({
+            kind: 'existing_ws',
+            workspaceId: 'wK',
+            tabId: 'wK:t4',
+            paneId: 'wK:p4',
+          }))
+          expect(
+            findCurrentInPlaceFirstmatePane(exitedShellWithStaleLabelSnap.value, {
+              currentPaneId: 'wM:p1',
+              workspaceRoot: '/ws/alpha',
+              workspaceLabel: 'firstmate',
+            }),
+          ).toEqual(Option.none())
         }
 
         const parsedCtx = parseHerdrPluginContextJson(`{"focused_pane_id":"p1","focused_pane_cwd":"/ws/alpha/sub","workspace_cwd":"/ws/alpha"}`)
@@ -1399,17 +1449,24 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           expect(parsedCtx.value.focused_pane_id).toBe('p1')
         }
 
-        const sanitizedName = toHerdrAgentName('My.Workspace:With.Very.Long.Name.1234567890')
-        expect(sanitizedName.length).toBeLessThanOrEqual(32)
-        expect(sanitizedName).toMatch(/^[a-z][a-z0-9_-]{0,31}$/)
+        const wsCmdId = yield* decodeWs('sayori')
+        expect(
+          buildFirstmatePaneCommand(wsCmdId, [
+            '--model',
+            'opencode-go/deepseek-v4.1-flash',
+            '--thinking',
+            'max',
+            '--note',
+            'hello world',
+          ]),
+        ).toBe(`env ANCHOR_WORKSPACE=sayori ANCHOR_ROLE=firstmate pi --model opencode-go/deepseek-v4.1-flash --thinking max --note 'hello world'`)
 
-        const liveAgentSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","cwd":"/ws/alpha","display_agent":"firstmate"}],"agents":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","name":"anc-fm-alpha","display_agent":"firstmate","agent_status":"idle"}]}}}`)
+        const liveAgentSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","cwd":"/ws/alpha","agent":"pi","display_agent":"firstmate"}],"agents":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","agent":"pi","display_agent":"firstmate","agent_status":"idle"}]}}}`)
         expect(Option.isSome(liveAgentSnap)).toBe(true)
         if (Option.isSome(liveAgentSnap)) {
           expect(
             findLiveFirstmateTabInSnapshot(liveAgentSnap.value, {
               workspaceRoot: '/ws/alpha',
-              agentName: 'anc-fm-alpha',
             }),
           ).toEqual(Option.some('wK:t4'))
         }

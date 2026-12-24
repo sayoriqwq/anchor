@@ -1,6 +1,7 @@
 import type { Duration } from 'effect'
 import type { SurfaceWorkspaceEntry } from './config'
 import type { WorkspaceId } from '@/wire'
+import { cwd as processCwd } from 'node:process'
 import { Array, Config, Context, Effect, FileSystem, Option, Path, Predicate, Record, Schema, Stream, String } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { Fault } from '@/wire'
@@ -182,26 +183,86 @@ export function findLiveFirstmateTabInSnapshot(
   snap: HerdrSnapshot,
   options: {
     readonly workspaceRoot: string
-    readonly agentName: string
   },
 ): Option.Option<string> {
-  const byName = Array.findFirst(snap.agents, (a) => {
-    if (a.name !== options.agentName || a.agent_status === 'exited')
-      return false
-    const pane = Array.findFirst(snap.panes, p => p.pane_id === a.pane_id)
-    return Option.isNone(pane) || paneMatchesRoot(pane.value, options.workspaceRoot)
-  })
-  if (Option.isSome(byName))
-    return Option.some(byName.value.tab_id)
+  const firstmateWsIds = new Set(
+    Array.map(
+      Array.filter(snap.workspaces, w => w.label === 'firstmate'),
+      w => w.workspace_id,
+    ),
+  )
 
-  const byDisplay = Array.filter(snap.agents, (a) => {
+  const byDisplayAgent = Array.filter(snap.agents, (a) => {
     if (a.display_agent !== 'firstmate' || a.launch_pending === true || a.agent_status === 'exited')
       return false
     const pane = Array.findFirst(snap.panes, p => p.pane_id === a.pane_id)
     return Option.isSome(pane) && paneMatchesRoot(pane.value, options.workspaceRoot)
   })
-  if (byDisplay.length === 1 && byDisplay[0] !== undefined)
-    return Option.some(byDisplay[0].tab_id)
+  if (byDisplayAgent.length === 1 && byDisplayAgent[0] !== undefined)
+    return Option.some(byDisplayAgent[0].tab_id)
+
+  const byFirstmateWsAgent = Array.filter(snap.agents, (a) => {
+    if (a.agent !== 'pi' || a.launch_pending === true || a.agent_status === 'exited')
+      return false
+    if (!firstmateWsIds.has(a.workspace_id))
+      return false
+    const pane = Array.findFirst(snap.panes, p => p.pane_id === a.pane_id)
+    return Option.isSome(pane) && paneMatchesRoot(pane.value, options.workspaceRoot)
+  })
+  if (byFirstmateWsAgent.length === 1 && byFirstmateWsAgent[0] !== undefined)
+    return Option.some(byFirstmateWsAgent[0].tab_id)
+
+  const byFirstmateWsPane = Array.filter(snap.panes, (p) => {
+    if (p.agent !== 'pi')
+      return false
+    if (!paneMatchesRoot(p, options.workspaceRoot))
+      return false
+    return p.display_agent === 'firstmate' || firstmateWsIds.has(p.workspace_id)
+  })
+  if (byFirstmateWsPane.length === 1 && byFirstmateWsPane[0] !== undefined)
+    return Option.some(byFirstmateWsPane[0].tab_id)
+
+  return Option.none()
+}
+
+export function findCurrentInPlaceFirstmatePane(
+  snap: HerdrSnapshot,
+  options: {
+    readonly currentPaneId: string
+    readonly workspaceRoot: string
+    readonly workspaceLabel: string
+  },
+): Option.Option<ClaimableIdlePane> {
+  const paneOpt = Array.findFirst(snap.panes, p => p.pane_id === options.currentPaneId)
+  if (Option.isNone(paneOpt))
+    return Option.none()
+  const pane = paneOpt.value
+  if (pane.agent !== undefined && pane.agent !== null)
+    return Option.none()
+  if (!paneMatchesRoot(pane, options.workspaceRoot))
+    return Option.none()
+  const tabPanes = Array.filter(snap.panes, p => p.tab_id === pane.tab_id)
+  if (tabPanes.length !== 1)
+    return Option.none()
+  const wsOpt = Array.findFirst(snap.workspaces, w => w.workspace_id === pane.workspace_id)
+  if (Option.isNone(wsOpt))
+    return Option.none()
+  if (wsOpt.value.label === options.workspaceLabel) {
+    return Option.some<ClaimableIdlePane>({
+      kind: 'existing_ws',
+      workspaceId: wsOpt.value.workspace_id,
+      tabId: pane.tab_id,
+      paneId: pane.pane_id,
+    })
+  }
+  if (snap.workspaces.length === 1 && isDefaultUnlabeledWorkspace(wsOpt.value.label)) {
+    return Option.some<ClaimableIdlePane>({
+      kind: 'default_first_window',
+      workspaceId: wsOpt.value.workspace_id,
+      tabId: pane.tab_id,
+      paneId: pane.pane_id,
+    })
+  }
   return Option.none()
 }
 
@@ -280,14 +341,25 @@ export function parseHerdrPluginContextJson(raw: string): Option.Option<typeof H
   return decodeHerdrPluginContext(raw)
 }
 
-export function toHerdrAgentName(workspaceId: string): string {
-  const lowered = String.toLowerCase(workspaceId)
-  const cleaned = String.replace(/[^a-z0-9_-]+/gu, '-')(lowered)
-  const trimmed = String.replace(/^-+|-+$/gu, '')(cleaned)
-  const suffix = trimmed.length > 0
-    ? trimmed
-    : 'ws'
-  return String.slice(0, 32)(`anc-fm-${suffix}`)
+const SAFE_SHELL_TOKEN = /^[\w./:@=-]+$/u
+
+function shellQuoteArg(arg: string): string {
+  if (arg.length > 0 && SAFE_SHELL_TOKEN.test(arg))
+    return arg
+  return `'${String.replace(/'/gu, '\'\\\'\'')(arg)}'`
+}
+
+export function buildFirstmatePaneCommand(
+  workspaceId: WorkspaceId,
+  piArgs: ReadonlyArray<string>,
+): string {
+  return Array.join([
+    'env',
+    `ANCHOR_WORKSPACE=${workspaceId}`,
+    'ANCHOR_ROLE=firstmate',
+    'pi',
+    ...Array.map(piArgs, shellQuoteArg),
+  ], ' ')
 }
 
 function normalizeDirPath(dir: string): string {
@@ -765,6 +837,19 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
     return info !== undefined && isIdleShellProcessInfo(info)
   })
 
+  const waitUntilIdleShell = Effect.fnUntraced(function* (
+    paneId: string,
+    sessionOverride?: string | undefined,
+  ) {
+    for (let i = 0; i < 20; i++) {
+      const idle = yield* verifyIdleShell(paneId, sessionOverride)
+      if (idle)
+        return true
+      yield* Effect.sleep('100 millis')
+    }
+    return false
+  })
+
   const openOrFocusFirstmate = Effect.fnUntraced(function* (spec: OpenFirstmateSpec) {
     const activeSession = spec.herdrSession ?? defaultSession
     const piCmd = Array.join(['pi', ...spec.piArgs], ' ')
@@ -779,13 +864,11 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
 
     yield* ensureSessionRunning(spec.workspaceRoot, activeSession)
 
-    const agentName = toHerdrAgentName(spec.workspaceId)
     const snapOpt = yield* fetchSnapshot(activeSession)
 
     if (Option.isSome(snapOpt)) {
       const liveTabOpt = findLiveFirstmateTabInSnapshot(snapOpt.value, {
         workspaceRoot: spec.workspaceRoot,
-        agentName,
       })
       if (Option.isSome(liveTabOpt)) {
         const focusRes = yield* runHerdr(['tab', 'focus', liveTabOpt.value], undefined, activeSession).pipe(
@@ -809,6 +892,54 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
         if (spec.noAttach !== true)
           yield* attachIfOutside(spec.workspaceRoot, activeSession)
         return { _tag: 'Focused' as const, target: `firstmate (${spec.workspaceId})` }
+      }
+    }
+
+    if (Option.isSome(snapOpt) && spec.noAttach !== true) {
+      const currentPaneOpt = yield* Config.option(Config.String('HERDR_PANE_ID')).pipe(
+        Effect.orElseSucceed(() => Option.none<string>()),
+      )
+      const currentSessionOpt = yield* Config.option(Config.String('HERDR_SESSION')).pipe(
+        Effect.orElseSucceed(() => Option.none<string>()),
+      )
+      const currentPaneId = Option.isSome(currentPaneOpt) && String.trim(currentPaneOpt.value).length > 0
+        ? String.trim(currentPaneOpt.value)
+        : undefined
+      const currentSession = Option.isSome(currentSessionOpt) && String.trim(currentSessionOpt.value).length > 0
+        ? String.trim(currentSessionOpt.value)
+        : undefined
+      const sameSession = currentSession === undefined || activeSession === undefined || currentSession === activeSession
+      const realCwd = yield* fs.realPath(processCwd()).pipe(Effect.orElseSucceed(() => processCwd()))
+      const realRoot = yield* fs.realPath(spec.workspaceRoot).pipe(Effect.orElseSucceed(() => spec.workspaceRoot))
+      if (currentPaneId !== undefined && sameSession && pathWithinRoot(realCwd, realRoot)) {
+        const inPlace = findCurrentInPlaceFirstmatePane(snapOpt.value, {
+          currentPaneId,
+          workspaceRoot: spec.workspaceRoot,
+          workspaceLabel: 'firstmate',
+        })
+        if (Option.isSome(inPlace)) {
+          if (inPlace.value.kind === 'default_first_window') {
+            yield* runHerdr([
+              'workspace',
+              'rename',
+              inPlace.value.workspaceId,
+              'firstmate',
+            ], undefined, activeSession).pipe(
+              Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
+            )
+          }
+          yield* runHerdr([
+            'tab',
+            'rename',
+            inPlace.value.tabId,
+            'firstmate',
+          ], undefined, activeSession).pipe(
+            Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
+          )
+          return yield* runLocalInteractivePi(spec).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          )
+        }
       }
     }
 
@@ -863,10 +994,6 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
           spec.workspaceRoot,
           '--label',
           'firstmate',
-          '--env',
-          `ANCHOR_WORKSPACE=${spec.workspaceId}`,
-          '--env',
-          'ANCHOR_ROLE=firstmate',
           '--focus',
         ], undefined, activeSession)
         if (createdWs.exitCode !== 0) {
@@ -903,10 +1030,6 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
           spec.workspaceRoot,
           '--label',
           'firstmate',
-          '--env',
-          `ANCHOR_WORKSPACE=${spec.workspaceId}`,
-          '--env',
-          'ANCHOR_ROLE=firstmate',
           '--focus',
         ], undefined, activeSession)
         if (createdTab.exitCode !== 0) {
@@ -929,36 +1052,17 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
       })
     }
 
-    const startArgs = [
-      'agent',
-      'start',
-      agentName,
-      '--kind',
-      'pi',
-      '--pane',
-      paneId,
-      ...(spec.piArgs.length > 0
-        ? ['--', ...spec.piArgs]
-        : []),
-    ]
-    const started = yield* runHerdr(startArgs, spec.workspaceRoot, activeSession, '35 seconds')
+    if (!claimedInPlace)
+      yield* waitUntilIdleShell(paneId, activeSession)
+
+    const paneCmd = buildFirstmatePaneCommand(spec.workspaceId, spec.piArgs)
+    const started = yield* runHerdr(['pane', 'run', paneId, paneCmd], spec.workspaceRoot, activeSession)
     if (started.exitCode !== 0) {
       return yield* Fault.make({
         code: 'UNAVAILABLE',
-        message: `herdr agent start ${agentName} failed: ${String.trim(started.stderr || started.stdout)}`,
+        message: `herdr pane run failed: ${String.trim(started.stderr || started.stdout)}`,
       })
     }
-    yield* runHerdr([
-      'pane',
-      'report-metadata',
-      paneId,
-      '--source',
-      'anchor',
-      '--display-agent',
-      'firstmate',
-    ], undefined, activeSession).pipe(
-      Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
-    )
 
     const attached = spec.noAttach === true
       ? false
