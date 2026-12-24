@@ -286,6 +286,28 @@ export const prepareAskCancel = Effect.fn('core/collaboration/prepareAskCancel')
   return cancelled
 })
 
+export const prepareAskReopen = Effect.fn('core/collaboration/prepareAskReopen')(function* (input: {
+  readonly ask: Ask
+  readonly at: Nat
+}) {
+  if (input.ask.state._tag !== 'Answered') {
+    return yield* Fault.make({
+      code: 'INVALID_STATE',
+      message: `Ask ${input.ask.askId} is ${input.ask.state._tag}; only Answered asks can be reopened.`,
+    })
+  }
+  const nextVersion = yield* decodeGeneration(input.ask.version + 1).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+  )
+  const reopened: Ask = {
+    ...input.ask,
+    version: nextVersion,
+    state: { _tag: 'Open' },
+    updatedAt: input.at,
+  }
+  return reopened
+})
+
 export const prepareFollowupUpdate = Effect.fn('core/collaboration/prepareFollowupUpdate')(function* (input: {
   readonly followup: Followup
   readonly status: 'in_progress' | 'resolved'

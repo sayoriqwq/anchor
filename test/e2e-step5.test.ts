@@ -269,6 +269,30 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
           if (boundConv.assignment.state._tag === 'Companion' && boundConv.assignment.state.binding._tag === 'AgyCli')
             expect(boundConv.assignment.state.binding.conversationId).toBe('agy-real-conv-99')
 
+          // AgyCli tab conflict MUST persist after bindSession!
+          const agyDupMate = yield* decodeMateId('agy-dup-mate')
+          yield* board.rest.mateCreate({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-m-agy-dup'),
+              mateId: agyDupMate,
+              mandate: yield* decodeText('Duplicate tab check'),
+              standing: true,
+            },
+          })
+          const dupTabAttach = yield* board.rest
+            .assignmentAttach({
+              params: { workspaceId: wsId, mateId: agyDupMate },
+              payload: {
+                opId: yield* decodeOpId('op-att-agy-dup'),
+                binding: { _tag: 'AgyCli', herdrTabId: yield* decodeText('pane-42') },
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(dupTabAttach)).toBe(true)
+          if (Result.isFailure(dupTabAttach) && dupTabAttach.failure._tag === 'Fault')
+            expect(dupTabAttach.failure.code).toBe('CONFLICT')
+
           // 4. Pure in-memory Presence: reporting busy updates view WITHOUT incrementing SQLite audit revision!
           const revBeforePresence = (yield* board.rest.view({
             params: { workspaceId: wsId },
@@ -302,6 +326,18 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
           }
           const currentContext = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>()
           const runWithCurrentContext = Effect.runPromiseWith(currentContext)
+          const mateOnlyTools = registerAnchorPiTools({
+            pi: {
+              registerTool: () => {},
+            } as unknown as ExtensionAPI,
+            mode: 'mate',
+            getContext: () => Option.none(),
+            runEffect: eff => runWithCurrentContext(eff),
+          })
+          expect(mateOnlyTools).not.toContain('anchor_wake')
+          expect(mateOnlyTools).not.toContain('anchor_bg_run')
+          expect(mateOnlyTools).toContain('anchor_deliver_submit')
+
           const toolNames = registerAnchorPiTools({
             pi: fakePi,
             getContext: () => Option.some({
@@ -321,10 +357,20 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
             decTool.execute(
               'tc-1',
               {
-                decisionId: 'd-tool-1',
-                mateId: agyCliMate,
-                quote: 'Keep Herdr opt-in only',
-                heavy: true,
+                items: [
+                  {
+                    decisionId: 'd-tool-1',
+                    mateId: agyCliMate,
+                    quote: 'Keep Herdr opt-in only',
+                    heavy: true,
+                  },
+                  {
+                    decisionId: 'd-tool-2',
+                    mateId: agyCliMate,
+                    quote: 'Prefer batch decision recording',
+                    heavy: false,
+                  },
+                ],
               },
               undefined,
               undefined,
@@ -337,6 +383,7 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
             : ''
           expect(decText).toContain('[Quote Echo')
           expect(decText).toContain('Keep Herdr opt-in only')
+          expect(decText).toContain('Prefer batch decision recording')
 
           const wakeTool = registeredTools.get('anchor_wake')!
           const mateWakeExit = yield* Effect.tryPromise({
@@ -405,6 +452,27 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
             expect(out.routedVia).toBe('followUp')
             expect(bgMessages.length).toBe(1)
             expect(bgMessages[0]).toContain('bg-done')
+          }
+
+          // Slow command when sendMessage throws synchronously -> safely falls back to unprivileged notice.emit!
+          const slowThrow = yield* runWithAutoBackground({
+            command: 'node',
+            args: ['-e', 'setTimeout(() => process.stdout.write("throw-bg"), 120)'],
+            cwd: sandbox,
+            threshold: '20 millis',
+            socketPath: paths.socketPath,
+            workspaceId: wsId,
+            isSessionActive: () => true,
+            host: {
+              sendMessage: () => {
+                throw new Error('simulated pi sendMessage disconnect')
+              },
+            },
+          })
+          expect(slowThrow._tag).toBe('Backgrounded')
+          if (slowThrow._tag === 'Backgrounded') {
+            const out = yield* Fiber.join(slowThrow.completionFiber)
+            expect(out.routedVia).toBe('notice')
           }
 
           // Slow command when Firstmate session exited -> unprivileged notice.emit into Inbox!

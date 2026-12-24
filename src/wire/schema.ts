@@ -585,8 +585,12 @@ export const Notice = Schema.Struct({
 })
 export type Notice = typeof Notice.Type
 
+export const NudgePreference = Schema.Literals(['on', 'urgent-only', 'off'])
+export type NudgePreference = typeof NudgePreference.Type
+
 export const WorkspaceConfig = Schema.Struct({
   workspaceId: WorkspaceId,
+  nudgePreference: opt(NudgePreference),
 })
 export type WorkspaceConfig = typeof WorkspaceConfig.Type
 
@@ -884,6 +888,18 @@ export const AskCancelResponse = Schema.Struct({
 })
 export type AskCancelResponse = typeof AskCancelResponse.Type
 
+export const AskReopenPayload = Schema.Struct({
+  opId: OpId,
+  reason: Text,
+})
+export type AskReopenPayload = typeof AskReopenPayload.Type
+
+export const AskReopenResponse = Schema.Struct({
+  ask: Ask,
+  revision: AuditSeq,
+})
+export type AskReopenResponse = typeof AskReopenResponse.Type
+
 export const FollowupUpdatePayload = Schema.Struct({
   opId: OpId,
   status: Schema.Literals(['in_progress', 'resolved']),
@@ -1018,6 +1034,7 @@ export const DeliverEvidencePayload = Schema.Union([
   Schema.TaggedStruct('Request', {
     opId: OpId,
     request: Text,
+    quote: opt(Text),
   }),
   Schema.TaggedStruct('Provide', {
     opId: OpId,
@@ -1095,6 +1112,40 @@ export const DeliverCancelResponse = Schema.Struct({
 })
 export type DeliverCancelResponse = typeof DeliverCancelResponse.Type
 
+export const DeliverReopenPayload = Schema.Struct({
+  opId: OpId,
+  reason: Text,
+  quote: opt(Text),
+})
+export type DeliverReopenPayload = typeof DeliverReopenPayload.Type
+
+export const DeliverReopenResponse = Schema.Struct({
+  deliver: Deliver,
+  revision: AuditSeq,
+})
+export type DeliverReopenResponse = typeof DeliverReopenResponse.Type
+
+export const TrackRetireCheckResponse = Schema.Struct({
+  trackId: TrackId,
+  canRetire: Schema.Boolean,
+  revision: Nat,
+  blockers: Schema.Array(Schema.String),
+})
+export type TrackRetireCheckResponse = typeof TrackRetireCheckResponse.Type
+
+export const RuntimeResetPayload = Schema.Struct({
+  opId: OpId,
+})
+export type RuntimeResetPayload = typeof RuntimeResetPayload.Type
+
+export const RuntimeResetResponse = Schema.Struct({
+  clearedLease: Schema.Boolean,
+  clearedQueuedWakes: Nat,
+  preservedUnknownChecks: Schema.Array(WakeJob),
+  revision: AuditSeq,
+})
+export type RuntimeResetResponse = typeof RuntimeResetResponse.Type
+
 export const TrackRetirePayload = Schema.Struct({
   opId: OpId,
   expectedRevision: Nat,
@@ -1167,6 +1218,13 @@ export const AnchorSseEvent = Schema.Union([
   Schema.TaggedStruct('WakeDispatch', {
     workspaceId: WorkspaceId,
     job: WakeJob,
+  }),
+  Schema.TaggedStruct('NudgeBatch', {
+    workspaceId: WorkspaceId,
+    ids: Schema.Array(Schema.String),
+    urgent: Schema.Boolean,
+    count: Nat,
+    headline: Schema.String,
   }),
 ])
 export type AnchorSseEvent = typeof AnchorSseEvent.Type

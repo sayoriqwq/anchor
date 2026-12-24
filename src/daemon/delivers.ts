@@ -8,23 +8,27 @@ import type {
   DeliverEscalatePayload,
   DeliverEvidencePayload,
   DeliverId,
+  DeliverReopenPayload,
   DeliverSettlePayload,
   DeliverSubmitPayload,
   ManagedCliHandle,
   MateEndPayload,
   MateId,
   OpId,
+  RuntimeResetPayload,
   TrackId,
   TrackRetirePayload,
   WorkspaceId,
 } from '@/wire'
 import { Array, Effect, Option, Schema } from 'effect'
-import { authorizeControlWrite, authorizeMateUpdate } from '@/core/auth'
+import { authorizeControlWrite, authorizeMateUpdate, authorizeNonNoticeCaller } from '@/core/auth'
 import { authorizeAndPrepareDecisionBatch } from '@/core/decisions'
 import {
+  computeTrackRetireBlockers,
   prepareDeliverEscalate,
   prepareDeliverEvidenceProvide,
   prepareDeliverEvidenceRequest,
+  prepareDeliverReopen,
   prepareDeliverSettle,
   prepareDeliverSubmit,
   prepareDeliverWaiveRework,
@@ -32,19 +36,21 @@ import {
   validateMateEnd,
   validateTrackRetire,
 } from '@/core/delivers'
-import { mateStationKey } from '@/core/keys'
+import { firstmateStationKey, mateStationKey } from '@/core/keys'
 import { withStationLock } from '@/wake/dispatcher'
 import {
   AssignmentUnbindResponse,
   DeliverCancelResponse,
   DeliverEscalateResponse,
   DeliverEvidenceResponse,
+  DeliverReopenResponse,
   DeliverSettleResponse,
   DeliverSubmitResponse,
   Fault,
   Id as IdSchema,
   MateEndResponse,
   Nat,
+  RuntimeResetResponse,
   Text,
   TrackRetireResponse,
 } from '@/wire'
@@ -108,19 +114,6 @@ export const handleDeliverSubmit = Effect.fn('daemon/delivers/handleDeliverSubmi
   const { ws, workspaceId, caller, payload } = input
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
-      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
-        ? yield* ws.store.getAssignment(caller.value.mateId)
-        : Option.none()
-      const fingerprint = {
-        caller: Option.getOrNull(caller),
-        deliverId: payload.deliverId,
-        trackId: payload.trackId,
-        to: payload.to,
-        body: payload.body,
-        evidence: payload.evidence,
-        assumptions: payload.assumptions,
-        reworkOf: payload.reworkOf ?? null,
-      }
       if (Option.isNone(caller) || caller.value._tag !== 'Mate') {
         return yield* Fault.make({
           code: 'FORBIDDEN',
@@ -128,10 +121,22 @@ export const handleDeliverSubmit = Effect.fn('daemon/delivers/handleDeliverSubmi
         })
       }
       const callerMateId = caller.value.mateId
+      const callerAssignment = yield* ws.store.getAssignment(callerMateId)
+      yield* authorizeMateUpdate(caller, callerMateId, false, callerAssignment, Option.none())
+
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'deliver.submit',
-        fingerprint,
+        fingerprint: {
+          caller: caller.value,
+          deliverId: payload.deliverId,
+          trackId: payload.trackId,
+          to: payload.to,
+          body: payload.body,
+          evidence: payload.evidence,
+          assumptions: payload.assumptions,
+          reworkOf: payload.reworkOf ?? null,
+        },
         responseSchema: DeliverSubmitResponse,
         execute: Effect.gen(function* () {
           const existingDeliver = yield* ws.store.getDeliver(payload.deliverId)
@@ -200,31 +205,36 @@ export const handleDeliverEvidence = Effect.fn('daemon/delivers/handleDeliverEvi
   const { ws, workspaceId, deliverId, caller, payload } = input
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
-      if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly') {
-        return yield* Fault.make({
-          code: 'FORBIDDEN',
-          message: 'deliver.evidence requires explicit caller identity.',
-        })
-      }
-      const deliverOpt = yield* ws.store.getDeliver(deliverId)
-      if (Option.isNone(deliverOpt)) {
-        return yield* Fault.make({
-          code: 'NOT_FOUND',
-          message: `Deliver ${deliverId} not found.`,
-        })
-      }
-      const deliver = deliverOpt.value
       const activeLease = yield* ws.store.getActiveLease()
-      const callerAssignment = caller.value._tag === 'Mate'
+      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
+      const resolvedCaller = yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'deliver.evidence')
+
+      const deliverOpt = yield* ws.store.getDeliver(deliverId)
+      if (Option.isNone(deliverOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Deliver ${deliverId} not found.` })
+      const deliver = deliverOpt.value
+      if (payload._tag === 'Request' && resolvedCaller._tag === 'Mate') {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: `Mate caller cannot request evidence on deliver ${deliverId}.`,
+        })
+      }
+      if (payload._tag === 'Provide' && (resolvedCaller._tag !== 'Mate' || resolvedCaller.mateId !== deliver.mateId)) {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: `Only responsible mate ${deliver.mateId} may provide evidence on deliver ${deliverId}.`,
+        })
+      }
+
       const ownerAssignment = yield* ws.store.getAssignment(deliver.mateId)
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'deliver.evidence',
         fingerprint: {
-          caller: caller.value,
+          caller: resolvedCaller,
           deliverId,
           payload,
         },
@@ -244,6 +254,7 @@ export const handleDeliverEvidence = Effect.fn('daemon/delivers/handleDeliverEvi
               caller,
               deliver,
               request: payload.request,
+              quote: payload.quote,
               activeLeaseGen: activeLease,
               ownerAssignment,
               auditSeq: revision,
@@ -261,15 +272,10 @@ export const handleDeliverEvidence = Effect.fn('daemon/delivers/handleDeliverEvi
               at,
             })
           yield* ws.store.updateDeliver(prepared.deliver)
-          if (payload._tag === 'Request')
-            yield* ws.store.deleteQueuedWakesByCauseDeliver(deliverId)
+          yield* ws.store.deleteQueuedWakesByCauseDeliver(deliverId)
           if (prepared.wake !== undefined)
             yield* ws.store.insertWake(prepared.wake, { trackId: deliver.trackId })
-          yield* ws.store.invalidate(
-            prepared.wake !== undefined
-              ? ['delivers', 'wakes', 'audit']
-              : ['delivers', 'audit'],
-          )
+          yield* ws.store.invalidate(['delivers', 'wakes', 'audit'])
           return {
             deliver: prepared.deliver,
             revision,
@@ -306,12 +312,8 @@ export const handleDeliverEscalate = Effect.fn('daemon/delivers/handleDeliverEsc
         responseSchema: DeliverEscalateResponse,
         execute: Effect.gen(function* () {
           const deliverOpt = yield* ws.store.getDeliver(deliverId)
-          if (Option.isNone(deliverOpt)) {
-            return yield* Fault.make({
-              code: 'NOT_FOUND',
-              message: `Deliver ${deliverId} not found.`,
-            })
-          }
+          if (Option.isNone(deliverOpt))
+            return yield* Fault.make({ code: 'NOT_FOUND', message: `Deliver ${deliverId} not found.` })
           const deliver = deliverOpt.value
           const at = yield* ws.store.nowMillis
           const updated = yield* prepareDeliverEscalate({
@@ -348,31 +350,30 @@ export const handleDeliverSettle = Effect.fn('daemon/delivers/handleDeliverSettl
   const { ws, workspaceId, deliverId, caller, payload } = input
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
-      if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly') {
-        return yield* Fault.make({
-          code: 'FORBIDDEN',
-          message: 'deliver.settle requires explicit caller identity.',
-        })
-      }
-      const deliverOpt = yield* ws.store.getDeliver(deliverId)
-      if (Option.isNone(deliverOpt)) {
-        return yield* Fault.make({
-          code: 'NOT_FOUND',
-          message: `Deliver ${deliverId} not found.`,
-        })
-      }
-      const deliver = deliverOpt.value
       const activeLease = yield* ws.store.getActiveLease()
-      const callerAssignment = caller.value._tag === 'Mate'
+      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
+      const resolvedCaller = yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'deliver.settle')
+
+      const deliverOpt = yield* ws.store.getDeliver(deliverId)
+      if (Option.isNone(deliverOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Deliver ${deliverId} not found.` })
+      const deliver = deliverOpt.value
+      if (resolvedCaller._tag === 'Mate' && resolvedCaller.mateId !== deliver.mateId) {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: `Cross-mate deliver.settle rejected for mate ${resolvedCaller.mateId}.`,
+        })
+      }
+
       const ownerAssignment = yield* ws.store.getAssignment(deliver.mateId)
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'deliver.settle',
         fingerprint: {
-          caller: caller.value,
+          caller: resolvedCaller,
           deliverId,
           verdict: payload.verdict,
           decisions: payload.decisions ?? [],
@@ -450,30 +451,28 @@ export const handleDeliverCancel = Effect.fn('daemon/delivers/handleDeliverCance
   const { ws, deliverId, caller, payload } = input
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
-      if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly') {
-        return yield* Fault.make({
-          code: 'FORBIDDEN',
-          message: 'deliver.cancel requires explicit caller identity.',
-        })
-      }
-      const deliverOpt = yield* ws.store.getDeliver(deliverId)
-      if (Option.isNone(deliverOpt)) {
-        return yield* Fault.make({
-          code: 'NOT_FOUND',
-          message: `Deliver ${deliverId} not found.`,
-        })
-      }
-      const deliver = deliverOpt.value
       const activeLease = yield* ws.store.getActiveLease()
-      const callerAssignment = caller.value._tag === 'Mate'
+      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
+      const resolvedCaller = yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'deliver.cancel')
+
+      const deliverOpt = yield* ws.store.getDeliver(deliverId)
+      if (Option.isNone(deliverOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Deliver ${deliverId} not found.` })
+      const deliver = deliverOpt.value
+      if (resolvedCaller._tag === 'Mate' && resolvedCaller.mateId !== deliver.mateId) {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: `Cross-mate deliver.cancel rejected for mate ${resolvedCaller.mateId}.`,
+        })
+      }
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'deliver.cancel',
         fingerprint: {
-          caller: caller.value,
+          caller: resolvedCaller,
           deliverId,
           payload,
         },
@@ -500,8 +499,7 @@ export const handleDeliverCancel = Effect.fn('daemon/delivers/handleDeliverCance
               at,
             })
           yield* ws.store.updateDeliver(updated)
-          if (payload._tag === 'Withdraw')
-            yield* ws.store.deleteQueuedWakesByCauseDeliver(deliverId)
+          yield* ws.store.deleteQueuedWakesByCauseDeliver(deliverId)
           const revision = yield* ws.store.appendAudit({
             verb: 'deliver.cancel',
             mateId: deliver.mateId,
@@ -517,6 +515,93 @@ export const handleDeliverCancel = Effect.fn('daemon/delivers/handleDeliverCance
   )
 })
 
+export const handleDeliverReopen = Effect.fn('daemon/delivers/handleDeliverReopen')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly deliverId: DeliverId
+  readonly caller: Option.Option<Caller>
+  readonly payload: DeliverReopenPayload
+}) {
+  const { ws, deliverId, caller, payload } = input
+  return yield* ws.store.withWriteTx(
+    Effect.gen(function* () {
+      const activeLease = yield* ws.store.getActiveLease()
+      yield* authorizeControlWrite(caller, activeLease)
+
+      return yield* ws.store.runIdempotent({
+        opId: payload.opId,
+        verb: 'deliver.reopen',
+        fingerprint: {
+          caller: Option.getOrNull(caller),
+          deliverId,
+          reason: payload.reason,
+          quote: payload.quote ?? null,
+        },
+        responseSchema: DeliverReopenResponse,
+        execute: Effect.gen(function* () {
+          const deliverOpt = yield* ws.store.getDeliver(deliverId)
+          if (Option.isNone(deliverOpt))
+            return yield* Fault.make({ code: 'NOT_FOUND', message: `Deliver ${deliverId} not found.` })
+          const deliver = deliverOpt.value
+          const trackDelivers = yield* ws.store.listDeliversByTrack(deliver.trackId)
+          const at = yield* ws.store.nowMillis
+          const reopened = yield* prepareDeliverReopen({
+            caller,
+            activeLeaseGen: activeLease,
+            deliver,
+            trackDelivers,
+            quote: payload.quote,
+            at,
+          })
+          yield* ws.store.updateDeliver(reopened)
+          yield* ws.store.deleteQueuedWakesByCauseDeliver(deliverId)
+          const revision = yield* ws.store.appendAudit({
+            verb: 'deliver.reopen',
+            mateId: deliver.mateId,
+            trackId: deliver.trackId,
+            caller,
+            payload: { deliverId, reason: payload.reason, quote: payload.quote ?? null },
+          })
+          yield* ws.store.invalidate(['delivers', 'wakes', 'audit'])
+          return { deliver: reopened, revision }
+        }),
+      })
+    }),
+  )
+})
+
+export const handleTrackRetireCheck = Effect.fn('daemon/delivers/handleTrackRetireCheck')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly trackId: TrackId
+}) {
+  const { ws, trackId } = input
+  return yield* ws.store.withReadSnapshot(
+    Effect.gen(function* () {
+      const trackOpt = yield* ws.store.getTrack(trackId)
+      if (Option.isNone(trackOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Track ${trackId} not found.` })
+      const revision = yield* ws.store.getRevision()
+      const openAsks = yield* ws.store.listOpenAsksByTrack(trackId)
+      const unresolvedFollowups = yield* ws.store.listUnresolvedFollowupsByTrack(trackId)
+      const openCoords = yield* ws.store.listOpenCoordsByTrack(trackId)
+      const trackDelivers = yield* ws.store.listDeliversByTrack(trackId)
+      const blockers = trackOpt.value.status === 'retired'
+        ? ['track is already retired']
+        : computeTrackRetireBlockers({
+            openAsks,
+            unresolvedFollowups,
+            openCoords,
+            trackDelivers,
+          })
+      return {
+        trackId,
+        canRetire: blockers.length === 0,
+        revision,
+        blockers,
+      }
+    }),
+  )
+})
+
 export const handleTrackRetire = Effect.fn('daemon/delivers/handleTrackRetire')(function* (input: {
   readonly ws: WorkspaceRuntime
   readonly trackId: TrackId
@@ -526,31 +611,31 @@ export const handleTrackRetire = Effect.fn('daemon/delivers/handleTrackRetire')(
   const { ws, trackId, caller, payload } = input
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
-      const trackOpt = yield* ws.store.getTrack(trackId)
       const activeLease = yield* ws.store.getActiveLease()
-      const ownerAssignment = Option.isSome(trackOpt)
-        ? yield* ws.store.getAssignment(trackOpt.value.mateId)
+      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
+        ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
-      if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
-        return yield* Fault.make({ code: 'FORBIDDEN', message: 'track.retire requires explicit caller.' })
-      if (caller.value._tag === 'Firstmate' || caller.value._tag === 'Board') {
-        yield* authorizeControlWrite(caller, activeLease)
-      }
-      else {
-        const callerAssign = yield* ws.store.getAssignment(caller.value.mateId)
-        yield* authorizeMateUpdate(caller, caller.value.mateId, false, callerAssign, activeLease)
-      }
+      const resolvedCaller = yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'track.retire')
 
-      const fingerprint = {
-        caller: caller.value,
-        trackId,
-        expectedRevision: payload.expectedRevision,
+      const trackOpt = yield* ws.store.getTrack(trackId)
+      if (Option.isNone(trackOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Track ${trackId} not found.` })
+      if (resolvedCaller._tag === 'Mate' && resolvedCaller.mateId !== trackOpt.value.mateId) {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: `Mate ${resolvedCaller.mateId} cannot retire track ${trackId} owned by ${trackOpt.value.mateId}.`,
+        })
       }
+      const ownerAssignment = yield* ws.store.getAssignment(trackOpt.value.mateId)
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'track.retire',
-        fingerprint,
+        fingerprint: {
+          caller: resolvedCaller,
+          trackId,
+          expectedRevision: payload.expectedRevision,
+        },
         responseSchema: TrackRetireResponse,
         execute: Effect.gen(function* () {
           const currentRevision = yield* ws.store.getRevision()
@@ -574,7 +659,7 @@ export const handleTrackRetire = Effect.fn('daemon/delivers/handleTrackRetire')(
           })
 
           yield* ws.store.retireTrackRow(trackId)
-          const clearedCount = yield* ws.store.deleteWakesByTrack(trackId)
+          const clearedCount = yield* ws.store.deleteObsoleteTrackWakes(trackId)
           const clearedWakes = yield* decodeNat(clearedCount).pipe(
             Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
           )
@@ -611,99 +696,104 @@ export const handleAssignmentUnbind = Effect.fn('daemon/delivers/handleAssignmen
     reason: payload.reason,
   }
 
-  let handleToRelease: ManagedCliHandle | undefined
-  let cachedHit: AssignmentUnbindResponse | undefined
+  const presence = yield* ws.presence.get(mateStationKey(mateId))
 
-  const committed = yield* withStationLock(
+  const txResult = yield* withStationLock(
     ws.stationLocks,
     mateStationKey(mateId),
     ws.store.withWriteTx(
       Effect.gen(function* () {
         const activeLease = yield* ws.store.getActiveLease()
         yield* authorizeControlWrite(caller, activeLease)
-        const cached = yield* ws.store.lookupOperation({
+
+        let freshHandle: ManagedCliHandle | undefined
+        const response = yield* ws.store.runIdempotent({
           opId: payload.opId,
           verb: 'assignment.unbind',
           fingerprint,
           responseSchema: AssignmentUnbindResponse,
-        })
-        if (Option.isSome(cached)) {
-          cachedHit = cached.value
-          return undefined
-        }
+          execute: Effect.gen(function* () {
+            const existingOpt = yield* ws.store.getAssignment(mateId)
+            if (Option.isNone(existingOpt)) {
+              return yield* Fault.make({
+                code: 'NOT_FOUND',
+                message: `Mate ${mateId} has no assignment to unbind.`,
+              })
+            }
+            const existing = existingOpt.value
+            if (existing.state._tag === 'Unbound') {
+              return yield* Fault.make({
+                code: 'INVALID_STATE',
+                message: `Mate ${mateId} assignment is already Unbound.`,
+              })
+            }
+            if (existing.state._tag === 'Managed' && presence.status === 'busy') {
+              return yield* Fault.make({
+                code: 'CONFLICT',
+                message: `Refusing to unbind busy managed mate ${mateId}; wait for idle.`,
+              })
+            }
 
-        const existingOpt = yield* ws.store.getAssignment(mateId)
-        if (Option.isNone(existingOpt)) {
-          return yield* Fault.make({
-            code: 'NOT_FOUND',
-            message: `Mate ${mateId} has no assignment to unbind.`,
-          })
-        }
-        const existing = existingOpt.value
-        if (existing.state._tag === 'Unbound') {
-          return yield* Fault.make({
-            code: 'INVALID_STATE',
-            message: `Mate ${mateId} assignment is already Unbound.`,
-          })
-        }
-        if (existing.state._tag === 'Managed')
-          handleToRelease = existing.state.handle
-
-        const at = yield* ws.store.nowMillis
-        const unbound: Assignment = {
-          mateId,
-          generation: existing.generation,
-          state: { _tag: 'Unbound', reason: payload.reason },
-          updatedAt: at,
-        }
-        yield* ws.store.upsertAssignment(unbound)
-        yield* ws.store.deleteWakesByMateAndGen(mateId, existing.generation)
-        const revision = yield* ws.store.appendAudit({
-          verb: 'assignment.unbind',
-          mateId,
-          caller,
-          payload: { generation: existing.generation, reason: payload.reason },
+            const managedHandle = existing.state._tag === 'Managed'
+              ? existing.state.handle
+              : undefined
+            const at = yield* ws.store.nowMillis
+            const unbound: Assignment = {
+              mateId,
+              generation: existing.generation,
+              state: { _tag: 'Unbound', reason: payload.reason },
+              updatedAt: at,
+            }
+            yield* ws.store.upsertAssignment(unbound)
+            yield* ws.store.deleteWakesByMateAndGen(mateId, existing.generation)
+            const revision = yield* ws.store.appendAudit({
+              verb: 'assignment.unbind',
+              mateId,
+              caller,
+              payload: { generation: existing.generation, reason: payload.reason },
+            })
+            yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
+            if (managedHandle !== undefined) {
+              yield* ws.store.afterCommit(
+                Effect.sync(() => {
+                  freshHandle = managedHandle
+                }),
+              )
+            }
+            return {
+              assignment: unbound,
+              releasedHandle: false,
+              revision,
+            }
+          }),
         })
-        yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
-        return { assignment: unbound, revision } as const
+        return {
+          response,
+          getFreshHandle: () => freshHandle,
+        } as const
       }),
     ),
   )
 
-  if (cachedHit !== undefined)
-    return cachedHit
+  const handleToRelease = txResult.getFreshHandle()
+  if (handleToRelease === undefined)
+    return txResult.response
 
-  const releaseResult = handleToRelease !== undefined
-    ? yield* releaseManagedHandleOrNotice({
-      ws,
-      workspaceId,
-      mateId,
-      opId: payload.opId,
-      handle: handleToRelease,
-      lifecycleOpt,
-    })
-    : { releasedHandle: false, cleanupFailedNoticeId: undefined }
-
-  const response: AssignmentUnbindResponse = {
-    assignment: committed!.assignment,
+  const releaseResult = yield* releaseManagedHandleOrNotice({
+    ws,
+    workspaceId,
+    mateId,
+    opId: payload.opId,
+    handle: handleToRelease,
+    lifecycleOpt,
+  })
+  return {
+    ...txResult.response,
     releasedHandle: releaseResult.releasedHandle,
-    revision: committed!.revision,
     ...(releaseResult.cleanupFailedNoticeId !== undefined
       ? { cleanupFailedNoticeId: releaseResult.cleanupFailedNoticeId }
       : {}),
   }
-
-  yield* ws.store.withWriteTx(
-    ws.store.runIdempotent({
-      opId: payload.opId,
-      verb: 'assignment.unbind',
-      fingerprint,
-      responseSchema: AssignmentUnbindResponse,
-      execute: Effect.succeed(response),
-    }),
-  )
-
-  return response
 })
 
 export const handleMateEnd = Effect.fn('daemon/delivers/handleMateEnd')(function* (input: {
@@ -721,110 +811,166 @@ export const handleMateEnd = Effect.fn('daemon/delivers/handleMateEnd')(function
     reason: payload.reason,
   }
 
-  let handleToRelease: ManagedCliHandle | undefined
-  let cachedHit: MateEndResponse | undefined
+  const presence = yield* ws.presence.get(mateStationKey(mateId))
 
-  const committed = yield* withStationLock(
+  const txResult = yield* withStationLock(
     ws.stationLocks,
     mateStationKey(mateId),
     ws.store.withWriteTx(
       Effect.gen(function* () {
         const activeLease = yield* ws.store.getActiveLease()
         yield* authorizeControlWrite(caller, activeLease)
-        const cached = yield* ws.store.lookupOperation({
+
+        let freshHandle: ManagedCliHandle | undefined
+        const response = yield* ws.store.runIdempotent({
           opId: payload.opId,
           verb: 'mate.end',
           fingerprint,
           responseSchema: MateEndResponse,
+          execute: Effect.gen(function* () {
+            const mateOpt = yield* ws.store.getMate(mateId)
+            const activeTrack = yield* ws.store.getActiveTrackByMate(mateId)
+            const openAsks = yield* ws.store.listOpenAsksForMate(mateId)
+            const unresolvedFollowups = yield* ws.store.listUnresolvedFollowupsForMate(mateId)
+            const openCoords = yield* ws.store.listOpenCoordsForMate(mateId)
+            const mateDelivers = yield* ws.store.listDeliversByMate(mateId)
+
+            const endedMate = yield* validateMateEnd({
+              caller,
+              activeLeaseGen: activeLease,
+              mate: mateOpt,
+              mateId,
+              activeTrack,
+              openAsks,
+              unresolvedFollowups,
+              openCoords,
+              mateDelivers,
+            })
+
+            const existingAssign = yield* ws.store.getAssignment(mateId)
+            let managedHandle: ManagedCliHandle | undefined
+            if (Option.isSome(existingAssign) && existingAssign.value.state._tag !== 'Unbound') {
+              if (existingAssign.value.state._tag === 'Managed') {
+                if (presence.status === 'busy') {
+                  return yield* Fault.make({
+                    code: 'CONFLICT',
+                    message: `Refusing to end busy managed mate ${mateId}; wait for idle.`,
+                  })
+                }
+                managedHandle = existingAssign.value.state.handle
+              }
+              const at = yield* ws.store.nowMillis
+              yield* ws.store.upsertAssignment({
+                mateId,
+                generation: existingAssign.value.generation,
+                state: { _tag: 'Unbound', reason: payload.reason },
+                updatedAt: at,
+              })
+            }
+
+            yield* ws.store.updateMate(endedMate)
+            yield* ws.store.deleteWakesByMate(mateId)
+            const revision = yield* ws.store.appendAudit({
+              verb: 'mate.end',
+              mateId,
+              caller,
+              payload: { reason: payload.reason },
+            })
+            yield* ws.store.invalidate([
+              'mates',
+              'assignments',
+              'wakes',
+              'audit',
+            ])
+            if (managedHandle !== undefined) {
+              yield* ws.store.afterCommit(
+                Effect.sync(() => {
+                  freshHandle = managedHandle
+                }),
+              )
+            }
+            return {
+              mate: endedMate,
+              releasedHandle: false,
+              revision,
+            }
+          }),
         })
-        if (Option.isSome(cached)) {
-          cachedHit = cached.value
-          return undefined
-        }
-
-        const mateOpt = yield* ws.store.getMate(mateId)
-        const activeTrack = yield* ws.store.getActiveTrackByMate(mateId)
-        const openAsks = yield* ws.store.listOpenAsksForMate(mateId)
-        const unresolvedFollowups = yield* ws.store.listUnresolvedFollowupsForMate(mateId)
-        const openCoords = yield* ws.store.listOpenCoordsForMate(mateId)
-        const mateDelivers = yield* ws.store.listDeliversByMate(mateId)
-
-        const endedMate = yield* validateMateEnd({
-          caller,
-          activeLeaseGen: activeLease,
-          mate: mateOpt,
-          mateId,
-          activeTrack,
-          openAsks,
-          unresolvedFollowups,
-          openCoords,
-          mateDelivers,
-        })
-
-        const existingAssign = yield* ws.store.getAssignment(mateId)
-        if (Option.isSome(existingAssign) && existingAssign.value.state._tag !== 'Unbound') {
-          if (existingAssign.value.state._tag === 'Managed')
-            handleToRelease = existingAssign.value.state.handle
-          const at = yield* ws.store.nowMillis
-          yield* ws.store.upsertAssignment({
-            mateId,
-            generation: existingAssign.value.generation,
-            state: { _tag: 'Unbound', reason: payload.reason },
-            updatedAt: at,
-          })
-        }
-
-        yield* ws.store.updateMate(endedMate)
-        yield* ws.store.deleteWakesByMate(mateId)
-        const revision = yield* ws.store.appendAudit({
-          verb: 'mate.end',
-          mateId,
-          caller,
-          payload: { reason: payload.reason },
-        })
-        yield* ws.store.invalidate([
-          'mates',
-          'assignments',
-          'wakes',
-          'audit',
-        ])
-        return { mate: endedMate, revision } as const
+        return {
+          response,
+          getFreshHandle: () => freshHandle,
+        } as const
       }),
     ),
   )
 
-  if (cachedHit !== undefined)
-    return cachedHit
+  const handleToRelease = txResult.getFreshHandle()
+  if (handleToRelease === undefined)
+    return txResult.response
 
-  const releaseResult = handleToRelease !== undefined
-    ? yield* releaseManagedHandleOrNotice({
-      ws,
-      workspaceId,
-      mateId,
-      opId: payload.opId,
-      handle: handleToRelease,
-      lifecycleOpt,
-    })
-    : { releasedHandle: false, cleanupFailedNoticeId: undefined }
-
-  const response: MateEndResponse = {
-    mate: committed!.mate,
+  const releaseResult = yield* releaseManagedHandleOrNotice({
+    ws,
+    workspaceId,
+    mateId,
+    opId: payload.opId,
+    handle: handleToRelease,
+    lifecycleOpt,
+  })
+  return {
+    ...txResult.response,
     releasedHandle: releaseResult.releasedHandle,
-    revision: committed!.revision,
     ...(releaseResult.cleanupFailedNoticeId !== undefined
       ? { cleanupFailedNoticeId: releaseResult.cleanupFailedNoticeId }
       : {}),
   }
+})
 
-  yield* ws.store.withWriteTx(
-    ws.store.runIdempotent({
-      opId: payload.opId,
-      verb: 'mate.end',
-      fingerprint,
-      responseSchema: MateEndResponse,
-      execute: Effect.succeed(response),
-    }),
+export const handleRuntimeReset = Effect.fn('daemon/delivers/handleRuntimeReset')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly caller: Option.Option<Caller>
+  readonly payload: RuntimeResetPayload
+}) {
+  const { ws, caller, payload } = input
+  return yield* withStationLock(
+    ws.stationLocks,
+    firstmateStationKey(),
+    ws.store.withWriteTx(
+      Effect.gen(function* () {
+        const activeLease = yield* ws.store.getActiveLease()
+        yield* authorizeControlWrite(caller, activeLease)
+
+        return yield* ws.store.runIdempotent({
+          opId: payload.opId,
+          verb: 'runtime.reset',
+          fingerprint: {
+            caller: Option.getOrNull(caller),
+          },
+          responseSchema: RuntimeResetResponse,
+          execute: Effect.gen(function* () {
+            const clearedLease = yield* ws.store.deleteLease()
+            const { clearedQueuedCount, preservedUnknownChecks } = yield* ws.store.deleteNormalQueuedWakes()
+            const clearedQueuedWakes = yield* decodeNat(clearedQueuedCount).pipe(
+              Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+            )
+            const revision = yield* ws.store.appendAudit({
+              verb: 'runtime.reset',
+              caller,
+              payload: {
+                clearedLease,
+                clearedQueuedWakes,
+                preservedUnknownCheckIds: Array.map(preservedUnknownChecks, w => w.wakeId),
+              },
+            })
+            yield* ws.store.invalidate(['leases', 'wakes', 'audit'])
+            return {
+              clearedLease,
+              clearedQueuedWakes,
+              preservedUnknownChecks,
+              revision,
+            }
+          }),
+        })
+      }),
+    ),
   )
-
-  return response
 })

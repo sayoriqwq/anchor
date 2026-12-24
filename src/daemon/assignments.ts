@@ -141,7 +141,6 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
     ? { mateId, instruction: payload.instruction, preset: payload.preset }
     : { mateId, instruction: payload.instruction }
   const prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
-  const sessionKey = hostSessionKey(prepared.handle.binding)
   const modelSnapshot = yield* presetResolver.resolveForBinding(prepared.handle.binding, payload.preset)
 
   return yield* ws.store.withWriteTx(
@@ -156,7 +155,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
         execute: Effect.gen(function* () {
           const mateOpt = yield* ws.store.getMate(mateId)
           const existingAssignment = yield* ws.store.getAssignment(mateId)
-          const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
+          const conflictingOwner = yield* ws.store.findActiveAssignmentConflict(prepared.handle.binding)
           const mate = yield* validateDispatchPreconditions({
             mate: mateOpt,
             mateId,
@@ -300,7 +299,6 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
   const targetBinding = resolvedTarget._tag === 'Managed'
     ? resolvedTarget.handle.binding
     : resolvedTarget.binding
-  const sessionKey = hostSessionKey(targetBinding)
   const presetName = resolvedTarget._tag === 'Managed'
     ? resolvedTarget.preset
     : undefined
@@ -321,7 +319,7 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
           execute: Effect.gen(function* () {
             const mateOpt = yield* ws.store.getMate(mateId)
             const existingAssignment = yield* ws.store.getAssignment(mateId)
-            const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
+            const conflictingOwner = yield* ws.store.findActiveAssignmentConflict(targetBinding)
             const { mate, previousAssignment } = yield* validateHandoverPreconditions({
               mate: mateOpt,
               mateId,
@@ -408,7 +406,6 @@ export const handleAssignmentAttach = Effect.fn('daemon/assignments/handleAssign
   readonly presetResolver: PresetResolver
 }) {
   const { ws, workspaceId, mateId, caller, payload, presetResolver } = input
-  const sessionKey = hostSessionKey(payload.binding)
   const modelSnapshot = yield* presetResolver.resolveForBinding(payload.binding, undefined)
 
   return yield* withStationLock(
@@ -432,7 +429,7 @@ export const handleAssignmentAttach = Effect.fn('daemon/assignments/handleAssign
           execute: Effect.gen(function* () {
             const mateOpt = yield* ws.store.getMate(mateId)
             const existingAssignment = yield* ws.store.getAssignment(mateId)
-            const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
+            const conflictingOwner = yield* ws.store.findActiveAssignmentConflict(payload.binding)
             const mate = yield* validateDispatchPreconditions({
               mate: mateOpt,
               mateId,
@@ -568,7 +565,7 @@ export const handleAssignmentBindSession = Effect.fn('daemon/assignments/handleA
           const newBinding = nextState._tag === 'Managed'
             ? nextState.handle.binding
             : nextState.binding
-          const conflict = yield* ws.store.findActiveAssignmentBySession(hostSessionKey(newBinding))
+          const conflict = yield* ws.store.findActiveAssignmentConflict(newBinding)
           if (Option.isSome(conflict) && conflict.value.mateId !== mateId) {
             return yield* Fault.make({
               code: 'CONFLICT',

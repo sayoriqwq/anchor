@@ -7,7 +7,7 @@ import type {
   WakeJob,
   WorkspaceId,
 } from '@/wire'
-import { Duration, Effect, Option, Schedule, Schema, Stream } from 'effect'
+import { Duration, Effect, Option, Predicate, Schedule, Schema, Stream } from 'effect'
 import { HttpClientError } from 'effect/http'
 import {
   Fault,
@@ -108,7 +108,7 @@ function isStreamDisconnectCause(cause: unknown): boolean {
   for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth++) {
     if (Schema.isSchemaError(current) || current instanceof SyntaxError)
       return false
-    if (typeof current === 'object') {
+    if (Predicate.isObject(current)) {
       if ('code' in current && typeof current.code === 'string' && STREAM_DISCONNECT_CODES.has(current.code))
         return true
       if ('name' in current && current.name === 'AbortError')
@@ -126,10 +126,12 @@ function isStreamDisconnectCause(cause: unknown): boolean {
   return false
 }
 
+const isFault = Schema.is(Fault)
+
 export function mapPiClientError(label: string) {
   return (err: unknown): Fault => {
-    if (typeof err === 'object' && err !== null && '_tag' in err && err._tag === 'Fault')
-      return err as Fault
+    if (isFault(err))
+      return err
     if (HttpClientError.isHttpClientError(err)) {
       if (err.reason._tag === 'TransportError')
         return Fault.make({ code: 'UNAVAILABLE', message: `${label}: ${err.message}` })
@@ -191,6 +193,7 @@ export interface PiFirstmateWakeConsumerOptions {
   readonly autoReconnect?: boolean | undefined
   readonly onConnected?: ((revision: number) => Effect.Effect<void>) | undefined
   readonly onWakeInjected?: ((job: WakeJob) => Effect.Effect<void>) | undefined
+  readonly onNudge?: ((batch: Extract<AnchorSseEvent, { readonly _tag: 'NudgeBatch' }>) => Effect.Effect<void>) | undefined
 }
 
 export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWakeToPiHost')(function* (input: {
@@ -383,6 +386,7 @@ export const runPiWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiWake
               yield* options.onConnected(event.revision)
             return
           case 'Invalidated':
+          case 'NudgeBatch':
             return
           case 'WakeDispatch':
             if (event.workspaceId !== options.workspaceId)
@@ -487,22 +491,32 @@ export const runPiFirstmateWakeSubscription = Effect.fn('hosts/pi/wake-consumer/
         })
         .pipe(Effect.mapError(mapPiClientError('Firstmate SSE connect failed')))
 
-      yield* Stream.runForEach(stream, event =>
-        event._tag === 'Connected'
-          ? options.onConnected !== undefined
-            ? options.onConnected(event.revision)
-            : Effect.void
-          : event._tag === 'WakeDispatch' && event.workspaceId === options.workspaceId
-            ? deliverFirstmateWakeToPiHost({
-                host: options.host,
-                seen,
-                workspaceId: options.workspaceId,
-                leaseGen: options.leaseGen,
-                job: event.job,
-                ackWakeDone,
-                onWakeInjected: options.onWakeInjected,
-              }).pipe(Effect.as(undefined))
-            : Effect.void).pipe(Effect.mapError(mapPiClientError('Firstmate SSE stream error')))
+      yield* Stream.runForEach(stream, (event) => {
+        switch (event._tag) {
+          case 'Connected':
+            return options.onConnected !== undefined
+              ? options.onConnected(event.revision)
+              : Effect.void
+          case 'Invalidated':
+            return Effect.void
+          case 'NudgeBatch':
+            return event.workspaceId === options.workspaceId && options.onNudge !== undefined
+              ? options.onNudge(event)
+              : Effect.void
+          case 'WakeDispatch':
+            return event.workspaceId === options.workspaceId
+              ? deliverFirstmateWakeToPiHost({
+                  host: options.host,
+                  seen,
+                  workspaceId: options.workspaceId,
+                  leaseGen: options.leaseGen,
+                  job: event.job,
+                  ackWakeDone,
+                  onWakeInjected: options.onWakeInjected,
+                }).pipe(Effect.as(undefined))
+              : Effect.void
+        }
+      }).pipe(Effect.mapError(mapPiClientError('Firstmate SSE stream error')))
     }),
   )
 

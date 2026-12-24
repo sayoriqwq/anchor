@@ -1,7 +1,8 @@
+import type { Duration } from 'effect'
 import type { ChildProcessSpawner } from 'effect/process'
 import type { DeliveryOutcome, DeliveryPort } from './ports'
 import type { HostBinding, WakeJob } from '@/wire'
-import { Array, Effect, Stream, String } from 'effect'
+import { Array, Effect, Predicate, Stream, String } from 'effect'
 import { ChildProcess } from 'effect/process'
 import { RetryableDeliveryError } from '@/wire'
 
@@ -19,6 +20,7 @@ export type CommandRunner = (
 
 export function makeEffectCommandRunner(
   spawner: ChildProcessSpawner.ChildProcessSpawner['Service'],
+  timeout: Duration.Input = '30 seconds',
 ): CommandRunner {
   return (command, args, options) =>
     Effect.scoped(
@@ -33,9 +35,14 @@ export function makeEffectCommandRunner(
               : {}),
           }),
         )
-        const stdout = yield* handle.stdout.pipe(Stream.decodeText(), Stream.mkString)
-        const stderr = yield* handle.stderr.pipe(Stream.decodeText(), Stream.mkString)
-        const exitCode = yield* handle.exitCode
+        const [stdout, stderr, exitCode] = yield* Effect.all(
+          [
+            handle.stdout.pipe(Stream.decodeText(), Stream.mkString),
+            handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
+            handle.exitCode,
+          ],
+          { concurrency: 'unbounded' },
+        )
         return {
           exitCode: Number(exitCode),
           stdout,
@@ -43,9 +50,10 @@ export function makeEffectCommandRunner(
         }
       }),
     ).pipe(
+      Effect.timeoutOption(timeout),
       Effect.mapError((err) => {
         const message = String.trim(err.message ?? globalThis.String(err))
-        const cause = 'cause' in err && typeof err.cause === 'object' && err.cause !== null
+        const cause = Predicate.isObject(err) && 'cause' in err && Predicate.isObject(err.cause)
           ? (err.cause as { readonly code?: unknown })
           : undefined
         const code = typeof cause?.code === 'string'
@@ -55,6 +63,14 @@ export function makeEffectCommandRunner(
             : undefined
         return { code, message }
       }),
+      Effect.flatMap(opt =>
+        Effect.fromOption(opt).pipe(
+          Effect.mapError(() => ({
+            code: 'ETIMEDOUT',
+            message: `Command "${command}" timed out after ${globalThis.String(timeout)}`,
+          })),
+        ),
+      ),
     )
 }
 

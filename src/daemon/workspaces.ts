@@ -3,6 +3,7 @@ import type { PresenceMap } from './presence'
 import type { WorkspaceStore } from '@/storage/store'
 import type { StationLockMap } from '@/wake/dispatcher'
 import type { DeliveryPort } from '@/wake/ports'
+import type { NudgePreference } from '@/wire'
 import { pid } from 'node:process'
 import { Context, Effect, FileSystem, Layer, Option, Path, RcMap, Record, Ref, Schema, Semaphore } from 'effect'
 import { Reactivity } from 'effect/reactivity'
@@ -10,6 +11,7 @@ import { openWorkspaceStore } from '@/storage/store'
 import { makeStationLockMap } from '@/wake/dispatcher'
 import {
   Fault,
+
   STRICT_PARSE_OPTIONS,
   Text,
   WorkspaceConfig,
@@ -34,6 +36,7 @@ const decodeText = Schema.decodeEffect(Text)
 export interface WorkspaceRuntime {
   readonly workspaceId: WorkspaceId
   readonly rootPath: string
+  readonly nudgePreference: NudgePreference
   readonly store: WorkspaceStore
   readonly stationLocks: StationLockMap
   readonly presence: PresenceMap
@@ -111,6 +114,7 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
     )
     return {
       workspaceId: config.workspaceId,
+      nudgePreference: config.nudgePreference ?? ('on' as const),
       normalizedRoot,
     } as const
   })
@@ -187,7 +191,7 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
             }),
         )
 
-        const { workspaceId } = yield* readWorkspaceConfig(normalizedRoot)
+        const { workspaceId, nudgePreference } = yield* readWorkspaceConfig(normalizedRoot)
         const dbPath = path.join(normalizedRoot, ANCHOR_DIR, ANCHOR_DB_FILE)
         const store = yield* openWorkspaceStore({ workspaceId, dbPath }).pipe(
           Effect.provideService(Reactivity.Reactivity, reactivity),
@@ -218,6 +222,7 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
         return {
           workspaceId,
           rootPath: normalizedRoot,
+          nudgePreference,
           store,
           stationLocks,
           presence,

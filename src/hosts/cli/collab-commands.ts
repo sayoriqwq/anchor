@@ -1,4 +1,5 @@
-import { Console, Effect, Option } from 'effect'
+import type { AskOption } from '@/wire'
+import { Console, Effect, Option, Schema, String } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
 import {
   AskId,
@@ -89,6 +90,38 @@ export const leaseCmd = Command.make('lease').pipe(
   Command.withSubcommands([leaseAcquireCmd, leaseReleaseCmd]),
 )
 
+const decodeId = Schema.decodeEffect(Id)
+const decodeText = Schema.decodeEffect(Text)
+
+const parseAskOptionFlag = Effect.fn('hosts/cli/collab/parseAskOptionFlag')(function* (raw: string) {
+  const firstColonOpt = String.indexOf(':')(raw)
+  const firstColon = Option.getOrElse(firstColonOpt, () => -1)
+  const restAfterFirst = firstColon >= 0
+    ? String.slice(firstColon + 1)(raw)
+    : ''
+  const secondRelOpt = String.indexOf(':')(restAfterFirst)
+  const secondColon = Option.isSome(secondRelOpt)
+    ? firstColon + 1 + secondRelOpt.value
+    : -1
+  if (firstColon <= 0 || secondColon <= firstColon + 1 || secondColon >= raw.length - 1) {
+    return yield* Fault.make({
+      code: 'INVALID_STATE',
+      message: `Invalid --option "${raw}". Expected format "id:label:tradeoff".`,
+    })
+  }
+  const id = yield* decodeId(String.slice(0, firstColon)(raw)).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+  )
+  const label = yield* decodeText(String.slice(firstColon + 1, secondColon)(raw)).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+  )
+  const tradeoff = yield* decodeText(String.slice(secondColon + 1)(raw)).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+  )
+  const opt: AskOption = { id, label, tradeoff }
+  return opt
+})
+
 const askOpenCmd = Command.make(
   'open',
   {
@@ -96,13 +129,14 @@ const askOpenCmd = Command.make(
     workspaceRoot: workspaceRootFlag,
     askId: Argument.String('askId').pipe(Argument.withSchema(AskId)),
     question: Flag.String('question').pipe(Flag.withAlias('q'), Flag.withSchema(Text)),
+    options: Flag.String('option').pipe(Flag.between(0, 16)),
     track: Flag.String('track').pipe(Flag.withSchema(TrackId), Flag.optional),
     mate: Flag.String('mate').pipe(Flag.withSchema(MateId), Flag.optional),
     gen: genFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, askId, question, track, mate, gen, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, askId, question, options, track, mate, gen, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'ask.open',
@@ -117,6 +151,9 @@ const askOpenCmd = Command.make(
       (client, resolvedOpId) =>
         Effect.gen(function* () {
           const trackVal = Option.getOrUndefined(track)
+          const parsedOptions = options.length > 0
+            ? yield* Effect.forEach(options, parseAskOptionFlag)
+            : undefined
           const res = yield* client.rest.askOpen({
             params: { workspaceId: workspace },
             payload: {
@@ -125,6 +162,9 @@ const askOpenCmd = Command.make(
               question,
               ...(trackVal !== undefined
                 ? { trackId: trackVal }
+                : {}),
+              ...(parsedOptions !== undefined
+                ? { options: parsedOptions }
                 : {}),
             },
           })
@@ -263,8 +303,49 @@ const askCancelCmd = Command.make(
     ),
 )
 
+const askReopenCmd = Command.make(
+  'reopen',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    askId: Argument.String('askId').pipe(Argument.withSchema(AskId)),
+    reason: Flag.String('reason').pipe(Flag.withSchema(Text)),
+    mate: Flag.String('mate').pipe(Flag.withSchema(MateId), Flag.optional),
+    board: boardFlag,
+    gen: genFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, askId, reason, mate, board, gen, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'ask.reopen',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        mateId: Option.getOrUndefined(mate),
+        gen,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const res = yield* client.rest.askReopen({
+            params: { workspaceId: workspace, askId },
+            payload: { opId: resolvedOpId, reason },
+          })
+          yield* Console.log(`ask.reopen id=${res.ask.askId} v=${res.ask.version} rev=${res.revision} op=${resolvedOpId}`)
+        }),
+    ),
+)
+
 export const askCmd = Command.make('ask').pipe(
-  Command.withSubcommands([askOpenCmd, askReplyCmd, askCancelCmd]),
+  Command.withSubcommands([
+    askOpenCmd,
+    askReplyCmd,
+    askCancelCmd,
+    askReopenCmd,
+  ]),
 )
 
 const followupUpdateCmd = Command.make(
@@ -275,13 +356,15 @@ const followupUpdateCmd = Command.make(
     followupId: Argument.String('followupId').pipe(Argument.withSchema(FollowupId)),
     status: Flag.Literals('status', ['in_progress', 'resolved']),
     disposition: Flag.String('disposition').pipe(Flag.withSchema(Text), Flag.optional),
+    linkedCoord: Flag.String('linked-coord').pipe(Flag.withSchema(CoordId), Flag.optional),
+    linkedDeliver: Flag.String('linked-deliver').pipe(Flag.withSchema(Id), Flag.optional),
     mate: Flag.String('mate').pipe(Flag.withSchema(MateId), Flag.optional),
     board: boardFlag,
     gen: genFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, followupId, status, disposition, mate, board, gen, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, followupId, status, disposition, linkedCoord, linkedDeliver, mate, board, gen, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'followup.update',
@@ -296,6 +379,8 @@ const followupUpdateCmd = Command.make(
       (client, resolvedOpId) =>
         Effect.gen(function* () {
           const dispVal = Option.getOrUndefined(disposition)
+          const coordVal = Option.getOrUndefined(linkedCoord)
+          const deliverVal = Option.getOrUndefined(linkedDeliver)
           const res = yield* client.rest.followupUpdate({
             params: { workspaceId: workspace, followupId },
             payload: {
@@ -303,6 +388,12 @@ const followupUpdateCmd = Command.make(
               status,
               ...(dispVal !== undefined
                 ? { disposition: dispVal }
+                : {}),
+              ...(coordVal !== undefined
+                ? { linkedCoordId: coordVal }
+                : {}),
+              ...(deliverVal !== undefined
+                ? { linkedDeliverId: deliverVal }
                 : {}),
             },
           })

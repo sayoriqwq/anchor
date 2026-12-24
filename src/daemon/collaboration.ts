@@ -3,6 +3,7 @@ import type {
   AskCancelPayload,
   AskId,
   AskOpenPayload,
+  AskReopenPayload,
   AskReplyPayload,
   Caller,
   CoordCancelPayload,
@@ -28,11 +29,13 @@ import {
   authorizeCoordCancel,
   authorizeCoordOpen,
   authorizeFollowupUpdate,
+  authorizeNonNoticeCaller,
   authorizeWakeSend,
 } from '@/core/auth'
 import {
   prepareAskCancel,
   prepareAskOpen,
+  prepareAskReopen,
   prepareAskReply,
   prepareCoordCancel,
   prepareCoordOpen,
@@ -46,6 +49,7 @@ import { withStationLock } from '@/wake/dispatcher'
 import {
   AskCancelResponse,
   AskOpenResponse,
+  AskReopenResponse,
   AskReplyResponse,
   CoordCancelResponse,
   CoordOpenResponse,
@@ -271,25 +275,19 @@ export const handleAskReply = Effect.fn('daemon/collaboration/handleAskReply')(f
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
       const activeLease = yield* ws.store.getActiveLease()
+      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
+        ? yield* ws.store.getAssignment(caller.value.mateId)
+        : Option.none()
+      const resolvedCaller = yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'ask.reply')
       const askOpt = yield* ws.store.getAsk(askId)
       if (Option.isNone(askOpt)) {
-        if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly') {
-          return yield* Fault.make({
-            code: 'FORBIDDEN',
-            message: 'ask.reply requires explicit caller identity.',
-          })
-        }
         return yield* Fault.make({
           code: 'NOT_FOUND',
           message: `Ask ${askId} not found.`,
         })
       }
       const ask = askOpt.value
-      const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
-        ? yield* ws.store.getAssignment(caller.value.mateId)
-        : Option.none()
       const via = yield* authorizeAskReply(caller, ask, callerAssignment, activeLease)
-      const resolvedCaller = Option.getOrThrow(caller)
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
@@ -360,6 +358,39 @@ export const handleAskReply = Effect.fn('daemon/collaboration/handleAskReply')(f
             at,
           })
 
+          for (const followup of prepared.followups) {
+            if (followup.owner._tag === 'Mate') {
+              const ownerMate = yield* ws.store.getMate(followup.owner.mateId)
+              if (Option.isNone(ownerMate) || ownerMate.value.status === 'ended') {
+                return yield* Fault.make({
+                  code: 'INVALID_STATE',
+                  message: `Followup ${followup.followupId} owner mate ${followup.owner.mateId} is not active.`,
+                })
+              }
+            }
+            if (followup.trackId !== undefined) {
+              const trackOpt = yield* ws.store.getTrack(followup.trackId)
+              if (Option.isNone(trackOpt)) {
+                return yield* Fault.make({
+                  code: 'NOT_FOUND',
+                  message: `Followup ${followup.followupId} track ${followup.trackId} not found.`,
+                })
+              }
+              if (trackOpt.value.status === 'retired') {
+                return yield* Fault.make({
+                  code: 'INVALID_STATE',
+                  message: `Followup ${followup.followupId} cannot attach to retired track ${followup.trackId}.`,
+                })
+              }
+              if (followup.owner._tag === 'Mate' && trackOpt.value.mateId !== followup.owner.mateId) {
+                return yield* Fault.make({
+                  code: 'FORBIDDEN',
+                  message: `Followup ${followup.followupId} track ${followup.trackId} belongs to ${trackOpt.value.mateId}, not ${followup.owner.mateId}.`,
+                })
+              }
+            }
+          }
+
           yield* ws.store.updateAsk(prepared.ask)
           for (const followup of prepared.followups)
             yield* ws.store.insertFollowup(followup)
@@ -399,16 +430,14 @@ export const handleAskCancel = Effect.fn('daemon/collaboration/handleAskCancel')
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
       const activeLease = yield* ws.store.getActiveLease()
-      const askOpt = yield* ws.store.getAsk(askId)
-      if (Option.isNone(askOpt)) {
-        if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
-          return yield* Fault.make({ code: 'FORBIDDEN', message: 'ask.cancel requires explicit caller identity.' })
-        return yield* Fault.make({ code: 'NOT_FOUND', message: `Ask ${askId} not found.` })
-      }
-      const ask = askOpt.value
       const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
+      yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'ask.cancel')
+      const askOpt = yield* ws.store.getAsk(askId)
+      if (Option.isNone(askOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Ask ${askId} not found.` })
+      const ask = askOpt.value
       yield* authorizeAskCancel(caller, ask, callerAssignment, activeLease)
 
       return yield* ws.store.runIdempotent({
@@ -456,6 +485,51 @@ export const handleAskCancel = Effect.fn('daemon/collaboration/handleAskCancel')
   )
 })
 
+export const handleAskReopen = Effect.fn('daemon/collaboration/handleAskReopen')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly askId: AskId
+  readonly caller: Option.Option<Caller>
+  readonly payload: AskReopenPayload
+}) {
+  const { ws, askId, caller, payload } = input
+  return yield* ws.store.withWriteTx(
+    Effect.gen(function* () {
+      const activeLease = yield* ws.store.getActiveLease()
+      yield* authorizeControlWrite(caller, activeLease)
+
+      return yield* ws.store.runIdempotent({
+        opId: payload.opId,
+        verb: 'ask.reopen',
+        fingerprint: {
+          caller: Option.getOrNull(caller),
+          askId,
+          reason: payload.reason,
+        },
+        responseSchema: AskReopenResponse,
+        execute: Effect.gen(function* () {
+          const askOpt = yield* ws.store.getAsk(askId)
+          if (Option.isNone(askOpt))
+            return yield* Fault.make({ code: 'NOT_FOUND', message: `Ask ${askId} not found.` })
+          const at = yield* ws.store.nowMillis
+          const reopened = yield* prepareAskReopen({ ask: askOpt.value, at })
+          yield* ws.store.updateAsk(reopened)
+          const revision = yield* ws.store.appendAudit({
+            verb: 'ask.reopen',
+            mateId: reopened.asker._tag === 'Mate'
+              ? reopened.asker.mateId
+              : undefined,
+            trackId: reopened.trackId,
+            caller,
+            payload: { askId, reason: payload.reason, nextVersion: reopened.version },
+          })
+          yield* ws.store.invalidate(['asks', 'audit'])
+          return { ask: reopened, revision }
+        }),
+      })
+    }),
+  )
+})
+
 export const handleFollowupUpdate = Effect.fn('daemon/collaboration/handleFollowupUpdate')(function* (input: {
   readonly ws: WorkspaceRuntime
   readonly followupId: FollowupId
@@ -466,16 +540,14 @@ export const handleFollowupUpdate = Effect.fn('daemon/collaboration/handleFollow
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
       const activeLease = yield* ws.store.getActiveLease()
-      const followupOpt = yield* ws.store.getFollowup(followupId)
-      if (Option.isNone(followupOpt)) {
-        if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
-          return yield* Fault.make({ code: 'FORBIDDEN', message: 'followup.update requires explicit caller identity.' })
-        return yield* Fault.make({ code: 'NOT_FOUND', message: `Followup ${followupId} not found.` })
-      }
-      const followup = followupOpt.value
       const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
+      yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'followup.update')
+      const followupOpt = yield* ws.store.getFollowup(followupId)
+      if (Option.isNone(followupOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Followup ${followupId} not found.` })
+      const followup = followupOpt.value
       yield* authorizeFollowupUpdate(caller, followup, callerAssignment, activeLease)
 
       return yield* ws.store.runIdempotent({
@@ -687,16 +759,14 @@ export const handleCoordCancel = Effect.fn('daemon/collaboration/handleCoordCanc
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
       const activeLease = yield* ws.store.getActiveLease()
-      const coordOpt = yield* ws.store.getCoord(coordId)
-      if (Option.isNone(coordOpt)) {
-        if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
-          return yield* Fault.make({ code: 'FORBIDDEN', message: 'coord.cancel requires explicit caller identity.' })
-        return yield* Fault.make({ code: 'NOT_FOUND', message: `Coordination ${coordId} not found.` })
-      }
-      const coord = coordOpt.value
       const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
+      yield* authorizeNonNoticeCaller(caller, callerAssignment, activeLease, 'coord.cancel')
+      const coordOpt = yield* ws.store.getCoord(coordId)
+      if (Option.isNone(coordOpt))
+        return yield* Fault.make({ code: 'NOT_FOUND', message: `Coordination ${coordId} not found.` })
+      const coord = coordOpt.value
       yield* authorizeCoordCancel(caller, coord, callerAssignment, activeLease)
 
       return yield* ws.store.runIdempotent({

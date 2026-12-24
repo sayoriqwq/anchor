@@ -340,7 +340,7 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
   if (utf8ByteLength(rendered) > budget) {
     const readRefRaw = input.track !== undefined
       ? `anchor decision list -w ${input.workspaceId} --track ${input.track.trackId}`
-      : `anchor mate show ${input.mate.mateId} -w ${input.workspaceId}`
+      : `anchor decision list -w ${input.workspaceId} --mate ${input.mate.mateId}`
     const readRef = yield* decodeText(readRefRaw).pipe(
       Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: `Invalid readRef: ${err.message}` })),
     )

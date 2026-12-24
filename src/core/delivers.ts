@@ -172,11 +172,16 @@ export const prepareDeliverSubmit = Effect.fn('core/delivers/prepareDeliverSubmi
   return { deliver, wake } as const
 })
 
+function isUserAcceptanceBound(deliver: Deliver): boolean {
+  return deliver.to === 'user' || Array.some(deliver.progression, e => e._tag === 'EscalatedToUser')
+}
+
 export const prepareDeliverEvidenceRequest = Effect.fn('core/delivers/prepareDeliverEvidenceRequest')(function* (input: {
   readonly workspaceId: WorkspaceId
   readonly caller: Option.Option<Caller>
   readonly deliver: Deliver
   readonly request: Text
+  readonly quote?: Text | undefined
   readonly activeLeaseGen: Option.Option<Generation>
   readonly ownerAssignment: Option.Option<Assignment>
   readonly auditSeq: AuditSeq
@@ -207,13 +212,20 @@ export const prepareDeliverEvidenceRequest = Effect.fn('core/delivers/prepareDel
     })
   }
 
-  const returnTo: DeliverRecipient = input.deliver.state.currentTurn
+  const userBound = isUserAcceptanceBound(input.deliver)
   const via: EntryVia = caller._tag === 'Board'
     ? 'board'
     : 'firstmate'
-  const by: DeliverRecipient = caller._tag === 'Board'
+  if (caller._tag === 'Firstmate' && userBound && input.quote === undefined) {
+    return yield* Fault.make({
+      code: 'FORBIDDEN',
+      message: 'Firstmate proxying a user evidence request on a user-bound deliver requires verbatim user quote.',
+    })
+  }
+  const by: DeliverRecipient = caller._tag === 'Board' || userBound
     ? 'user'
-    : returnTo
+    : 'firstmate'
+  const returnTo: DeliverRecipient = by
 
   const updated: Deliver = {
     ...input.deliver,
@@ -457,11 +469,11 @@ export const prepareDeliverSettle = Effect.fn('core/delivers/prepareDeliverSettl
     }
   }
   else {
-    const turn = input.deliver.state.currentTurn
-    if (turn === 'user' && input.verdict.judgedBy !== 'user') {
+    const userBound = isUserAcceptanceBound(input.deliver)
+    if (userBound && input.verdict.judgedBy !== 'user') {
       return yield* Fault.make({
         code: 'FORBIDDEN',
-        message: 'Deliver submitted/escalated for user acceptance may only be rejected with judgedBy="user".',
+        message: 'Deliver submitted or escalated for user acceptance may only be rejected with judgedBy="user".',
       })
     }
     if (via === 'mate' && input.verdict.judgedBy !== 'user') {
@@ -642,6 +654,75 @@ export const prepareDeliverWaiveRework = Effect.fn('core/delivers/prepareDeliver
   return updated
 })
 
+export const prepareDeliverReopen = Effect.fn('core/delivers/prepareDeliverReopen')(function* (input: {
+  readonly caller: Option.Option<Caller>
+  readonly activeLeaseGen: Option.Option<Generation>
+  readonly deliver: Deliver
+  readonly trackDelivers: ReadonlyArray<Deliver>
+  readonly quote?: Text | undefined
+  readonly at: Nat
+}) {
+  yield* authorizeControlWrite(input.caller, input.activeLeaseGen)
+  if (input.deliver.state._tag !== 'Accepted' && input.deliver.state._tag !== 'Rejected') {
+    return yield* Fault.make({
+      code: 'INVALID_STATE',
+      message: `Deliver ${input.deliver.deliverId} is ${input.deliver.state._tag}; only Accepted or Rejected delivers can be reopened.`,
+    })
+  }
+  const activeSuccessor = Array.findFirst(
+    input.trackDelivers,
+    d => d.reworkOf === input.deliver.deliverId && d.state._tag !== 'Cancelled',
+  )
+  if (Option.isSome(activeSuccessor)) {
+    return yield* Fault.make({
+      code: 'CONFLICT',
+      message: `Cannot reopen ancestor deliver ${input.deliver.deliverId}: active rework successor ${activeSuccessor.value.deliverId} already exists.`,
+    })
+  }
+  if (
+    Option.isSome(input.caller)
+    && input.caller.value._tag === 'Firstmate'
+    && input.deliver.state.judgedBy === 'user'
+    && input.quote === undefined
+  ) {
+    return yield* Fault.make({
+      code: 'FORBIDDEN',
+      message: 'Firstmate reopening a user-judged deliver requires verbatim user quote.',
+    })
+  }
+  const nextTurn = isUserAcceptanceBound(input.deliver)
+    ? ('user' as const)
+    : ('firstmate' as const)
+  const reopened: Deliver = {
+    ...input.deliver,
+    state: { _tag: 'Open', currentTurn: nextTurn },
+    updatedAt: input.at,
+  }
+  return reopened
+})
+
+export function computeTrackRetireBlockers(input: {
+  readonly openAsks: ReadonlyArray<Ask>
+  readonly unresolvedFollowups: ReadonlyArray<Followup>
+  readonly openCoords: ReadonlyArray<Coordination>
+  readonly trackDelivers: ReadonlyArray<Deliver>
+}): Array<string> {
+  const blockers: Array<string> = []
+  if (input.openAsks.length > 0)
+    blockers.push(`open asks: ${Array.join(Array.map(input.openAsks, a => a.askId), ', ')}`)
+  if (input.unresolvedFollowups.length > 0)
+    blockers.push(`unresolved followups: ${Array.join(Array.map(input.unresolvedFollowups, f => f.followupId), ', ')}`)
+  if (input.openCoords.length > 0)
+    blockers.push(`open coords: ${Array.join(Array.map(input.openCoords, c => c.coordId), ', ')}`)
+  const openDelivers = Array.filter(input.trackDelivers, d => d.state._tag === 'Open')
+  if (openDelivers.length > 0)
+    blockers.push(`open delivers: ${Array.join(Array.map(openDelivers, d => d.deliverId), ', ')}`)
+  const activeReworks = deriveActiveReworks(input.trackDelivers)
+  if (activeReworks.length > 0)
+    blockers.push(`active reworks: ${Array.join(Array.map(activeReworks, d => d.deliverId), ', ')}`)
+  return blockers
+}
+
 export const validateTrackRetire = Effect.fn('core/delivers/validateTrackRetire')(function* (input: {
   readonly caller: Option.Option<Caller>
   readonly track: Option.Option<Track>
@@ -686,19 +767,12 @@ export const validateTrackRetire = Effect.fn('core/delivers/validateTrackRetire'
     })
   }
 
-  const blockers: Array<string> = []
-  if (input.openAsks.length > 0)
-    blockers.push(`open asks: ${Array.join(Array.map(input.openAsks, a => a.askId), ', ')}`)
-  if (input.unresolvedFollowups.length > 0)
-    blockers.push(`unresolved followups: ${Array.join(Array.map(input.unresolvedFollowups, f => f.followupId), ', ')}`)
-  if (input.openCoords.length > 0)
-    blockers.push(`open coords: ${Array.join(Array.map(input.openCoords, c => c.coordId), ', ')}`)
-  const openDelivers = Array.filter(input.trackDelivers, d => d.state._tag === 'Open')
-  if (openDelivers.length > 0)
-    blockers.push(`open delivers: ${Array.join(Array.map(openDelivers, d => d.deliverId), ', ')}`)
-  const activeReworks = deriveActiveReworks(input.trackDelivers)
-  if (activeReworks.length > 0)
-    blockers.push(`active reworks: ${Array.join(Array.map(activeReworks, d => d.deliverId), ', ')}`)
+  const blockers = computeTrackRetireBlockers({
+    openAsks: input.openAsks,
+    unresolvedFollowups: input.unresolvedFollowups,
+    openCoords: input.openCoords,
+    trackDelivers: input.trackDelivers,
+  })
 
   if (blockers.length > 0) {
     return yield* Fault.make({

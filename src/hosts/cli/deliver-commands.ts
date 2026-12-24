@@ -1,12 +1,13 @@
-import { Console, Effect, Option, Schema } from 'effect'
+import { Array, Console, Effect, Option, Schema } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
-import { DeliverId, MateId, Nat, Text, TrackId } from '@/wire'
+import { DeliverId, Fault, MateId, Nat, Text, TrackId } from '@/wire'
 import {
   boardFlag,
   genFlag,
   leaseGenFlag,
   opIdFlag,
   runWriteCommand,
+  withUdsClient,
   workspaceFlag,
   workspaceRootFlag,
 } from './common'
@@ -88,11 +89,12 @@ const deliverEvidenceRequestCmd = Command.make(
     workspaceRoot: workspaceRootFlag,
     deliverId: Argument.String('deliverId').pipe(Argument.withSchema(DeliverId)),
     request: Flag.String('request').pipe(Flag.withSchema(Text)),
+    quote: Flag.String('quote').pipe(Flag.withSchema(Text), Flag.optional),
     board: boardFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, deliverId, request, board, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, deliverId, request, quote, board, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'deliver.evidence',
@@ -104,9 +106,17 @@ const deliverEvidenceRequestCmd = Command.make(
       },
       (client, resolvedOpId) =>
         Effect.gen(function* () {
+          const quoteVal = Option.getOrUndefined(quote)
           const res = yield* client.rest.deliverEvidence({
             params: { workspaceId: workspace, deliverId },
-            payload: { _tag: 'Request', opId: resolvedOpId, request },
+            payload: {
+              _tag: 'Request',
+              opId: resolvedOpId,
+              request,
+              ...(quoteVal !== undefined
+                ? { quote: quoteVal }
+                : {}),
+            },
           })
           yield* Console.log(`deliver.evidence request id=${res.deliver.deliverId} rev=${res.revision} op=${resolvedOpId}`)
         }),
@@ -378,6 +388,50 @@ const deliverWaiveCmd = Command.make(
     ),
 )
 
+const deliverReopenCmd = Command.make(
+  'reopen',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    deliverId: Argument.String('deliverId').pipe(Argument.withSchema(DeliverId)),
+    reason: Flag.String('reason').pipe(Flag.withSchema(Text)),
+    quote: Flag.String('quote').pipe(Flag.withSchema(Text), Flag.optional),
+    mate: Flag.String('mate').pipe(Flag.withSchema(MateId), Flag.optional),
+    board: boardFlag,
+    gen: genFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, deliverId, reason, quote, mate, board, gen, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'deliver.reopen',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        mateId: Option.getOrUndefined(mate),
+        gen,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const quoteVal = Option.getOrUndefined(quote)
+          const res = yield* client.rest.deliverReopen({
+            params: { workspaceId: workspace, deliverId },
+            payload: {
+              opId: resolvedOpId,
+              reason,
+              ...(quoteVal !== undefined
+                ? { quote: quoteVal }
+                : {}),
+            },
+          })
+          yield* Console.log(`deliver.reopen id=${res.deliver.deliverId} rev=${res.revision} op=${resolvedOpId}`)
+        }),
+    ),
+)
+
 export const deliverCmd = Command.make('deliver').pipe(
   Command.withSubcommands([
     deliverSubmitCmd,
@@ -387,7 +441,72 @@ export const deliverCmd = Command.make('deliver').pipe(
     deliverRejectCmd,
     deliverWithdrawCmd,
     deliverWaiveCmd,
+    deliverReopenCmd,
   ]),
+)
+
+export const trackRetireCheckCmd = Command.make(
+  'retire-check',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    trackId: Argument.String('track').pipe(Argument.withSchema(TrackId)),
+  },
+  ({ workspace, workspaceRoot, trackId }) =>
+    withUdsClient(
+      {
+        caller: Option.none(),
+        workspaceId: workspace,
+        workspaceRoot: Option.getOrUndefined(workspaceRoot),
+      },
+      client =>
+        Effect.gen(function* () {
+          const res = yield* client.rest.trackRetireCheck({
+            params: { workspaceId: workspace, trackId },
+          })
+          yield* Console.log(
+            `retire-check track=${res.trackId} canRetire=${res.canRetire} blockers=${res.blockers.length} rev=${res.revision}${res.blockers.length > 0
+              ? ` [${Array.join(res.blockers, '; ')}]`
+              : ''}`,
+          )
+        }),
+    ),
+)
+
+const runtimeResetCmd = Command.make(
+  'reset',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    board: boardFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, board, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'runtime.reset',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const res = yield* client.rest.runtimeReset({
+            params: { workspaceId: workspace },
+            payload: { opId: resolvedOpId },
+          })
+          yield* Console.log(
+            `runtime.reset clearedLease=${res.clearedLease} clearedQueuedWakes=${res.clearedQueuedWakes} preservedUnknownChecks=${res.preservedUnknownChecks.length} rev=${res.revision} op=${resolvedOpId}`,
+          )
+        }),
+    ),
+)
+
+export const runtimeCmd = Command.make('runtime').pipe(
+  Command.withSubcommands([runtimeResetCmd]),
 )
 
 export const trackRetireCmd = Command.make(
@@ -459,14 +578,20 @@ export const assignmentAttachCmd = Command.make(
       },
       (client, resolvedOpId) =>
         Effect.gen(function* () {
-          const cwdVal = Option.getOrUndefined(cwd) ?? sessionRef
+          const cwdVal = Option.getOrUndefined(cwd)
+          if ((host === 'CodexApp' || host === 'AntigravityApp') && cwdVal === undefined) {
+            return yield* Fault.make({
+              code: 'INVALID_STATE',
+              message: `--cwd is required when attaching ${host}.`,
+            })
+          }
           const binding = host === 'Pi'
             ? { _tag: 'Pi' as const, sessionFile: sessionRef }
             : host === 'AgyCli'
               ? { _tag: 'AgyCli' as const, herdrTabId: sessionRef }
               : host === 'CodexApp'
-                ? { _tag: 'CodexApp' as const, threadId: sessionRef, cwd: cwdVal }
-                : { _tag: 'AntigravityApp' as const, conversationId: sessionRef, workspace: cwdVal }
+                ? { _tag: 'CodexApp' as const, threadId: sessionRef, cwd: cwdVal! }
+                : { _tag: 'AntigravityApp' as const, conversationId: sessionRef, workspace: cwdVal! }
           const instVal = Option.getOrUndefined(instruction)
           const res = yield* client.rest.assignmentAttach({
             params: { workspaceId: workspace, mateId },
@@ -491,35 +616,45 @@ export const assignmentBindSessionCmd = Command.make(
     workspace: workspaceFlag,
     workspaceRoot: workspaceRootFlag,
     mateId: Argument.String('mate').pipe(Argument.withSchema(MateId)),
+    mateFlag: Flag.String('mate').pipe(Flag.withSchema(MateId), Flag.optional),
     conversationId: Flag.String('conversation').pipe(Flag.withSchema(Text)),
     board: boardFlag,
     gen: genFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, mateId, conversationId, board, gen, leaseGen, opId }) =>
-    runWriteCommand(
-      {
-        verb: 'assignment.bindSession',
-        workspaceId: workspace,
-        workspaceRoot,
-        board,
-        mateId,
-        gen,
-        leaseGen,
-        opId,
-      },
-      (client, resolvedOpId) =>
-        Effect.gen(function* () {
-          const res = yield* client.rest.assignmentBindSession({
-            params: { workspaceId: workspace, mateId },
-            payload: { opId: resolvedOpId, conversationId },
-          })
-          yield* Console.log(
-            `bound session mate=${res.assignment.mateId} gen=${res.assignment.generation} rev=${res.revision} op=${resolvedOpId}`,
-          )
-        }),
-    ),
+  ({ workspace, workspaceRoot, mateId, mateFlag, conversationId, board, gen, leaseGen, opId }) =>
+    Effect.gen(function* () {
+      const explicitMate = Option.getOrUndefined(mateFlag)
+      if (explicitMate !== undefined && explicitMate !== mateId) {
+        return yield* Fault.make({
+          code: 'INVALID_STATE',
+          message: `--mate ${explicitMate} does not match positional mate ${mateId}.`,
+        })
+      }
+      return yield* runWriteCommand(
+        {
+          verb: 'assignment.bindSession',
+          workspaceId: workspace,
+          workspaceRoot,
+          board,
+          mateId,
+          gen,
+          leaseGen,
+          opId,
+        },
+        (client, resolvedOpId) =>
+          Effect.gen(function* () {
+            const res = yield* client.rest.assignmentBindSession({
+              params: { workspaceId: workspace, mateId },
+              payload: { opId: resolvedOpId, conversationId },
+            })
+            yield* Console.log(
+              `bound session mate=${res.assignment.mateId} gen=${res.assignment.generation} rev=${res.revision} op=${resolvedOpId}`,
+            )
+          }),
+      )
+    }),
 )
 
 export const assignmentUnbindCmd = Command.make(

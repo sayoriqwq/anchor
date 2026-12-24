@@ -1,5 +1,5 @@
 import type { Component } from '@earendil-works/pi-tui'
-import type { InboxItem, WorkspaceView } from '@/wire'
+import type { InboxItem, MateId, WorkspaceView } from '@/wire'
 import { matchesKey } from '@earendil-works/pi-tui'
 import { Array, String } from 'effect'
 
@@ -9,6 +9,7 @@ export type CrewBoardAction
   = | { readonly _tag: 'Close' }
     | { readonly _tag: 'Refresh' }
     | { readonly _tag: 'SelectInboxItem', readonly item: InboxItem }
+    | { readonly _tag: 'QuickWake', readonly mateId: MateId }
 
 export interface CrewBoardState {
   tab: CrewBoardTab
@@ -61,6 +62,12 @@ export function handleCrewBoardKey(state: CrewBoardState, data: string): CrewBoa
     const item = state.view.inbox[state.selectedIndex]
     if (item !== undefined)
       return { _tag: 'SelectInboxItem', item }
+  }
+
+  if (data === 'w' && state.tab === 'now') {
+    const mateView = state.view.mates[state.selectedIndex]
+    if (mateView !== undefined)
+      return { _tag: 'QuickWake', mateId: mateView.mate.mateId }
   }
 
   return undefined
@@ -119,6 +126,22 @@ export function renderCrewBoardLines(state: CrewBoardState, width: number): Arra
     }
   }
   else {
+    const fmTracklessAsks = Array.filter(
+      v.asks,
+      a => a.state._tag === 'Open' && a.trackId === undefined && a.asker._tag === 'Firstmate',
+    )
+    const fmTracklessFollowups = Array.filter(
+      v.followups,
+      f => f.owner._tag === 'Firstmate' && f.trackId === undefined && f.status !== 'resolved',
+    )
+    if (fmTracklessAsks.length > 0 || fmTracklessFollowups.length > 0) {
+      lines.push(clip('Firstmate (trackless):'))
+      for (const a of fmTracklessAsks)
+        lines.push(clip(`  [Ask] ${a.askId}: ${a.question}`))
+      for (const f of fmTracklessFollowups)
+        lines.push(clip(`  [Followup:${f.status}] ${f.followupId}: ${f.summary}`))
+    }
+
     if (v.mates.length === 0) {
       lines.push(clip('  No active Mates in this workspace.'))
     }
@@ -137,6 +160,23 @@ export function renderCrewBoardLines(state: CrewBoardState, width: number): Arra
           ? ` ${m.presence.status}`
           : ''
         lines.push(clip(`${cursor} ${m.mate.mateId}${trackPart}${genPart}${presPart} — ${m.mate.mandate}`))
+        if (m.activeTrack?.summary !== undefined)
+          lines.push(clip(`    summary: ${m.activeTrack.summary}`))
+        if (m.activeTrack !== undefined) {
+          const trackId = m.activeTrack.trackId
+          const openDelivers = Array.filter(v.delivers, d => d.trackId === trackId && d.state._tag === 'Open')
+          for (const d of openDelivers) {
+            if (d.state._tag === 'Open')
+              lines.push(clip(`    deliver ${d.deliverId} (to=${d.to}, turn=${d.state.currentTurn}): ${d.body}`))
+          }
+          const trackReworks = Array.filter(v.reworkObligations, r => r.trackId === trackId)
+          for (const r of trackReworks) {
+            const reason = r.state._tag === 'Rejected'
+              ? r.state.reason
+              : ''
+            lines.push(clip(`    rework ${r.deliverId}: ${reason}`))
+          }
+        }
       })
     }
     if (v.waiting.length > 0) {
@@ -147,7 +187,7 @@ export function renderCrewBoardLines(state: CrewBoardState, width: number): Arra
   }
 
   lines.push(divider)
-  lines.push(clip('Tab switch · ↑/↓ select · Enter act · r refresh · Esc close'))
+  lines.push(clip('Tab switch · ↑/↓ select · Enter act · w wake · r refresh · Esc close'))
   return lines
 }
 

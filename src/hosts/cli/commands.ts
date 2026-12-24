@@ -1,8 +1,9 @@
-import type { Caller } from '@/wire'
-import { Console, Effect, Option } from 'effect'
+import type { AssignmentHandoverPayload, Caller } from '@/wire'
+import { Array, Console, Effect, Option } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
 import {
   ContinuitySummary,
+  Fault,
   GenerationFromString,
   Id,
   MateId as MateIdSchema,
@@ -29,6 +30,8 @@ import {
   assignmentUnbindCmd,
   deliverCmd,
   mateEndCmd,
+  runtimeCmd,
+  trackRetireCheckCmd,
   trackRetireCmd,
 } from './deliver-commands'
 
@@ -166,6 +169,7 @@ const mateUpdateCmd = Command.make(
     workspace: workspaceFlag,
     workspaceRoot: workspaceRootFlag,
     mateId: Argument.String('mate').pipe(Argument.withSchema(MateIdSchema)),
+    mateFlag: Flag.String('mate').pipe(Flag.withSchema(MateIdSchema), Flag.optional),
     mandate: Flag.String('mandate').pipe(Flag.withSchema(Text), Flag.optional),
     standing: Flag.Boolean('standing').pipe(Flag.optional),
     continuity: Flag.String('continuity').pipe(Flag.withSchema(ContinuitySummary), Flag.optional),
@@ -175,45 +179,54 @@ const mateUpdateCmd = Command.make(
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, mateId, mandate, standing, continuity, refs, board, gen, leaseGen, opId }) =>
-    runWriteCommand(
-      {
-        verb: 'mate.update',
-        workspaceId: workspace,
-        workspaceRoot,
-        board,
-        mateId,
-        gen,
-        leaseGen,
-        opId,
-      },
-      (client, resolvedOpId) =>
-        Effect.gen(function* () {
-          const mandateVal = Option.getOrUndefined(mandate)
-          const standingVal = Option.getOrUndefined(standing)
-          const contVal = Option.getOrUndefined(continuity)
-          const res = yield* client.rest.mateUpdate({
-            params: { workspaceId: workspace, mateId },
-            payload: {
-              opId: resolvedOpId,
-              ...(mandateVal !== undefined
-                ? { mandate: mandateVal }
-                : {}),
-              ...(standingVal !== undefined
-                ? { standing: standingVal }
-                : {}),
-              ...(contVal !== undefined
-                ? {
-                    continuity: { summary: contVal, refs },
-                  }
-                : {}),
-            },
-          })
-          yield* Console.log(
-            `updated mate=${res.mate.mateId} standing=${res.mate.standing} rev=${res.revision} op=${resolvedOpId}`,
-          )
-        }),
-    ),
+  ({ workspace, workspaceRoot, mateId, mateFlag, mandate, standing, continuity, refs, board, gen, leaseGen, opId }) =>
+    Effect.gen(function* () {
+      const explicitMate = Option.getOrUndefined(mateFlag)
+      if (explicitMate !== undefined && explicitMate !== mateId) {
+        return yield* Fault.make({
+          code: 'INVALID_STATE',
+          message: `--mate ${explicitMate} does not match positional mate ${mateId}.`,
+        })
+      }
+      return yield* runWriteCommand(
+        {
+          verb: 'mate.update',
+          workspaceId: workspace,
+          workspaceRoot,
+          board,
+          mateId,
+          gen,
+          leaseGen,
+          opId,
+        },
+        (client, resolvedOpId) =>
+          Effect.gen(function* () {
+            const mandateVal = Option.getOrUndefined(mandate)
+            const standingVal = Option.getOrUndefined(standing)
+            const contVal = Option.getOrUndefined(continuity)
+            const res = yield* client.rest.mateUpdate({
+              params: { workspaceId: workspace, mateId },
+              payload: {
+                opId: resolvedOpId,
+                ...(mandateVal !== undefined
+                  ? { mandate: mandateVal }
+                  : {}),
+                ...(standingVal !== undefined
+                  ? { standing: standingVal }
+                  : {}),
+                ...(contVal !== undefined
+                  ? {
+                      continuity: { summary: contVal, refs },
+                    }
+                  : {}),
+              },
+            })
+            yield* Console.log(
+              `updated mate=${res.mate.mateId} standing=${res.mate.standing} rev=${res.revision} op=${resolvedOpId}`,
+            )
+          }),
+      )
+    }),
 )
 
 const mateCmd = Command.make('mate').pipe(
@@ -309,7 +322,14 @@ const trackSummaryCmd = Command.make(
     ),
 )
 
-const trackCmd = Command.make('track').pipe(Command.withSubcommands([trackOpenCmd, trackSummaryCmd, trackRetireCmd]))
+const trackCmd = Command.make('track').pipe(
+  Command.withSubcommands([
+    trackOpenCmd,
+    trackSummaryCmd,
+    trackRetireCheckCmd,
+    trackRetireCmd,
+  ]),
+)
 
 const assignmentDispatchCmd = Command.make(
   'dispatch',
@@ -358,12 +378,31 @@ const assignmentHandoverCmd = Command.make(
     expectedGen: Flag.String('expected-gen').pipe(Flag.withSchema(GenerationFromString)),
     instruction: Flag.String('instruction').pipe(Flag.withSchema(Text)),
     companionPi: Flag.String('companion-pi').pipe(Flag.withSchema(Text), Flag.optional),
+    companionCodex: Flag.String('companion-codex').pipe(Flag.withSchema(Text), Flag.optional),
+    companionAntigravity: Flag.String('companion-antigravity').pipe(Flag.withSchema(Text), Flag.optional),
+    companionAgy: Flag.String('companion-agy').pipe(Flag.withSchema(Text), Flag.optional),
+    cwd: Flag.String('cwd').pipe(Flag.withSchema(Text), Flag.optional),
     preset: Flag.String('preset').pipe(Flag.withSchema(Id), Flag.optional),
     board: boardFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, mateId, expectedGen, instruction, companionPi, preset, board, leaseGen, opId }) =>
+  ({
+    workspace,
+    workspaceRoot,
+    mateId,
+    expectedGen,
+    instruction,
+    companionPi,
+    companionCodex,
+    companionAntigravity,
+    companionAgy,
+    cwd,
+    preset,
+    board,
+    leaseGen,
+    opId,
+  }) =>
     runWriteCommand(
       {
         verb: 'assignment.handover',
@@ -375,16 +414,61 @@ const assignmentHandoverCmd = Command.make(
       },
       (client, resolvedOpId) =>
         Effect.gen(function* () {
-          const companionSession = Option.getOrUndefined(companionPi)
+          const piVal = Option.getOrUndefined(companionPi)
+          const codexVal = Option.getOrUndefined(companionCodex)
+          const agyAppVal = Option.getOrUndefined(companionAntigravity)
+          const agyCliVal = Option.getOrUndefined(companionAgy)
+          const cwdVal = Option.getOrUndefined(cwd)
           const presetVal = Option.getOrUndefined(preset)
-          const target = companionSession !== undefined
-            ? {
-                _tag: 'Companion' as const,
-                binding: { _tag: 'Pi' as const, sessionFile: companionSession },
-              }
-            : presetVal !== undefined
-              ? { _tag: 'Managed' as const, preset: presetVal }
-              : { _tag: 'Managed' as const }
+          const companionCount = Array.filter([piVal, codexVal, agyAppVal, agyCliVal], v => v !== undefined).length
+          if (companionCount > 1 || (companionCount > 0 && presetVal !== undefined)) {
+            return yield* Fault.make({
+              code: 'INVALID_STATE',
+              message: 'Specify at most one handover target (--preset, --companion-pi, --companion-codex, --companion-antigravity, or --companion-agy).',
+            })
+          }
+          let target: AssignmentHandoverPayload['target']
+          if (piVal !== undefined) {
+            target = {
+              _tag: 'Companion',
+              binding: { _tag: 'Pi', sessionFile: piVal },
+            }
+          }
+          else if (codexVal !== undefined) {
+            if (cwdVal === undefined) {
+              return yield* Fault.make({
+                code: 'INVALID_STATE',
+                message: '--cwd is required with --companion-codex.',
+              })
+            }
+            target = {
+              _tag: 'Companion',
+              binding: { _tag: 'CodexApp', threadId: codexVal, cwd: cwdVal },
+            }
+          }
+          else if (agyAppVal !== undefined) {
+            if (cwdVal === undefined) {
+              return yield* Fault.make({
+                code: 'INVALID_STATE',
+                message: '--cwd is required with --companion-antigravity.',
+              })
+            }
+            target = {
+              _tag: 'Companion',
+              binding: { _tag: 'AntigravityApp', conversationId: agyAppVal, workspace: cwdVal },
+            }
+          }
+          else if (agyCliVal !== undefined) {
+            target = {
+              _tag: 'Companion',
+              binding: { _tag: 'AgyCli', herdrTabId: agyCliVal },
+            }
+          }
+          else {
+            target = presetVal !== undefined
+              ? { _tag: 'Managed', preset: presetVal }
+              : { _tag: 'Managed' }
+          }
           const res = yield* client.rest.assignmentHandover({
             params: { workspaceId: workspace, mateId },
             payload: {
@@ -505,6 +589,7 @@ export const anchorCliCommand = Command.make('anchor').pipe(
     deliverCmd,
     wakeCmd,
     noticeCmd,
+    runtimeCmd,
   ]),
 )
 

@@ -76,9 +76,11 @@ export function makePresenceMap(staleAfterMs = DEFAULT_STALE_MS): PresenceMap {
         if (prev === undefined)
           return { status: 'offline' as const }
         const now = yield* Clock.currentTimeMillis
-        const isStale = now - prev.lastSeenAt > staleAfterMs
+        const isStale = prev.connections === 0 && (now - prev.lastSeenAt > staleAfterMs)
         return {
-          status: isStale ? ('stale' as const) : prev.status,
+          status: isStale
+            ? ('stale' as const)
+            : prev.status,
           lastSeenAt: toNat(prev.lastSeenAt),
         }
       }),

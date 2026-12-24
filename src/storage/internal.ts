@@ -19,6 +19,7 @@ export type ReactivityTopic
     | 'delivers'
     | 'wakes'
     | 'notices'
+    | 'presence'
     | 'audit'
 
 export const ALL_REACTIVITY_TOPICS: ReadonlyArray<ReactivityTopic> = [
@@ -33,6 +34,7 @@ export const ALL_REACTIVITY_TOPICS: ReadonlyArray<ReactivityTopic> = [
   'delivers',
   'wakes',
   'notices',
+  'presence',
   'audit',
 ]
 

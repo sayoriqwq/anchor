@@ -362,6 +362,75 @@ describe('step 2 Firstmate single-active lease, ask/followup, coord, vertical wa
           })
           expect(viewAfterFu.followups.length).toBe(0)
 
+          // 6b. ask.reopen bumps version, rejects stale version, and succeeds with bumped version; cross-mate followup trackId rejected
+          const reopenedAsk = yield* fm1.rest.askReopen({
+            params: { workspaceId: wsId, askId: m1AskId },
+            payload: {
+              opId: yield* decodeOpId('op-ask-reopen'),
+              reason: yield* decodeText('Need compression level detail too'),
+            },
+          })
+          expect(reopenedAsk.ask.state._tag).toBe('Open')
+          expect(reopenedAsk.ask.version).toBeGreaterThan(1)
+
+          const staleVersionReply = yield* board.rest
+            .askReply({
+              params: { workspaceId: wsId, askId: m1AskId },
+              payload: {
+                opId: yield* decodeOpId('op-ask-reply-stale-v'),
+                expectedVersion: 1 as typeof reopenedAsk.ask.version,
+                quote: yield* decodeText('Old version attempt'),
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(staleVersionReply)).toBe(true)
+          if (Result.isFailure(staleVersionReply) && staleVersionReply.failure._tag === 'Fault')
+            expect(staleVersionReply.failure.code).toBe('CONFLICT')
+
+          // Cross-mate followup trackId (m2's followup referencing m1's track) must be rejected
+          const crossTrackReply = yield* board.rest
+            .askReply({
+              params: { workspaceId: wsId, askId: m1AskId },
+              payload: {
+                opId: yield* decodeOpId('op-ask-reply-cross-track'),
+                expectedVersion: reopenedAsk.ask.version,
+                quote: yield* decodeText('Use zstd level 3'),
+                followups: [
+                  {
+                    followupId: yield* decodeFollowupId('fu-bad-track'),
+                    owner: { _tag: 'Mate', mateId: m2 },
+                    trackId: t1,
+                    summary: yield* decodeText('Wrong owner for t1'),
+                  },
+                ],
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(crossTrackReply)).toBe(true)
+          if (Result.isFailure(crossTrackReply) && crossTrackReply.failure._tag === 'Fault')
+            expect(crossTrackReply.failure.code).toBe('FORBIDDEN')
+
+          const reAnswered = yield* board.rest.askReply({
+            params: { workspaceId: wsId, askId: m1AskId },
+            payload: {
+              opId: yield* decodeOpId('op-ask-reply-v2'),
+              expectedVersion: reopenedAsk.ask.version,
+              quote: yield* decodeText('Use zstd level 3'),
+            },
+          })
+          expect(reAnswered.ask.state._tag).toBe('Answered')
+
+          // Stale caller on absent Ask must receive STALE_GENERATION (not NOT_FOUND)
+          const staleAbsentAsk = yield* mate1.rest
+            .askCancel({
+              params: { workspaceId: wsId, askId: yield* decodeAskId('ask-does-not-exist') },
+              payload: { opId: yield* decodeOpId('op-stale-absent'), reason: yield* decodeText('stale') },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(staleAbsentAsk)).toBe(true)
+          if (Result.isFailure(staleAbsentAsk) && staleAbsentAsk.failure._tag === 'Fault')
+            expect(staleAbsentAsk.failure.code).toBe('STALE_GENERATION')
+
           // 7. Explicit vertical wake from Firstmate -> Mate1 separates userQuote and Context-Only agentStatement
           const verticalWake = yield* fm1.rest.wakeSend({
             params: { workspaceId: wsId },

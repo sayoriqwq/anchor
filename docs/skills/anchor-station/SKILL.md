@@ -44,7 +44,8 @@ Anchor v2 已彻底移除 `mailbox_pull` / `mailbox_ack`：
    anchor track summary <trackId> '一句话当前进展' -w <ws> --mate <mateId> --gen <N>
    ```
 3. **向 user 提问与协调分流**：
-   - 需要 user 拍板或输入：`anchor ask open <askId> -w <ws> --mate <mateId> --gen <N> [--track <trackId>] -q '聚焦未知的问题'`
+   - 需要 user 拍板或输入：`anchor ask open <askId> -w <ws> --mate <mateId> --gen <N> [--track <trackId>] [-q '聚焦未知的问题'] [--option 'id:label:tradeoff']`
+   - 重开已答复的 Ask：`anchor ask reopen <askId> -w <ws> --mate <mateId> --gen <N> --reason '原因'`
    - 跨 Track 依赖或转交 user 在本会话对另一条 Track 的答复（严禁直接联系其他 Mate）：
      ```sh
      anchor coord open <coordId> -w <ws> --mate <mateId> --gen <N> [--track <trackId>] \
@@ -58,10 +59,13 @@ Anchor v2 已彻底移除 `mailbox_pull` / `mailbox_ack`：
 5. **交卷、补证、验收与返工链**：
    - 提交交卷：`anchor deliver submit <deliverId> -w <ws> --mate <mateId> --gen <N> --track <trackId> --to user|firstmate --body '...' --evidence '...' --assumption '...' [--rework-of <rejectedId>]`
    - 响应补证：`anchor deliver evidence provide <deliverId> -w <ws> --mate <mateId> --gen <N> --note '...' --evidence '...'`
+   - 重开已结案交卷（仅允许无返工后继的 Deliver）：`anchor deliver reopen <deliverId> -w <ws> --lease-gen <N> --reason '...' --quote 'user 原话'`
    - 只有 `user` 能接受成果（`judgedBy: 'user'`）；Firstmate / Mate 代录须附 user 原话并亮出原话回执。
-6. **四步版本化 `track.retire`**：
-   - 先执行 `anchor decision export -w <ws> --track <trackId>` 取得快照 `revision` 并由 Kit 归档；
-   - 再调用 `anchor track retire <trackId> -w <ws> --mate <mateId> --gen <N> --expected-revision <revision>`。
+6. **四步版本化 `track.retire` 与运行态复位**：
+   - 先用 `anchor track retire-check <trackId> -w <ws>` 预检阻塞项；
+   - 执行 `anchor decision export -w <ws> --track <trackId>` 取得快照 `revision` 并由 Kit 归档；
+   - 再调用 `anchor track retire <trackId> -w <ws> --mate <mateId> --gen <N> --expected-revision <revision>`；
+   - 异常卡死时由 Firstmate / Board 执行 `anchor runtime reset -w <ws> --board` 清空租约与普通排班唤醒（保留 `UnknownCheck`）。
 
 ## 4. Context-Only 与红线
 

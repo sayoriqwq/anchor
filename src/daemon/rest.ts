@@ -1,9 +1,10 @@
 import type { ManagedLifecyclePort } from '@/wake/ports'
-import type { Mate, Track, WorkspaceMateView } from '@/wire'
+import type { Mate, Track, WakeJob, WorkspaceMateView } from '@/wire'
 import { pid } from 'node:process'
 import { Array, Context, Effect, Layer, Option, Schema } from 'effect'
 import { Headers, HttpServerRequest } from 'effect/http'
 import { HttpApiBuilder } from 'effect/http-api'
+import { Reactivity } from 'effect/reactivity'
 import {
   authorizeControlWrite,
   authorizeMateUpdate,
@@ -20,6 +21,7 @@ import {
   prepareTrackOpen,
   prepareTrackSummary,
 } from '@/core/transitions'
+import { reactivityKey } from '@/storage/store'
 import {
   AnchorDaemonApi,
   CALLER_HEADER,
@@ -44,6 +46,7 @@ import {
 import {
   handleAskCancel,
   handleAskOpen,
+  handleAskReopen,
   handleAskReply,
   handleCoordCancel,
   handleCoordOpen,
@@ -65,10 +68,13 @@ import {
   handleDeliverCancel,
   handleDeliverEscalate,
   handleDeliverEvidence,
+  handleDeliverReopen,
   handleDeliverSettle,
   handleDeliverSubmit,
   handleMateEnd,
+  handleRuntimeReset,
   handleTrackRetire,
+  handleTrackRetireCheck,
 } from './delivers'
 import { PresetResolverService } from './presets'
 import { WorkspaceRegistry } from './workspaces'
@@ -121,6 +127,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
     const runtimeInfo = yield* DaemonRuntimeInfo
     const lifecycleOpt = yield* ManagedLifecycleService
     const presetResolver = yield* PresetResolverService
+    const reactivity = yield* Reactivity.Reactivity
 
     return handlers.handleAll({
       status: () =>
@@ -165,6 +172,14 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   list.push(track)
                   tracksByMate.set(track.mateId, list)
                 }
+                const wakesByMate = new Map<string, Array<WakeJob>>()
+                for (const wake of allWakes) {
+                  if (wake.target._tag !== 'Mate')
+                    continue
+                  const list = wakesByMate.get(wake.target.mateId) ?? []
+                  list.push(wake)
+                  wakesByMate.set(wake.target.mateId, list)
+                }
 
                 const mateViews: Array<WorkspaceMateView> = []
                 for (const mate of mates) {
@@ -172,7 +187,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
                     continue
                   const mateTracks = tracksByMate.get(mate.mateId) ?? []
                   const { activeTrack, retiredTracks } = partitionMateTracks(mateTracks)
-                  const wakes = yield* ws.store.listWakesByMate(mate.mateId)
+                  const wakes = wakesByMate.get(mate.mateId) ?? []
                   const assignment = assignmentByMate.get(mate.mateId)
                   const presence = yield* ws.presence.get(mateStationKey(mate.mateId))
                   mateViews.push({
@@ -517,6 +532,17 @@ export const RestHandlersLive = HttpApiBuilder.group(
           }),
         ),
 
+      trackRetireCheck: ({ params }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleTrackRetireCheck({
+              ws,
+              trackId: params.trackId,
+            })
+          }),
+        ),
+
       trackRetire: ({ params, payload }) =>
         Effect.scoped(
           Effect.gen(function* () {
@@ -747,6 +773,20 @@ export const RestHandlersLive = HttpApiBuilder.group(
           }),
         ),
 
+      askReopen: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAskReopen({
+              ws,
+              askId: params.askId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
       followupUpdate: ({ params, payload }) =>
         Effect.scoped(
           Effect.gen(function* () {
@@ -912,6 +952,33 @@ export const RestHandlersLive = HttpApiBuilder.group(
           }),
         ),
 
+      deliverReopen: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDeliverReopen({
+              ws,
+              deliverId: params.deliverId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      runtimeReset: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleRuntimeReset({
+              ws,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
       auditList: ({ params, query }) =>
         Effect.scoped(
           Effect.gen(function* () {
@@ -989,6 +1056,9 @@ export const RestHandlersLive = HttpApiBuilder.group(
               const activeLease = yield* ws.store.getActiveLease()
               yield* authorizeControlWrite(caller, activeLease)
               const presence = yield* ws.presence.report(firstmateStationKey(), payload.status)
+              yield* reactivity.invalidate([
+                reactivityKey(params.workspaceId, 'presence'),
+              ])
               return {
                 station: { _tag: 'Firstmate' as const },
                 presence,
@@ -997,6 +1067,9 @@ export const RestHandlersLive = HttpApiBuilder.group(
             const currentAssignment = yield* ws.store.getAssignment(caller.value.mateId)
             yield* authorizeMateUpdate(caller, caller.value.mateId, false, currentAssignment, Option.none())
             const presence = yield* ws.presence.report(mateStationKey(caller.value.mateId), payload.status)
+            yield* reactivity.invalidate([
+              reactivityKey(params.workspaceId, 'presence'),
+            ])
             return {
               station: { _tag: 'Mate' as const, mateId: caller.value.mateId },
               presence,

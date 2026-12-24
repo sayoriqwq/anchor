@@ -4,6 +4,7 @@ import type {
   Assignment,
   AssignmentState,
   Decision,
+  HostBinding,
   Mate,
   MateId,
   Notice,
@@ -340,6 +341,38 @@ export function makeGovernanceAccess(base: StorageBase) {
     return Option.map(row, rowToAssignment)
   })
 
+  const findActiveAssignmentConflict = Effect.fn('storage/governance/findActiveAssignmentConflict')(function* (
+    binding: HostBinding,
+  ) {
+    const direct = yield* findActiveAssignmentBySession(hostSessionKey(binding))
+    if (Option.isSome(direct) || binding._tag !== 'AgyCli')
+      return direct
+    const rows = yield* sql`
+      SELECT a.*
+      FROM assignments a
+      JOIN mates m ON m.mate_id = a.mate_id
+      WHERE m.status = 'active'
+    `.pipe(Effect.mapError(mapStorageError('Failed to scan active assignments for AgyCli tab conflict')))
+    const decoded = yield* decodeAssignments(rows)
+    for (const row of decoded) {
+      const assign = rowToAssignment(row)
+      const activeBinding = assign.state._tag === 'Managed'
+        ? assign.state.handle.binding
+        : assign.state._tag === 'Companion'
+          ? assign.state.binding
+          : undefined
+      if (activeBinding === undefined || activeBinding._tag !== 'AgyCli')
+        continue
+      if (
+        activeBinding.herdrTabId === binding.herdrTabId
+        || (binding.conversationId !== undefined && activeBinding.conversationId === binding.conversationId)
+      ) {
+        return Option.some(assign)
+      }
+    }
+    return Option.none<Assignment>()
+  })
+
   const upsertAssignment = Effect.fn('storage/governance/upsertAssignment')(function* (assignment: Assignment) {
     const stateJson = yield* encodeAssignmentState(assignment.state).pipe(
       Effect.mapError(mapStorageError('Failed to encode assignment state')),
@@ -493,6 +526,7 @@ export function makeGovernanceAccess(base: StorageBase) {
     getAssignment,
     listAssignments,
     findActiveAssignmentBySession,
+    findActiveAssignmentConflict,
     upsertAssignment,
     getDecision,
     listDecisions,

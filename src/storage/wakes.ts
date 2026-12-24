@@ -262,22 +262,30 @@ export function makeWakesAccess(
             return Option.none<WakeJob>()
         }
 
-        const rows = yield* sql`
-          SELECT *
-          FROM wakes
-          WHERE station_key = ${key}
-            AND status_tag = 'Queued'
-          ORDER BY created_at ASC, wake_id ASC
-          LIMIT 1
-        `.pipe(Effect.mapError(mapStorageError('Failed to find queued wake')))
+        const rows = options?.expectedGeneration !== undefined
+          ? yield* sql`
+              SELECT *
+              FROM wakes
+              WHERE station_key = ${key}
+                AND status_tag = 'Queued'
+                AND target_generation = ${options.expectedGeneration}
+              ORDER BY created_at ASC, wake_id ASC
+              LIMIT 1
+            `.pipe(Effect.mapError(mapStorageError('Failed to find queued wake')))
+          : yield* sql`
+              SELECT *
+              FROM wakes
+              WHERE station_key = ${key}
+                AND status_tag = 'Queued'
+              ORDER BY created_at ASC, wake_id ASC
+              LIMIT 1
+            `.pipe(Effect.mapError(mapStorageError('Failed to find queued wake')))
         const candidate = yield* decodeWakeOpt(rows)
         if (Option.isNone(candidate))
           return Option.none<WakeJob>()
 
         const row = candidate.value
         const checked = yield* decodeConsistentWakeRow(row)
-        if (options?.expectedGeneration !== undefined && row.target_generation !== options.expectedGeneration)
-          return Option.none<WakeJob>()
 
         const claimedAt = yield* nowMillis
         const sendingStatus: WakeStatus = { _tag: 'Sending', claimedAt }
@@ -376,6 +384,20 @@ export function makeWakesAccess(
     return deleted.length > 0
   })
 
+  const deleteSendingWake = Effect.fn('storage/wakes/deleteSendingWake')(function* (
+    wakeId: WakeId,
+    expectedGeneration: Generation,
+  ) {
+    const deleted = yield* sql`
+      DELETE FROM wakes
+      WHERE wake_id = ${wakeId}
+        AND status_tag = 'Sending'
+        AND target_generation = ${expectedGeneration}
+      RETURNING wake_id
+    `.pipe(Effect.mapError(mapStorageError('Failed to conditionally delete Sending wake')))
+    return deleted.length > 0
+  })
+
   const deleteWakesByMateAndGen = Effect.fn('storage/wakes/deleteWakesByMateAndGen')(function* (
     mateId: MateId,
     generation: Generation,
@@ -421,13 +443,15 @@ export function makeWakesAccess(
     deliverId: DeliverId,
   ) {
     const rows = yield* sql`
-      SELECT * FROM wakes WHERE station_key = 'firstmate' AND status_tag = 'Queued'
-    `.pipe(Effect.mapError(mapStorageError('Failed to scan Firstmate wakes by deliver cause')))
+      SELECT * FROM wakes WHERE status_tag = 'Queued'
+    `.pipe(Effect.mapError(mapStorageError('Failed to scan queued wakes by deliver cause')))
     const decoded = yield* decodeWakes(rows)
     let removed = 0
     for (const row of decoded) {
       if (
-        (row.cause_json._tag === 'DeliverSubmit' || row.cause_json._tag === 'DeliverEvidence')
+        (row.cause_json._tag === 'DeliverSubmit'
+          || row.cause_json._tag === 'DeliverEvidence'
+          || row.cause_json._tag === 'DeliverSettle')
         && row.cause_json.deliverId === deliverId
       ) {
         const ok = yield* deleteWake(row.wake_id)
@@ -438,11 +462,35 @@ export function makeWakesAccess(
     return removed
   })
 
-  const deleteWakesByTrack = Effect.fn('storage/wakes/deleteWakesByTrack')(function* (trackId: TrackId) {
+  const deleteObsoleteTrackWakes = Effect.fn('storage/wakes/deleteObsoleteTrackWakes')(function* (trackId: TrackId) {
+    const rows = yield* sql`
+      SELECT * FROM wakes WHERE track_id = ${trackId} AND status_tag = 'Queued'
+    `.pipe(Effect.mapError(mapStorageError('Failed to scan retired track wakes')))
+    const decoded = yield* decodeWakes(rows)
+    let removed = 0
+    for (const row of decoded) {
+      if (row.cause_json._tag === 'Boot' || row.cause_json._tag === 'ExplicitWake')
+        continue
+      const ok = yield* deleteWake(row.wake_id)
+      if (ok)
+        removed += 1
+    }
+    return removed
+  })
+
+  const deleteNormalQueuedWakes = Effect.fn('storage/wakes/deleteNormalQueuedWakes')(function* () {
     const deleted = yield* sql`
-      DELETE FROM wakes WHERE track_id = ${trackId} RETURNING wake_id
-    `.pipe(Effect.mapError(mapStorageError('Failed to clear retired track wakes')))
-    return deleted.length
+      DELETE FROM wakes WHERE status_tag = 'Queued' RETURNING wake_id
+    `.pipe(Effect.mapError(mapStorageError('Failed to clear queued wakes on runtime reset')))
+    const unknownRows = yield* sql`
+      SELECT * FROM wakes WHERE status_tag = 'UnknownCheck' ORDER BY created_at ASC, wake_id ASC
+    `.pipe(Effect.mapError(mapStorageError('Failed to list preserved UnknownCheck wakes')))
+    const decoded = yield* decodeWakes(unknownRows)
+    const checked = yield* Effect.forEach(decoded, decodeConsistentWakeRow)
+    return {
+      clearedQueuedCount: deleted.length,
+      preservedUnknownChecks: Array.map(checked, c => c.wake),
+    } as const
   })
 
   const deleteWakesByMate = Effect.fn('storage/wakes/deleteWakesByMate')(function* (mateId: MateId) {
@@ -464,11 +512,13 @@ export function makeWakesAccess(
     markSendingWakeIdsUnknown,
     recoverSendingWakes,
     deleteWake,
+    deleteSendingWake,
     deleteWakesByMateAndGen,
     deleteFirstmateWakesByGen,
     deleteQueuedWakesByCauseCoord,
     deleteQueuedWakesByCauseDeliver,
-    deleteWakesByTrack,
+    deleteObsoleteTrackWakes,
+    deleteNormalQueuedWakes,
     deleteWakesByMate,
   } as const
 }

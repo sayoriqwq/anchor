@@ -42,9 +42,14 @@ const runSubprocess = Effect.fn('hosts/pi/bg-command/runSubprocess')(function* (
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const handle = yield* spawner.spawn(ChildProcess.make(command, [...args], { cwd }))
-      const stdout = yield* handle.stdout.pipe(Stream.decodeText(), Stream.mkString)
-      const stderr = yield* handle.stderr.pipe(Stream.decodeText(), Stream.mkString)
-      const exitCode = yield* handle.exitCode
+      const [stdout, stderr, exitCode] = yield* Effect.all(
+        [
+          handle.stdout.pipe(Stream.decodeText(), Stream.mkString),
+          handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
+          handle.exitCode,
+        ],
+        { concurrency: 'unbounded' },
+      )
       return {
         exitCode: Number(exitCode),
         stdout,
@@ -144,16 +149,41 @@ export const runWithAutoBackground = Effect.fn('hosts/pi/bg-command/runWithAutoB
       const preview = String.trim(res.stdout || res.stderr)
       let routedVia: 'followUp' | 'notice'
       if (options.isSessionActive()) {
-        routedVia = 'followUp'
-        options.host.sendMessage(
-          {
-            customType: 'anchor-bg-command',
-            content: `Background command "${options.command}" finished (job=${jobId}, exit=${res.exitCode}):\n${preview || '(no output)'}`,
-            display: true,
-            details: { jobId, exitCode: res.exitCode },
+        const delivered = yield* Effect.try({
+          try: () => {
+            options.host.sendMessage(
+              {
+                customType: 'anchor-bg-command',
+                content: `Background command "${options.command}" finished (job=${jobId}, exit=${res.exitCode}):\n${preview || '(no output)'}`,
+                display: true,
+                details: { jobId, exitCode: res.exitCode },
+              },
+              { triggerTurn: true, deliverAs: 'followUp' },
+            )
           },
-          { triggerTurn: true, deliverAs: 'followUp' },
+          catch: err => Fault.make({
+            code: 'INTERNAL',
+            message: globalThis.String(err),
+          }),
+        }).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
         )
+        if (delivered) {
+          routedVia = 'followUp'
+        }
+        else {
+          routedVia = 'notice'
+          yield* emitFallbackNotice({
+            socketPath: options.socketPath,
+            workspaceId: options.workspaceId,
+            trackId: options.trackId,
+            jobId,
+            command: options.command,
+            exitCode: res.exitCode,
+            outputPreview: preview,
+          }).pipe(Effect.orElseSucceed(() => undefined))
+        }
       }
       else {
         routedVia = 'notice'

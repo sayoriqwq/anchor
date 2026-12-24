@@ -482,6 +482,8 @@ export const buildHandoverTransition = Effect.fn('core/transitions/buildHandover
     openAsks: input.openAsks,
     unresolvedFollowups: input.unresolvedFollowups,
     openCoords: input.openCoords,
+    openDelivers: input.openDelivers,
+    reworkObligations: input.reworkObligations,
     askQuestionById: input.askQuestionById,
     handoverNotes,
   })

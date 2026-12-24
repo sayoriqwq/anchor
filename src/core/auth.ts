@@ -58,6 +58,41 @@ function requireActiveMateGeneration(
   return Effect.void
 }
 
+export function authorizeNonNoticeCaller(
+  caller: Option.Option<Caller>,
+  callerAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+  verb: string,
+): Effect.Effect<Exclude<Caller, { readonly _tag: 'NoticeOnly' }>, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: `${verb} requires explicit caller identity.`,
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.succeed(caller.value)
+    case 'Firstmate': {
+      const fm = caller.value
+      return Effect.as(requireActiveFirstmateLease(fm.leaseGen, activeLeaseGen), fm)
+    }
+    case 'Mate': {
+      const mate = caller.value
+      return Effect.as(requireActiveMateGeneration(mate.mateId, mate.generation, callerAssignment), mate)
+    }
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: `NoticeOnly caller cannot invoke ${verb}.`,
+        }),
+      )
+  }
+}
+
 export function authorizeNoticeEmit(caller: Option.Option<Caller>): Effect.Effect<void, Fault> {
   if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
     return Effect.void

@@ -23,7 +23,26 @@ export class PresetResolverService extends Context.Service<PresetResolverService
   'anchor/daemon/presets/PresetResolverService',
 ) {}
 
-function makePresetResolverFromMap(presets: PresetMap): PresetResolver {
+export const loadPresetMap = Effect.fn('daemon/presets/loadPresetMap')(function* (configDir?: string | undefined) {
+  if (configDir === undefined)
+    return {} as PresetMap
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const filePath = path.join(configDir, 'presets.json')
+  const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false))
+  if (!exists)
+    return {} as PresetMap
+  const raw = yield* fs.readFileString(filePath).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: `Failed to read ${filePath}: ${err.message}` })),
+  )
+  const parsed = yield* decodePresetConfigFile(raw).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: `Invalid ${filePath}: ${err.message}` })),
+  )
+  return parsed.presets as PresetMap
+})
+
+export function makePresetResolverFromMap(presets: PresetMap): PresetResolver {
+  const hasConfiguredPresets = Record.keys(presets).length > 0
   return PresetResolverService.of({
     getPreset: preset => Effect.succeed(Record.get(presets, preset)),
     resolveForBinding: (binding, preset) => {
@@ -35,6 +54,14 @@ function makePresetResolverFromMap(presets: PresetMap): PresetResolver {
             preset,
             host: binding._tag,
           })
+        }
+        if (hasConfiguredPresets) {
+          return Effect.fail(
+            Fault.make({
+              code: 'INVALID_STATE',
+              message: `Unknown preset "${preset}" (not defined in presets.json).`,
+            }),
+          )
         }
         return Effect.succeed({
           preset,
@@ -57,22 +84,6 @@ export function layerPresetResolver(options: {
 
   return Layer.effect(
     PresetResolverService,
-    Effect.gen(function* () {
-      if (options.configDir === undefined)
-        return makePresetResolverFromMap({})
-      const fs = yield* FileSystem.FileSystem
-      const path = yield* Path.Path
-      const filePath = path.join(options.configDir, 'presets.json')
-      const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false))
-      if (!exists)
-        return makePresetResolverFromMap({})
-      const raw = yield* fs.readFileString(filePath).pipe(
-        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: `Failed to read ${filePath}: ${err.message}` })),
-      )
-      const parsed = yield* decodePresetConfigFile(raw).pipe(
-        Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: `Invalid ${filePath}: ${err.message}` })),
-      )
-      return makePresetResolverFromMap(parsed.presets)
-    }),
+    Effect.map(loadPresetMap(options.configDir), makePresetResolverFromMap),
   )
 }

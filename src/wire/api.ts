@@ -16,6 +16,8 @@ import {
   AskId,
   AskOpenPayload,
   AskOpenResponse,
+  AskReopenPayload,
+  AskReopenResponse,
   AskReplyPayload,
   AskReplyResponse,
   AssignmentAttachPayload,
@@ -49,6 +51,8 @@ import {
   DeliverEvidencePayload,
   DeliverEvidenceResponse,
   DeliverId,
+  DeliverReopenPayload,
+  DeliverReopenResponse,
   DeliverSettlePayload,
   DeliverSettleResponse,
   DeliverSubmitPayload,
@@ -79,11 +83,14 @@ import {
   NoticeEmitResponse,
   PresenceReportPayload,
   PresenceReportResponse,
+  RuntimeResetPayload,
+  RuntimeResetResponse,
   STRICT_PARSE_OPTIONS,
   Text,
   TrackId,
   TrackOpenPayload,
   TrackOpenResponse,
+  TrackRetireCheckResponse,
   TrackRetirePayload,
   TrackRetireResponse,
   TrackSummaryPayload,
@@ -181,6 +188,14 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: TrackSummaryPayload,
       success: TrackSummaryResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.get('trackRetireCheck', '/v1/workspaces/:workspaceId/tracks/:trackId/retire-check', {
+      params: {
+        workspaceId: WorkspaceId,
+        trackId: TrackId,
+      },
+      success: TrackRetireCheckResponse,
       error: Fault,
     }),
     HttpApiEndpoint.post('trackRetire', '/v1/workspaces/:workspaceId/tracks/:trackId/retire', {
@@ -295,6 +310,15 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       success: AskCancelResponse,
       error: Fault,
     }),
+    HttpApiEndpoint.post('askReopen', '/v1/workspaces/:workspaceId/asks/:askId/reopen', {
+      params: {
+        workspaceId: WorkspaceId,
+        askId: AskId,
+      },
+      payload: AskReopenPayload,
+      success: AskReopenResponse,
+      error: Fault,
+    }),
     HttpApiEndpoint.patch('followupUpdate', '/v1/workspaces/:workspaceId/followups/:followupId', {
       params: {
         workspaceId: WorkspaceId,
@@ -403,6 +427,23 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: DeliverCancelPayload,
       success: DeliverCancelResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('deliverReopen', '/v1/workspaces/:workspaceId/delivers/:deliverId/reopen', {
+      params: {
+        workspaceId: WorkspaceId,
+        deliverId: DeliverId,
+      },
+      payload: DeliverReopenPayload,
+      success: DeliverReopenResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('runtimeReset', '/v1/workspaces/:workspaceId/runtime/reset', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      payload: RuntimeResetPayload,
+      success: RuntimeResetResponse,
       error: Fault,
     }),
     HttpApiEndpoint.get('auditList', '/v1/workspaces/:workspaceId/audit', {

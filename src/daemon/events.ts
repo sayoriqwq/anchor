@@ -1,17 +1,60 @@
 import type { WorkspaceRuntime } from './workspaces'
 import type { EventSubscriptionMode } from '@/core/auth'
-import type { AnchorSseEvent, WakeId, WakeJob, WorkspaceId } from '@/wire'
-import { Array, Effect, Option, Schema, Stream } from 'effect'
+import type { NudgeCandidate } from '@/wake/nudge'
+import type { AnchorSseEvent, InboxItem, Nat, WakeId, WakeJob, WorkspaceId } from '@/wire'
+import { Array, Effect, Option, Queue, Schema, Stream } from 'effect'
 import { HttpApiBuilder } from 'effect/http-api'
 import { Reactivity } from 'effect/reactivity'
 import { authorizeEventSubscription } from '@/core/auth'
 import { firstmateStationKey, mateStationKey } from '@/core/keys'
+import { deriveInbox } from '@/core/projections'
 import { ALL_REACTIVITY_TOPICS, reactivityKey } from '@/storage/store'
 import { claimNextWakeSerialized, withStationLock } from '@/wake/dispatcher'
-import { AnchorDaemonApi, CurrentCaller, Fault, Text as TextSchema } from '@/wire'
+import { coalesceNudgeStream } from '@/wake/nudge'
+import { AnchorDaemonApi, CurrentCaller, Fault, Nat as NatSchema, Text as TextSchema } from '@/wire'
 import { WorkspaceRegistry } from './workspaces'
 
 const decodeText = Schema.decodeEffect(TextSchema)
+const decodeNatOption = Schema.decodeUnknownOption(NatSchema)
+
+function toNat(value: number): Nat {
+  const opt = decodeNatOption(Math.max(0, Math.floor(value)))
+  return Option.isSome(opt)
+    ? opt.value
+    : (0 as Nat)
+}
+
+function inboxItemToNudgeCandidate(item: InboxItem): NudgeCandidate {
+  switch (item._tag) {
+    case 'AskWaitingUser':
+      return { id: `ask:${item.askId}`, urgent: false, summary: `Ask ${item.askId}: ${item.question}` }
+    case 'DeliverWaitingUser':
+      return { id: `deliver:${item.deliverId}`, urgent: false, summary: `Deliver ${item.deliverId} ready for acceptance` }
+    case 'WakeNeedsRelay':
+      return { id: `relay:${item.wakeId}`, urgent: true, summary: `NeedsRelay ${item.wakeId}: ${item.reason}` }
+    case 'WakeUnknownCheck':
+      return { id: `unknown:${item.wakeId}`, urgent: true, summary: `UnknownCheck ${item.wakeId}: ${item.reason}` }
+    case 'NoticeUnacked':
+      return { id: `notice:${item.noticeId}`, urgent: true, summary: `Notice [${item.kind}]: ${item.summary}` }
+  }
+}
+
+const loadInboxCandidates = Effect.fn('daemon/events/loadInboxCandidates')(function* (ws: WorkspaceRuntime) {
+  return yield* ws.store.withReadSnapshot(
+    Effect.gen(function* () {
+      const asks = yield* ws.store.listAsks()
+      const delivers = yield* ws.store.listDelivers()
+      const allWakes = yield* ws.store.listAllWakes()
+      const notices = yield* ws.store.listNotices()
+      return Array.map(deriveInbox({
+        asks,
+        delivers,
+        wakes: allWakes,
+        notices,
+      }), inboxItemToNudgeCandidate)
+    }),
+  )
+})
 
 const drainStationWakes = Effect.fn('daemon/events/drainStationWakes')(function* (
   ws: WorkspaceRuntime,
@@ -92,8 +135,14 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                   ? mode.generation
                   : mode.leaseGen
                 yield* ws.presence.markConnected(key)
+                yield* reactivity.invalidate([
+                  reactivityKey(workspaceId, 'presence'),
+                ])
                 yield* Effect.addFinalizer(() =>
                   ws.presence.markDisconnected(key).pipe(
+                    Effect.andThen(reactivity.invalidate([
+                      reactivityKey(workspaceId, 'presence'),
+                    ])),
                     Effect.andThen(
                       withStationLock(
                         ws.stationLocks,
@@ -116,6 +165,30 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                 reactivityKey(workspaceId, topic))
               let isFirst = true
 
+              let nudgeQueue: Queue.Queue<NudgeCandidate> | undefined
+              let nudgeStream: Stream.Stream<AnchorSseEvent> | undefined
+              if (mode._tag === 'FirstmateWake' && ws.nudgePreference !== 'off') {
+                const baselineCandidates = yield* loadInboxCandidates(ws)
+                const baselineIds = new Set(Array.map(baselineCandidates, c => c.id))
+                nudgeQueue = yield* Queue.unbounded<NudgeCandidate>()
+                const q = nudgeQueue
+                yield* Effect.addFinalizer(() => Queue.shutdown(q).pipe(Effect.as(undefined)))
+                nudgeStream = coalesceNudgeStream(Stream.fromQueue(q), {
+                  preference: ws.nudgePreference,
+                  baselineIds,
+                  window: '500 millis',
+                }).pipe(
+                  Stream.map((batch): AnchorSseEvent => ({
+                    _tag: 'NudgeBatch',
+                    workspaceId,
+                    ids: [...batch.ids],
+                    urgent: batch.urgent,
+                    count: toNat(batch.count),
+                    headline: batch.headline,
+                  })),
+                )
+              }
+
               const eventsStream = Reactivity.stream(
                 Effect.gen(function* () {
                   if (mode._tag !== 'Observer') {
@@ -124,6 +197,22 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                       : Option.none()
                     const preLease = yield* ws.store.getActiveLease()
                     yield* authorizeEventSubscription(caller, query, preAssignment, preLease)
+
+                    if (claimedByThisStream.size > 0) {
+                      const liveWakes = mode._tag === 'MateWake'
+                        ? yield* ws.store.listWakesByMate(mode.mateId)
+                        : yield* ws.store.listFirstmateWakes()
+                      const liveSendingIds = new Set(
+                        Array.map(
+                          Array.filter(liveWakes, w => w.status._tag === 'Sending'),
+                          w => w.wakeId,
+                        ),
+                      )
+                      for (const id of [...claimedByThisStream]) {
+                        if (!liveSendingIds.has(id))
+                          claimedByThisStream.delete(id)
+                      }
+                    }
                   }
 
                   const revision = yield* ws.store.getRevision()
@@ -139,6 +228,11 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                       keys: Array.map(ALL_REACTIVITY_TOPICS, t => t),
                       revision,
                     })
+                    if (nudgeQueue !== undefined) {
+                      const candidates = yield* loadInboxCandidates(ws)
+                      for (const candidate of candidates)
+                        yield* Queue.offer(nudgeQueue, candidate)
+                    }
                   }
                   if (mode._tag !== 'Observer') {
                     const claimed = yield* drainStationWakes(ws, mode, claimedByThisStream)
@@ -160,7 +254,9 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                 Stream.flatMap(Stream.fromIterable),
               )
 
-              return eventsStream
+              return nudgeStream !== undefined
+                ? Stream.merge(eventsStream, nudgeStream)
+                : eventsStream
             }),
           )
 

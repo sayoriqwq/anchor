@@ -8,6 +8,7 @@ import {
   Exit,
   FileSystem,
   Layer,
+  Option,
   Path,
   Result,
   Schema,
@@ -102,6 +103,7 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
 
           const lifecycle = createLifecyclePortWithCleanupToggle([
             path.join(sandbox, 's4-m1.jsonl'),
+            path.join(sandbox, 's4-m1-g2.jsonl'),
           ])
 
           const daemonScope = yield* Scope.make()
@@ -215,6 +217,45 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
           expect(Array.some(viewEscalated.inbox, i => i._tag === 'DeliverWaitingUser' && i.deliverId === d1Id)).toBe(true)
 
           // Firstmate CANNOT reject escalated user deliver with judgedBy='firstmate'
+          // Also verify user-bound evidence request + mate-turn reject guard:
+          const userEvReq = yield* board.rest.deliverEvidence({
+            params: { workspaceId: wsId, deliverId: d1Id },
+            payload: {
+              _tag: 'Request',
+              opId: yield* decodeOpId('op-board-ev-req'),
+              request: yield* decodeText('Confirm UTF-8 BOM handling'),
+            },
+          })
+          if (userEvReq.deliver.state._tag === 'Open')
+            expect(userEvReq.deliver.state.currentTurn).toBe('mate')
+
+          // Even while currentTurn === 'mate', Firstmate MUST NOT reject a user-bound deliver with judgedBy='firstmate'
+          const fmIllegalRejectDuringMateTurn = yield* fm.rest
+            .deliverSettle({
+              params: { workspaceId: wsId, deliverId: d1Id },
+              payload: {
+                opId: yield* decodeOpId('op-fm-illegal-rej-mate-turn'),
+                verdict: { _tag: 'Reject', judgedBy: 'firstmate', reason: yield* decodeText('Bypass attempt') },
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(fmIllegalRejectDuringMateTurn)).toBe(true)
+          if (Result.isFailure(fmIllegalRejectDuringMateTurn) && fmIllegalRejectDuringMateTurn.failure._tag === 'Fault')
+            expect(fmIllegalRejectDuringMateTurn.failure.code).toBe('FORBIDDEN')
+
+          // Mate responds to user's evidence request -> returns directly to 'user'
+          const mateEvRespToUser = yield* mate1.rest.deliverEvidence({
+            params: { workspaceId: wsId, deliverId: d1Id },
+            payload: {
+              _tag: 'Provide',
+              opId: yield* decodeOpId('op-ev-prov-user'),
+              note: yield* decodeText('Checked BOM behavior'),
+              evidence: [yield* decodeText('bom-check.txt')],
+            },
+          })
+          if (mateEvRespToUser.deliver.state._tag === 'Open')
+            expect(mateEvRespToUser.deliver.state.currentTurn).toBe('user')
+
           const fmIllegalReject = yield* fm.rest
             .deliverSettle({
               params: { workspaceId: wsId, deliverId: d1Id },
@@ -323,7 +364,7 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
           })
           expect(Array.map(viewAfterWithdraw.reworkObligations, r => r.deliverId)).toEqual([d1Id])
 
-          // 5. Submit d3(reworkOf: d1) and Board accepts WITH atomic promoted assumption Decision!
+          // 5. Submit d3(reworkOf: d1), verify handover preserves openDelivers in ContextPack & stale-gen replay gets STALE_GENERATION, then Board accepts WITH atomic promoted assumption Decision!
           const d3Id = yield* decodeDeliverId('del-3')
           yield* mate1.rest.deliverSubmit({
             params: { workspaceId: wsId },
@@ -337,6 +378,51 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
               assumptions: [yield* decodeText('UTF-8 input only')],
               reworkOf: d1Id,
             },
+          })
+
+          // track.retireCheck reports blockers while d3 is still open
+          const retireBlockedCheck = yield* board.rest.trackRetireCheck({
+            params: { workspaceId: wsId, trackId: t1 },
+          })
+          expect(retireBlockedCheck.canRetire).toBe(false)
+          expect(retireBlockedCheck.blockers.length).toBeGreaterThan(0)
+
+          // Handover preserves openDelivers in new generation's ContextPack!
+          const handoverRes = yield* fm.rest.assignmentHandover({
+            params: { workspaceId: wsId, mateId: m1 },
+            payload: {
+              opId: yield* decodeOpId('op-s4-handover'),
+              expectedGeneration: disp.assignment.generation,
+              instruction: yield* decodeText('Follow through on d3 acceptance'),
+              target: { _tag: 'Managed' },
+            },
+          })
+          expect(handoverRes.contextPack.openDelivers.length).toBe(1)
+          expect(handoverRes.contextPack.openDelivers[0]?.deliverId).toBe(d3Id)
+
+          // Stale-gen replay of deliver.submit with SAME opId MUST return STALE_GENERATION (auth before cache!)
+          const staleReplayDeliver = yield* mate1.rest
+            .deliverSubmit({
+              params: { workspaceId: wsId },
+              payload: {
+                opId: yield* decodeOpId('op-del-3'),
+                deliverId: d3Id,
+                trackId: t1,
+                to: 'user',
+                body: yield* decodeText('Added BOM + empty file handling'),
+                evidence: [yield* decodeText('all parser tests green')],
+                assumptions: [yield* decodeText('UTF-8 input only')],
+                reworkOf: d1Id,
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(staleReplayDeliver)).toBe(true)
+          if (Result.isFailure(staleReplayDeliver) && staleReplayDeliver.failure._tag === 'Fault')
+            expect(staleReplayDeliver.failure.code).toBe('STALE_GENERATION')
+
+          const mate1Gen2 = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Mate', mateId: m1, generation: handoverRes.assignment.generation },
           })
 
           const accepted3 = yield* board.rest.deliverSettle({
@@ -361,8 +447,48 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
           expect(accepted3.deliver.state._tag).toBe('Accepted')
           expect(accepted3.decisions.length).toBe(1)
 
+          // deliver.reopen rejects ancestor d1 (already has rework successor d3) with CONFLICT, succeeds on leaf d3, then re-accept d3
+          const reopenAncestor = yield* board.rest
+            .deliverReopen({
+              params: { workspaceId: wsId, deliverId: d1Id },
+              payload: { opId: yield* decodeOpId('op-reopen-d1'), reason: yield* decodeText('Try reopen ancestor') },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(reopenAncestor)).toBe(true)
+          if (Result.isFailure(reopenAncestor) && reopenAncestor.failure._tag === 'Fault')
+            expect(reopenAncestor.failure.code).toBe('CONFLICT')
+
+          const reopenedD3 = yield* board.rest.deliverReopen({
+            params: { workspaceId: wsId, deliverId: d3Id },
+            payload: { opId: yield* decodeOpId('op-reopen-d3'), reason: yield* decodeText('Double-check edge case') },
+          })
+          expect(reopenedD3.deliver.state._tag).toBe('Open')
+          yield* board.rest.deliverSettle({
+            params: { workspaceId: wsId, deliverId: d3Id },
+            payload: {
+              opId: yield* decodeOpId('op-reaccept-3'),
+              verdict: { _tag: 'Accept', judgedBy: 'user', note: yield* decodeText('Confirmed') },
+            },
+          })
+
+          const retireReadyCheck = yield* board.rest.trackRetireCheck({
+            params: { workspaceId: wsId, trackId: t1 },
+          })
+          expect(retireReadyCheck.canRetire).toBe(true)
+          expect(retireReadyCheck.blockers.length).toBe(0)
+
+          // Send an explicit non-track wake before retire -> track.retire MUST preserve Boot/ExplicitWake!
+          yield* fm.rest.wakeSend({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-explicit-before-retire'),
+              target: { _tag: 'Mate', mateId: m1 },
+              agentStatement: yield* decodeText('Stay ready for track two'),
+            },
+          })
+
           // 6. Four-step versioned track.retire: stale expectedRevision -> CONFLICT; fresh decision.export revision -> retired!
-          const staleRetire = yield* mate1.rest
+          const staleRetire = yield* mate1Gen2.rest
             .trackRetire({
               params: { workspaceId: wsId, trackId: t1 },
               payload: {
@@ -379,7 +505,7 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
             params: { workspaceId: wsId },
             query: { trackId: t1 },
           })
-          const retired = yield* mate1.rest.trackRetire({
+          const retired = yield* mate1Gen2.rest.trackRetire({
             params: { workspaceId: wsId, trackId: t1 },
             payload: {
               opId: yield* decodeOpId('op-retire-ok'),
@@ -387,6 +513,16 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
             },
           })
           expect(retired.track.status).toBe('retired')
+          const viewAfterT1Retire = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const m1ViewAfterRetire = Array.findFirst(viewAfterT1Retire.mates, m => m.mate.mateId === m1)
+          expect(Option.isSome(m1ViewAfterRetire)).toBe(true)
+          if (Option.isSome(m1ViewAfterRetire)) {
+            expect(
+              Array.some(m1ViewAfterRetire.value.wakes, w => w.cause._tag === 'ExplicitWake'),
+            ).toBe(true)
+          }
 
           // 7. Standing Mate STILL active & assigned -> opens Track 2 sequentially!
           const t2 = yield* decodeTrackId('track-two')
@@ -414,7 +550,7 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
 
           // Test waive_rework path on Track 2: submit -> reject -> waive_rework -> retire Track 2!
           const d4Id = yield* decodeDeliverId('del-t2-1')
-          yield* mate1.rest.deliverSubmit({
+          yield* mate1Gen2.rest.deliverSubmit({
             params: { workspaceId: wsId },
             payload: {
               opId: yield* decodeOpId('op-del-t2'),
@@ -451,6 +587,26 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
             payload: { opId: yield* decodeOpId('op-retire-t2'), expectedRevision: exp2.revision },
           })
 
+          // 7b. Busy managed Mate refuses mate.end BEFORE mutating SQLite (CONFLICT); once back online, mate.end proceeds!
+          yield* mate1Gen2.rest.presenceReport({
+            params: { workspaceId: wsId },
+            payload: { status: 'busy' },
+          })
+          const endWhileBusy = yield* fm.rest
+            .mateEnd({
+              params: { workspaceId: wsId, mateId: m1 },
+              payload: { opId: yield* decodeOpId('op-end-busy'), reason: yield* decodeText('End while busy') },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(endWhileBusy)).toBe(true)
+          if (Result.isFailure(endWhileBusy) && endWhileBusy.failure._tag === 'Fault')
+            expect(endWhileBusy.failure.code).toBe('CONFLICT')
+
+          yield* mate1Gen2.rest.presenceReport({
+            params: { workspaceId: wsId },
+            payload: { status: 'online' },
+          })
+
           // 8. mate.end succeeds even if managed handle release fails -> emits idempotent cleanup_failed Notice without rolling back mate.end!
           lifecycle.setFailNextRelease(true)
           const ended = yield* fm.rest.mateEnd({
@@ -461,9 +617,17 @@ describe('step 4 deliver progression, rework chain, waive, 4-step track.retire, 
           expect(ended.releasedHandle).toBe(false)
           expect(ended.cleanupFailedNoticeId).toBeDefined()
 
+          // 9. runtime.reset clears active Firstmate lease cleanly
+          const resetRes = yield* board.rest.runtimeReset({
+            params: { workspaceId: wsId },
+            payload: { opId: yield* decodeOpId('op-runtime-reset') },
+          })
+          expect(resetRes.clearedLease).toBe(true)
+
           const finalView = yield* board.rest.view({
             params: { workspaceId: wsId },
           })
+          expect(finalView.firstmateLease).toBeUndefined()
           expect(finalView.mates.length).toBe(0)
           expect(
             Array.some(
