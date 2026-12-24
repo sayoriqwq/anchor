@@ -32,6 +32,7 @@ export interface ClaimWakeOptions {
     readonly generation: Generation
     readonly sessionFile: Text
   } | undefined
+  readonly requireActiveFirstmateLease?: Generation | undefined
   readonly onCommitted?: ((job: WakeJob) => void) | undefined
 }
 

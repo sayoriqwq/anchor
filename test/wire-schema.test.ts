@@ -1,4 +1,4 @@
-import type { MateId, TrackId, WorkspaceId } from '@/wire'
+import type { AskId, AskState, CoordId, FollowupId, MateId, TrackId, WorkspaceId } from '@/wire'
 import { describe, expect, it } from '@effect/vitest'
 import { ConfigProvider, Effect, Option, Schema, String } from 'effect'
 import { OpenApi } from 'effect/http-api'
@@ -189,14 +189,32 @@ describe('wire schema and HTTP API contract', () => {
 
   it.effect('enforces compile-time negative proofs for Branded IDs and ADT unions', () =>
     Effect.sync(() => {
-      const checkBrands = (mateId: MateId, trackId: TrackId, workspaceId: WorkspaceId) => {
+      const checkBrands = (
+        mateId: MateId,
+        trackId: TrackId,
+        workspaceId: WorkspaceId,
+        askId: AskId,
+        coordId: CoordId,
+        followupId: FollowupId,
+      ) => {
         // @ts-expect-error branded TrackId cannot be assigned to WorkspaceId
         const _wrongWorkspace: WorkspaceId = trackId
         // @ts-expect-error branded MateId cannot be assigned to TrackId
         const _wrongTrack: TrackId = mateId
         // @ts-expect-error branded WorkspaceId cannot be assigned to MateId
         const _wrongMate: MateId = workspaceId
-        return [_wrongWorkspace, _wrongTrack, _wrongMate]
+        // @ts-expect-error branded AskId cannot be assigned to CoordId
+        const _wrongCoord: CoordId = askId
+        // @ts-expect-error branded FollowupId cannot be assigned to AskId
+        const _wrongAsk: AskId = followupId
+        return [
+          _wrongWorkspace,
+          _wrongTrack,
+          _wrongMate,
+          _wrongCoord,
+          _wrongAsk,
+          coordId,
+        ]
       }
       const checkAdtNegatives = (
         managed: Extract<AssignmentState, { readonly _tag: 'Managed' }>,
@@ -209,7 +227,9 @@ describe('wire schema and HTTP API contract', () => {
             binding: { _tag: 'CodexApp', threadId: 't', cwd: '/tmp' },
           },
         }
-        return [_badManaged]
+        // @ts-expect-error AskState cannot represent Accepted (only Deliver can be Accepted)
+        const _badAskState: AskState = { _tag: 'Accepted' }
+        return [_badManaged, _badAskState]
       }
 
       expect(typeof checkBrands).toBe('function')

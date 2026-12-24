@@ -423,6 +423,24 @@ export function makeGovernanceAccess(base: StorageBase) {
     return Array.map(decoded, rowToNotice)
   })
 
+  const getNoticeRow = Effect.fn('storage/governance/getNoticeRow')(function* (noticeId: Id) {
+    const rows = yield* sql`SELECT * FROM notices WHERE notice_id = ${noticeId}`.pipe(
+      Effect.mapError(mapStorageError('Failed to query notice')),
+    )
+    return yield* decodeNoticeOpt(rows)
+  })
+
+  const ackNotice = Effect.fn('storage/governance/ackNotice')(function* (noticeId: Id) {
+    const at = yield* nowMillis
+    const updated = yield* sql`
+      UPDATE notices
+      SET acked_at = ${at}
+      WHERE notice_id = ${noticeId} AND acked_at IS NULL
+      RETURNING notice_id
+    `.pipe(Effect.mapError(mapStorageError('Failed to acknowledge notice')))
+    return updated.length > 0
+  })
+
   return {
     getMate,
     listMates,
@@ -442,5 +460,7 @@ export function makeGovernanceAccess(base: StorageBase) {
     insertDecision,
     insertNoticeIdempotent,
     listNotices,
+    getNoticeRow,
+    ackNotice,
   } as const
 }

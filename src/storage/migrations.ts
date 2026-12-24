@@ -147,4 +147,85 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
       )
     `
   }),
+  '0002_ask_coord': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    yield* sql`
+      CREATE TABLE asks (
+        ask_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL CHECK (version >= 1),
+        asker_station_tag TEXT NOT NULL CHECK (asker_station_tag IN ('Firstmate', 'Mate')),
+        asker_mate_id TEXT REFERENCES mates(mate_id),
+        track_id TEXT REFERENCES tracks(track_id),
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('Open', 'Answered', 'Cancelled')),
+        reply_json TEXT,
+        cancel_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        CHECK (
+          (asker_station_tag = 'Firstmate' AND asker_mate_id IS NULL)
+          OR (asker_station_tag = 'Mate' AND asker_mate_id IS NOT NULL)
+        ),
+        CHECK (
+          (status = 'Open' AND reply_json IS NULL AND cancel_json IS NULL)
+          OR (status = 'Answered' AND reply_json IS NOT NULL AND cancel_json IS NULL)
+          OR (status = 'Cancelled' AND reply_json IS NULL AND cancel_json IS NOT NULL)
+        )
+      )
+    `
+    yield* sql`CREATE INDEX idx_asks_status ON asks(status, created_at)`
+    yield* sql`CREATE INDEX idx_asks_mate ON asks(asker_mate_id, status)`
+    yield* sql`CREATE INDEX idx_asks_track ON asks(track_id, status)`
+
+    yield* sql`
+      CREATE TABLE followups (
+        followup_id TEXT PRIMARY KEY,
+        ask_id TEXT NOT NULL REFERENCES asks(ask_id),
+        owner_station_tag TEXT NOT NULL CHECK (owner_station_tag IN ('Firstmate', 'Mate')),
+        owner_mate_id TEXT REFERENCES mates(mate_id),
+        track_id TEXT REFERENCES tracks(track_id),
+        summary TEXT NOT NULL,
+        reply_quote TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('unclaimed', 'in_progress', 'resolved')),
+        disposition TEXT,
+        linked_coord_id TEXT,
+        linked_deliver_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        CHECK (
+          (owner_station_tag = 'Firstmate' AND owner_mate_id IS NULL)
+          OR (owner_station_tag = 'Mate' AND owner_mate_id IS NOT NULL)
+        )
+      )
+    `
+    yield* sql`CREATE INDEX idx_followups_status ON followups(status, created_at)`
+    yield* sql`CREATE INDEX idx_followups_owner ON followups(owner_mate_id, status)`
+    yield* sql`CREATE INDEX idx_followups_track ON followups(track_id, status)`
+    yield* sql`CREATE INDEX idx_followups_ask ON followups(ask_id)`
+
+    yield* sql`
+      CREATE TABLE coordinations (
+        coord_id TEXT PRIMARY KEY,
+        requester_mate_id TEXT NOT NULL REFERENCES mates(mate_id),
+        track_id TEXT REFERENCES tracks(track_id),
+        summary TEXT NOT NULL,
+        related_ask_id TEXT REFERENCES asks(ask_id),
+        status TEXT NOT NULL CHECK (status IN ('Open', 'Responded', 'Cancelled')),
+        response TEXT,
+        cancel_reason TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        CHECK (
+          (status = 'Open' AND response IS NULL AND cancel_reason IS NULL)
+          OR (status = 'Responded' AND response IS NOT NULL AND cancel_reason IS NULL)
+          OR (status = 'Cancelled' AND response IS NULL AND cancel_reason IS NOT NULL)
+        )
+      )
+    `
+    yield* sql`CREATE INDEX idx_coords_status ON coordinations(status, created_at)`
+    yield* sql`CREATE INDEX idx_coords_mate ON coordinations(requester_mate_id, status)`
+    yield* sql`CREATE INDEX idx_coords_track ON coordinations(track_id, status)`
+  }),
 })

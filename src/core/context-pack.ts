@@ -1,8 +1,11 @@
 import type {
+  Ask,
   ContextPack,
+  Coordination,
   Decision,
   DecisionContextItem,
   DecisionId,
+  Followup,
   Generation,
   Mate,
   Track,
@@ -48,6 +51,7 @@ function truncateUtf8(input: string, maxBytes: number): string {
 interface RenderContextPackOptions {
   readonly pack: ContextPack
   readonly handoverNotes: ReadonlyArray<Text>
+  readonly askQuestionById: ReadonlyMap<string, Text>
   readonly displayMandate: string | undefined
   readonly displayContinuitySummary: string | undefined
   readonly displayContinuityRefs: ReadonlyArray<string>
@@ -60,6 +64,7 @@ function formatContextPackMessage(opts: RenderContextPackOptions): string {
   const {
     pack,
     handoverNotes,
+    askQuestionById,
     displayMandate,
     displayContinuitySummary,
     displayContinuityRefs,
@@ -104,6 +109,29 @@ function formatContextPackMessage(opts: RenderContextPackOptions): string {
       lines.push(`- ${note}`)
   }
 
+  if (pack.unresolvedFollowups.length > 0) {
+    lines.push('', 'Unresolved Followups (from user replies):')
+    for (const f of pack.unresolvedFollowups) {
+      const origQ = askQuestionById.get(f.askId)
+      const qPart = origQ !== undefined
+        ? ` | Ask: "${origQ}"`
+        : ''
+      lines.push(`- ${f.followupId} [${f.status}] (ask=${f.askId}${qPart}) | User reply: "${f.replyQuote}" -> ${f.summary}`)
+    }
+  }
+
+  if (pack.openAsks.length > 0) {
+    lines.push('', 'Open Asks (waiting on user):')
+    for (const ask of pack.openAsks)
+      lines.push(`- ${ask.askId} (v${ask.version}): ${ask.question}`)
+  }
+
+  if (pack.openCoords.length > 0) {
+    lines.push('', 'Open Coordinations (waiting on Firstmate):')
+    for (const coord of pack.openCoords)
+      lines.push(`- ${coord.coordId}: ${coord.summary}`)
+  }
+
   if (pack.heavyDecisions.length > 0) {
     lines.push('', 'Heavy Decisions:')
     for (const item of pack.heavyDecisions) {
@@ -132,6 +160,10 @@ export interface BuildContextPackInput {
   readonly generation: Generation
   readonly instruction: Text
   readonly decisions: ReadonlyArray<Decision>
+  readonly openAsks?: ReadonlyArray<Ask> | undefined
+  readonly unresolvedFollowups?: ReadonlyArray<Followup> | undefined
+  readonly openCoords?: ReadonlyArray<Coordination> | undefined
+  readonly askQuestionById?: ReadonlyMap<string, Text> | undefined
   readonly handoverNotes?: ReadonlyArray<Text> | undefined
   readonly utf8BudgetBytes?: number | undefined
 }
@@ -162,6 +194,16 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
   const handoverNotes = input.handoverNotes !== undefined
     ? [...input.handoverNotes]
     : []
+  const askQuestionById = input.askQuestionById ?? new Map<string, Text>()
+  const openAsks: Array<Ask> = input.openAsks !== undefined
+    ? [...input.openAsks]
+    : []
+  const unresolvedFollowups: Array<Followup> = input.unresolvedFollowups !== undefined
+    ? [...input.unresolvedFollowups]
+    : []
+  const openCoords: Array<Coordination> = input.openCoords !== undefined
+    ? [...input.openCoords]
+    : []
 
   const mandatoryPack: ContextPack = input.track !== undefined
     ? {
@@ -170,6 +212,9 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
         callbackHint,
         instruction: input.instruction,
         heavyDecisions: [],
+        openAsks: [],
+        unresolvedFollowups: [],
+        openCoords: [],
         truncated: false,
         utf8BudgetBytes: budget,
       }
@@ -178,12 +223,16 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
         callbackHint,
         instruction: input.instruction,
         heavyDecisions: [],
+        openAsks: [],
+        unresolvedFollowups: [],
+        openCoords: [],
         truncated: false,
         utf8BudgetBytes: budget,
       }
   const minimalMandatory = formatContextPackMessage({
     pack: mandatoryPack,
     handoverNotes,
+    askQuestionById,
     displayMandate: undefined,
     displayContinuitySummary: undefined,
     displayContinuityRefs: [],
@@ -220,6 +269,9 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
           callbackHint,
           instruction: input.instruction,
           heavyDecisions: [...heavyItems],
+          openAsks: [...openAsks],
+          unresolvedFollowups: [...unresolvedFollowups],
+          openCoords: [...openCoords],
           truncated,
           utf8BudgetBytes: budget,
         }
@@ -228,6 +280,9 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
           callbackHint,
           instruction: input.instruction,
           heavyDecisions: [...heavyItems],
+          openAsks: [...openAsks],
+          unresolvedFollowups: [...unresolvedFollowups],
+          openCoords: [...openCoords],
           truncated,
           utf8BudgetBytes: budget,
         }
@@ -237,6 +292,7 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
     const rendered = formatContextPackMessage({
       pack,
       handoverNotes,
+      askQuestionById,
       displayMandate,
       displayContinuitySummary,
       displayContinuityRefs,
@@ -280,6 +336,24 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
     ;({ pack, rendered } = renderCurrent())
   }
 
+  while (openCoords.length > 0 && utf8ByteLength(rendered) > budget) {
+    openCoords.pop()
+    truncated = true
+    ;({ pack, rendered } = renderCurrent())
+  }
+
+  while (openAsks.length > 0 && utf8ByteLength(rendered) > budget) {
+    openAsks.pop()
+    truncated = true
+    ;({ pack, rendered } = renderCurrent())
+  }
+
+  while (unresolvedFollowups.length > 0 && utf8ByteLength(rendered) > budget) {
+    unresolvedFollowups.pop()
+    truncated = true
+    ;({ pack, rendered } = renderCurrent())
+  }
+
   while (displayContinuityRefs.length > 0 && utf8ByteLength(rendered) > budget) {
     displayContinuityRefs.pop()
     truncated = true
@@ -291,6 +365,7 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
     const withoutContinuity = formatContextPackMessage({
       pack: makePack(),
       handoverNotes,
+      askQuestionById,
       displayMandate,
       displayContinuitySummary: undefined,
       displayContinuityRefs,
@@ -311,6 +386,7 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
     const withoutSummary = formatContextPackMessage({
       pack: makePack(),
       handoverNotes,
+      askQuestionById,
       displayMandate,
       displayContinuitySummary,
       displayContinuityRefs,
@@ -331,6 +407,7 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
     const withoutTitle = formatContextPackMessage({
       pack: makePack(),
       handoverNotes,
+      askQuestionById,
       displayMandate,
       displayContinuitySummary,
       displayContinuityRefs,
@@ -351,6 +428,7 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
     const withoutMandate = formatContextPackMessage({
       pack: makePack(),
       handoverNotes,
+      askQuestionById,
       displayMandate: undefined,
       displayContinuitySummary,
       displayContinuityRefs,

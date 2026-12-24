@@ -1,9 +1,12 @@
 import type {
+  Ask,
   Assignment,
   AssignmentState,
   AssignmentTarget,
   AuditSeq,
+  Coordination,
   Decision,
+  Followup,
   Id,
   ManagedCliHandle,
   Mate,
@@ -31,6 +34,10 @@ interface AssignmentTransitionContext {
   readonly updatedAt: Nat
   readonly instruction: Text
   readonly decisions: ReadonlyArray<Decision>
+  readonly openAsks?: ReadonlyArray<Ask> | undefined
+  readonly unresolvedFollowups?: ReadonlyArray<Followup> | undefined
+  readonly openCoords?: ReadonlyArray<Coordination> | undefined
+  readonly askQuestionById?: ReadonlyMap<string, Text> | undefined
 }
 
 function auditSeqToGeneration(seq: AuditSeq): Effect.Effect<Generation, Fault> {
@@ -270,6 +277,10 @@ export const buildDispatchTransition = Effect.fn('core/transitions/buildDispatch
     generation,
     instruction: input.instruction,
     decisions: input.decisions,
+    openAsks: input.openAsks,
+    unresolvedFollowups: input.unresolvedFollowups,
+    openCoords: input.openCoords,
+    askQuestionById: input.askQuestionById,
   })
   const wake: WakeJob = {
     wakeId,
@@ -393,6 +404,10 @@ export const buildHandoverTransition = Effect.fn('core/transitions/buildHandover
     generation,
     instruction: input.instruction,
     decisions: input.decisions,
+    openAsks: input.openAsks,
+    unresolvedFollowups: input.unresolvedFollowups,
+    openCoords: input.openCoords,
+    askQuestionById: input.askQuestionById,
     handoverNotes,
   })
 

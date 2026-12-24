@@ -3,6 +3,7 @@ import type { StationKey } from '@/core/keys'
 import type { WakeWithHandoverNotes } from '@/core/transitions'
 import type {
   Assignment,
+  CoordId,
   Generation,
   MateId,
   Text,
@@ -109,6 +110,7 @@ function decodeConsistentWakeRow(row: typeof WakeRow.Type): Effect.Effect<WakeWi
 export function makeWakesAccess(
   base: StorageBase,
   getAssignment: (mateId: MateId) => Effect.Effect<Option.Option<Assignment>, Fault>,
+  getActiveLease: () => Effect.Effect<Option.Option<Generation>, Fault>,
 ) {
   const { sql, nowMillis, withWriteTx, afterCommit, invalidate } = base
   const encodeWakeTarget = Schema.encodeEffect(WakeTargetJson)
@@ -140,6 +142,24 @@ export function makeWakesAccess(
   const listWakesByMate = Effect.fn('storage/wakes/listWakesByMate')(function* (mateId: MateId) {
     const withNotes = yield* listWakesWithNotesByMate(mateId)
     return Array.map(withNotes, entry => entry.wake)
+  })
+
+  const listFirstmateWakes = Effect.fn('storage/wakes/listFirstmateWakes')(function* () {
+    const rows = yield* sql`
+      SELECT * FROM wakes WHERE station_key = 'firstmate' ORDER BY created_at ASC, wake_id ASC
+    `.pipe(Effect.mapError(mapStorageError('Failed to list Firstmate wakes')))
+    const decoded = yield* decodeWakes(rows)
+    const checked = yield* Effect.forEach(decoded, decodeConsistentWakeRow)
+    return Array.map(checked, entry => entry.wake)
+  })
+
+  const listAllWakes = Effect.fn('storage/wakes/listAllWakes')(function* () {
+    const rows = yield* sql`
+      SELECT * FROM wakes ORDER BY created_at ASC, wake_id ASC
+    `.pipe(Effect.mapError(mapStorageError('Failed to list all wakes')))
+    const decoded = yield* decodeWakes(rows)
+    const checked = yield* Effect.forEach(decoded, decodeConsistentWakeRow)
+    return Array.map(checked, entry => entry.wake)
   })
 
   const insertWake = Effect.fn('storage/wakes/insertWake')(function* (
@@ -214,6 +234,7 @@ export function makeWakesAccess(
         readonly generation: Generation
         readonly sessionFile: Text
       } | undefined
+      readonly requireActiveFirstmateLease?: Generation | undefined
       readonly onCommitted?: ((job: WakeJob) => void) | undefined
     } | undefined,
   ) {
@@ -231,6 +252,12 @@ export function makeWakesAccess(
           }
           const piSessionOpt = extractPiSessionFile(assignmentOpt.value)
           if (Option.isNone(piSessionOpt) || req.sessionFile !== piSessionOpt.value)
+            return Option.none<WakeJob>()
+        }
+
+        if (options?.requireActiveFirstmateLease !== undefined) {
+          const activeLease = yield* getActiveLease()
+          if (Option.isNone(activeLease) || activeLease.value !== options.requireActiveFirstmateLease)
             return Option.none<WakeJob>()
         }
 
@@ -360,15 +387,48 @@ export function makeWakesAccess(
     return deleted.length
   })
 
+  const deleteFirstmateWakesByGen = Effect.fn('storage/wakes/deleteFirstmateWakesByGen')(function* (
+    leaseGen: Generation,
+  ) {
+    const deleted = yield* sql`
+      DELETE FROM wakes
+      WHERE station_key = 'firstmate' AND target_generation = ${leaseGen}
+      RETURNING wake_id
+    `.pipe(Effect.mapError(mapStorageError('Failed to clear obsolete Firstmate wakes')))
+    return deleted.length
+  })
+
+  const deleteQueuedWakesByCauseCoord = Effect.fn('storage/wakes/deleteQueuedWakesByCauseCoord')(function* (
+    coordId: CoordId,
+  ) {
+    const rows = yield* sql`
+      SELECT * FROM wakes WHERE station_key = 'firstmate' AND status_tag = 'Queued'
+    `.pipe(Effect.mapError(mapStorageError('Failed to scan Firstmate wakes by coord cause')))
+    const decoded = yield* decodeWakes(rows)
+    let removed = 0
+    for (const row of decoded) {
+      if (row.cause_json._tag === 'CoordOpen' && row.cause_json.coordId === coordId) {
+        const ok = yield* deleteWake(row.wake_id)
+        if (ok)
+          removed += 1
+      }
+    }
+    return removed
+  })
+
   return {
     getWake,
     listWakesWithNotesByMate,
     listWakesByMate,
+    listFirstmateWakes,
+    listAllWakes,
     insertWake,
     claimNextQueuedWake,
     markSendingWakeIdsUnknown,
     recoverSendingWakes,
     deleteWake,
     deleteWakesByMateAndGen,
+    deleteFirstmateWakesByGen,
+    deleteQueuedWakesByCauseCoord,
   } as const
 }

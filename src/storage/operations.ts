@@ -1,5 +1,5 @@
 import type { StorageBase } from './internal'
-import type { Caller, MateId, OpId, TrackId } from '@/wire'
+import type { Caller, FirstmateLease, MateId, OpId, TrackId } from '@/wire'
 import { Effect, Option, Schema } from 'effect'
 import {
   AuditSeq,
@@ -9,6 +9,7 @@ import {
   Nat,
   OpId as OpIdSchema,
   STRICT_PARSE_OPTIONS,
+  Text as TextSchema,
 } from '@/wire'
 import { decodeOneOptionStrict, decodeOneStrict, mapStorageError } from './internal'
 
@@ -26,6 +27,8 @@ const OperationRow = Schema.Struct({
 
 const LeaseRow = Schema.Struct({
   lease_gen: GenerationSchema,
+  holder_id: TextSchema,
+  acquired_at: Nat,
 })
 
 const MaxSeqRow = Schema.Struct({
@@ -68,12 +71,39 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
     return yield* Schema.decodeEffect(Nat)(0).pipe(Effect.mapError(mapStorageError('Invalid zero revision')))
   })
 
-  const getActiveLease = Effect.fn('storage/operations/getActiveLease')(function* () {
-    const rows = yield* sql`SELECT lease_gen FROM leases WHERE slot = 'firstmate'`.pipe(
+  const getActiveLeaseFull = Effect.fn('storage/operations/getActiveLeaseFull')(function* () {
+    const rows = yield* sql`SELECT lease_gen, holder_id, acquired_at FROM leases WHERE slot = 'firstmate'`.pipe(
       Effect.mapError(mapStorageError('Failed to read active Firstmate lease')),
     )
     const row = yield* decodeLeaseOpt(rows)
-    return Option.map(row, r => r.lease_gen)
+    return Option.map(row, (r): FirstmateLease => ({
+      leaseGen: r.lease_gen,
+      holderId: r.holder_id,
+      acquiredAt: r.acquired_at,
+    }))
+  })
+
+  const getActiveLease = Effect.fn('storage/operations/getActiveLease')(function* () {
+    const lease = yield* getActiveLeaseFull()
+    return Option.map(lease, l => l.leaseGen)
+  })
+
+  const upsertLease = Effect.fn('storage/operations/upsertLease')(function* (lease: FirstmateLease) {
+    yield* sql`
+      INSERT INTO leases (slot, lease_gen, holder_id, acquired_at)
+      VALUES ('firstmate', ${lease.leaseGen}, ${lease.holderId}, ${lease.acquiredAt})
+      ON CONFLICT(slot) DO UPDATE SET
+        lease_gen = excluded.lease_gen,
+        holder_id = excluded.holder_id,
+        acquired_at = excluded.acquired_at
+    `.pipe(Effect.mapError(mapStorageError('Failed to upsert Firstmate lease')))
+  })
+
+  const deleteLease = Effect.fn('storage/operations/deleteLease')(function* () {
+    const deleted = yield* sql`
+      DELETE FROM leases WHERE slot = 'firstmate' RETURNING slot
+    `.pipe(Effect.mapError(mapStorageError('Failed to delete Firstmate lease')))
+    return deleted.length > 0
   })
 
   const appendAudit = Effect.fn('storage/operations/appendAudit')(function* (input: AuditEntryInput) {
@@ -172,6 +202,9 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
   return {
     getRevision,
     getActiveLease,
+    getActiveLeaseFull,
+    upsertLease,
+    deleteLease,
     appendAudit,
     lookupOperation,
     runIdempotent,

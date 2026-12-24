@@ -12,6 +12,7 @@ import {
   authorizeWakeDone,
   authorizeWakeDoneAbsent,
 } from '@/core/auth'
+import { deriveInbox, deriveWaiting } from '@/core/projections'
 import {
   prepareMateCreate,
   prepareMateUpdate,
@@ -34,6 +35,19 @@ import {
   WakeDoneResponse,
 } from '@/wire'
 import { handleAssignmentDispatch, handleAssignmentHandover } from './assignments'
+import {
+  handleAskCancel,
+  handleAskOpen,
+  handleAskReply,
+  handleCoordCancel,
+  handleCoordOpen,
+  handleCoordRespond,
+  handleFollowupUpdate,
+  handleLeaseAcquire,
+  handleLeaseRelease,
+  handleNoticeAck,
+  handleWakeSend,
+} from './collaboration'
 import { WorkspaceRegistry } from './workspaces'
 
 export class DaemonRuntimeInfo extends Context.Service<
@@ -107,9 +121,16 @@ export const RestHandlersLive = HttpApiBuilder.group(
             return yield* ws.store.withReadSnapshot(
               Effect.gen(function* () {
                 const revision = yield* ws.store.getRevision()
+                const firstmateLeaseOpt = yield* ws.store.getActiveLeaseFull()
+                const firstmateLease = Option.getOrUndefined(firstmateLeaseOpt)
+                const firstmateWakes = yield* ws.store.listFirstmateWakes()
+                const allWakes = yield* ws.store.listAllWakes()
                 const mates = yield* ws.store.listMates()
                 const tracks = yield* ws.store.listTracks()
                 const assignments = yield* ws.store.listAssignments()
+                const asks = yield* ws.store.listAsks()
+                const followups = yield* ws.store.listUnresolvedFollowups()
+                const coords = yield* ws.store.listOpenCoords()
                 const notices = yield* ws.store.listNotices()
                 const assignmentByMate = new Map(Array.map(assignments, a => [a.mateId, a] as const))
                 const tracksByMate = new Map<string, Array<Track>>()
@@ -140,11 +161,23 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   })
                 }
 
+                const inbox = deriveInbox({ asks, wakes: allWakes, notices })
+                const waiting = deriveWaiting({ asks, followups, coords })
+
                 return {
                   workspaceId: params.workspaceId,
                   revision,
+                  firstmateWakes,
                   mates: mateViews,
+                  asks,
+                  followups,
+                  coords,
                   notices,
+                  inbox,
+                  waiting,
+                  ...(firstmateLease !== undefined
+                    ? { firstmateLease }
+                    : {}),
                 }
               }),
             )
@@ -529,6 +562,133 @@ export const RestHandlersLive = HttpApiBuilder.group(
           }),
         ),
 
+      wakeSend: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleWakeSend({
+              ws,
+              workspaceId: params.workspaceId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      leaseAcquire: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleLeaseAcquire({ ws, caller, payload })
+          }),
+        ),
+
+      leaseRelease: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleLeaseRelease({ ws, caller, payload })
+          }),
+        ),
+
+      askOpen: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAskOpen({ ws, caller, payload })
+          }),
+        ),
+
+      askReply: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAskReply({
+              ws,
+              workspaceId: params.workspaceId,
+              askId: params.askId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      askCancel: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAskCancel({
+              ws,
+              askId: params.askId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      followupUpdate: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleFollowupUpdate({
+              ws,
+              followupId: params.followupId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      coordOpen: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleCoordOpen({
+              ws,
+              workspaceId: params.workspaceId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      coordRespond: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleCoordRespond({
+              ws,
+              workspaceId: params.workspaceId,
+              coordId: params.coordId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      coordCancel: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleCoordCancel({
+              ws,
+              coordId: params.coordId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
       noticeEmit: ({ params, payload }) =>
         Effect.scoped(
           Effect.gen(function* () {
@@ -559,6 +719,20 @@ export const RestHandlersLive = HttpApiBuilder.group(
                 return inserted
               }),
             )
+          }),
+        ),
+
+      noticeAck: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleNoticeAck({
+              ws,
+              noticeId: params.noticeId,
+              caller,
+              payload,
+            })
           }),
         ),
     })

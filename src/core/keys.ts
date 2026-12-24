@@ -16,6 +16,10 @@ export function stationKey(target: Station | WakeTarget): StationKey {
   }
 }
 
+export function firstmateStationKey(): StationKey {
+  return StationKeyBrand('firstmate')
+}
+
 export function mateStationKey(mateId: MateId): StationKey {
   return StationKeyBrand(`mate:${mateId}`)
 }

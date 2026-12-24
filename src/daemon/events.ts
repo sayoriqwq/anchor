@@ -1,18 +1,11 @@
 import type { WorkspaceRuntime } from './workspaces'
-import type {
-  AnchorSseEvent,
-  Generation,
-  MateId,
-  Text,
-  WakeId,
-  WakeJob,
-  WorkspaceId,
-} from '@/wire'
+import type { EventSubscriptionMode } from '@/core/auth'
+import type { AnchorSseEvent, WakeId, WakeJob, WorkspaceId } from '@/wire'
 import { Array, Effect, Option, Schema, Stream } from 'effect'
 import { HttpApiBuilder } from 'effect/http-api'
 import { Reactivity } from 'effect/reactivity'
 import { authorizeEventSubscription } from '@/core/auth'
-import { mateStationKey } from '@/core/keys'
+import { firstmateStationKey, mateStationKey } from '@/core/keys'
 import { ALL_REACTIVITY_TOPICS, reactivityKey } from '@/storage/store'
 import { claimNextWakeSerialized, withStationLock } from '@/wake/dispatcher'
 import { AnchorDaemonApi, CurrentCaller, Fault, Text as TextSchema } from '@/wire'
@@ -22,23 +15,34 @@ const decodeText = Schema.decodeEffect(TextSchema)
 
 const drainStationWakes = Effect.fn('daemon/events/drainStationWakes')(function* (
   ws: WorkspaceRuntime,
-  sub: {
-    readonly mateId: MateId
-    readonly generation: Generation
-    readonly sessionFile: Text
-  },
+  mode: Exclude<EventSubscriptionMode, { readonly _tag: 'Observer' }>,
   claimedIds: Set<WakeId>,
 ) {
-  const key = mateStationKey(sub.mateId)
+  const key = mode._tag === 'MateWake'
+    ? mateStationKey(mode.mateId)
+    : firstmateStationKey()
   const claimed: Array<WakeJob> = []
   while (true) {
-    const next = yield* claimNextWakeSerialized(ws.stationLocks, ws.store, key, {
-      expectedGeneration: sub.generation,
-      requireActivePiBinding: sub,
-      onCommitted: (job) => {
-        claimedIds.add(job.wakeId)
-      },
-    })
+    const next = yield* claimNextWakeSerialized(
+      ws.stationLocks,
+      ws.store,
+      key,
+      mode._tag === 'MateWake'
+        ? {
+            expectedGeneration: mode.generation,
+            requireActivePiBinding: mode,
+            onCommitted: (job) => {
+              claimedIds.add(job.wakeId)
+            },
+          }
+        : {
+            expectedGeneration: mode.leaseGen,
+            requireActiveFirstmateLease: mode.leaseGen,
+            onCommitted: (job) => {
+              claimedIds.add(job.wakeId)
+            },
+          },
+    )
     if (Option.isNone(next))
       break
     claimed.push(next.value)
@@ -68,7 +72,7 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                 ? yield* ws.store.getAssignment(query.mateId)
                 : Option.none()
               const activeLease = yield* ws.store.getActiveLease()
-              const mateSubscription = yield* authorizeEventSubscription(
+              const mode = yield* authorizeEventSubscription(
                 caller,
                 query,
                 currentAssignment,
@@ -77,19 +81,24 @@ export const EventsHandlersLive = HttpApiBuilder.group(
 
               const claimedByThisStream = new Set<WakeId>()
 
-              if (Option.isSome(mateSubscription)) {
-                const sub = mateSubscription.value
+              if (mode._tag !== 'Observer') {
                 const disconnectReason = yield* decodeText('subscriber_disconnected_before_ack').pipe(
                   Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
                 )
+                const key = mode._tag === 'MateWake'
+                  ? mateStationKey(mode.mateId)
+                  : firstmateStationKey()
+                const expectedGen = mode._tag === 'MateWake'
+                  ? mode.generation
+                  : mode.leaseGen
                 yield* Effect.addFinalizer(() =>
                   withStationLock(
                     ws.stationLocks,
-                    mateStationKey(sub.mateId),
+                    key,
                     ws.store.markSendingWakeIdsUnknown(
                       [...claimedByThisStream],
                       disconnectReason,
-                      sub.generation,
+                      expectedGen,
                     ),
                   ).pipe(
                     Effect.provideService(Reactivity.Reactivity, reactivity),
@@ -105,9 +114,10 @@ export const EventsHandlersLive = HttpApiBuilder.group(
 
               const eventsStream = Reactivity.stream(
                 Effect.gen(function* () {
-                  if (Option.isSome(mateSubscription)) {
-                    const sub = mateSubscription.value
-                    const preAssignment = yield* ws.store.getAssignment(sub.mateId)
+                  if (mode._tag !== 'Observer') {
+                    const preAssignment = mode._tag === 'MateWake'
+                      ? yield* ws.store.getAssignment(mode.mateId)
+                      : Option.none()
                     const preLease = yield* ws.store.getActiveLease()
                     yield* authorizeEventSubscription(caller, query, preAssignment, preLease)
                   }
@@ -126,11 +136,12 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                       revision,
                     })
                   }
-                  if (Option.isSome(mateSubscription)) {
-                    const sub = mateSubscription.value
-                    const claimed = yield* drainStationWakes(ws, sub, claimedByThisStream)
+                  if (mode._tag !== 'Observer') {
+                    const claimed = yield* drainStationWakes(ws, mode, claimedByThisStream)
                     if (claimed.length > 0) {
-                      const postAssignment = yield* ws.store.getAssignment(sub.mateId)
+                      const postAssignment = mode._tag === 'MateWake'
+                        ? yield* ws.store.getAssignment(mode.mateId)
+                        : Option.none()
                       const postLease = yield* ws.store.getActiveLease()
                       yield* authorizeEventSubscription(caller, query, postAssignment, postLease)
                     }

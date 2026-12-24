@@ -1,4 +1,17 @@
-import type { Assignment, Caller, EventsQueryRole, Generation, MateId, Text, WakeJob } from '@/wire'
+import type {
+  Ask,
+  Assignment,
+  Caller,
+  Coordination,
+  EntryVia,
+  EventsQueryRole,
+  Followup,
+  Generation,
+  MateId,
+  Station,
+  Text,
+  WakeJob,
+} from '@/wire'
 import { Effect, Option } from 'effect'
 import { Fault } from '@/wire'
 
@@ -309,6 +322,285 @@ export function authorizeWakeDoneAbsent(
   }
 }
 
+export type EventSubscriptionMode
+  = | { readonly _tag: 'Observer' }
+    | {
+      readonly _tag: 'MateWake'
+      readonly mateId: MateId
+      readonly generation: Generation
+      readonly sessionFile: Text
+    }
+    | {
+      readonly _tag: 'FirstmateWake'
+      readonly leaseGen: Generation
+    }
+
+export function authorizeAskOpen(
+  caller: Option.Option<Caller>,
+  currentAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<Station, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'ask.open requires Firstmate or Mate caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Firstmate':
+      return Effect.as(
+        requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen),
+        { _tag: 'Firstmate' as const },
+      )
+    case 'Mate': {
+      const mateId = caller.value.mateId
+      return Effect.as(
+        requireActiveMateGeneration(mateId, caller.value.generation, currentAssignment),
+        { _tag: 'Mate' as const, mateId },
+      )
+    }
+    case 'Board':
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: `Caller ${caller.value._tag} cannot open an Ask to user.`,
+        }),
+      )
+  }
+}
+
+export function authorizeAskReply(
+  caller: Option.Option<Caller>,
+  ask: Ask,
+  currentAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<EntryVia, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'ask.reply requires explicit caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.succeed('board' as const)
+    case 'Firstmate':
+      return Effect.as(
+        requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen),
+        'firstmate' as const,
+      )
+    case 'Mate': {
+      const callerMateId = caller.value.mateId
+      if (ask.asker._tag !== 'Mate' || ask.asker.mateId !== callerMateId) {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: `Cross-station ask.reply rejected for mate ${callerMateId}; relay user quote to Firstmate via coord.open instead.`,
+          }),
+        )
+      }
+      return Effect.as(
+        requireActiveMateGeneration(callerMateId, caller.value.generation, currentAssignment),
+        'mate' as const,
+      )
+    }
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'NoticeOnly caller cannot record Ask replies.',
+        }),
+      )
+  }
+}
+
+export function authorizeAskCancel(
+  caller: Option.Option<Caller>,
+  ask: Ask,
+  currentAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<void, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'ask.cancel requires explicit caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.void
+    case 'Firstmate':
+      return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen)
+    case 'Mate': {
+      if (ask.asker._tag !== 'Mate' || ask.asker.mateId !== caller.value.mateId) {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: `Cross-station ask.cancel rejected for mate ${caller.value.mateId}.`,
+          }),
+        )
+      }
+      return requireActiveMateGeneration(caller.value.mateId, caller.value.generation, currentAssignment)
+    }
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'NoticeOnly caller cannot cancel Asks.',
+        }),
+      )
+  }
+}
+
+export function authorizeFollowupUpdate(
+  caller: Option.Option<Caller>,
+  followup: Followup,
+  currentAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<void, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'followup.update requires explicit caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.void
+    case 'Firstmate':
+      return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen)
+    case 'Mate': {
+      if (followup.owner._tag !== 'Mate' || followup.owner.mateId !== caller.value.mateId) {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: `Cross-station followup.update rejected for mate ${caller.value.mateId}.`,
+          }),
+        )
+      }
+      return requireActiveMateGeneration(caller.value.mateId, caller.value.generation, currentAssignment)
+    }
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'NoticeOnly caller cannot update followups.',
+        }),
+      )
+  }
+}
+
+export function authorizeCoordOpen(
+  caller: Option.Option<Caller>,
+  currentAssignment: Option.Option<Assignment>,
+): Effect.Effect<MateId, Fault> {
+  if (Option.isNone(caller) || caller.value._tag !== 'Mate') {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'coord.open is strictly restricted to active Mate callers requesting Firstmate coordination.',
+      }),
+    )
+  }
+  const mateId = caller.value.mateId
+  return Effect.as(
+    requireActiveMateGeneration(mateId, caller.value.generation, currentAssignment),
+    mateId,
+  )
+}
+
+export function authorizeCoordCancel(
+  caller: Option.Option<Caller>,
+  coord: Coordination,
+  currentAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<void, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'coord.cancel requires explicit caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.void
+    case 'Firstmate':
+      return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen)
+    case 'Mate': {
+      if (coord.requesterMateId !== caller.value.mateId) {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: `Cross-mate coord.cancel rejected: caller is ${caller.value.mateId}, coord belongs to ${coord.requesterMateId}.`,
+          }),
+        )
+      }
+      return requireActiveMateGeneration(caller.value.mateId, caller.value.generation, currentAssignment)
+    }
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'NoticeOnly caller cannot cancel coordinations.',
+        }),
+      )
+  }
+}
+
+export function authorizeWakeSend(
+  caller: Option.Option<Caller>,
+  target: Station,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<void, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'wake.send requires Board or active Firstmate caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.void
+    case 'Firstmate':
+      if (target._tag !== 'Mate') {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: 'Firstmate vertical wake.send may only target a Mate station.',
+          }),
+        )
+      }
+      return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen)
+    case 'Mate':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'Peer Mate-to-Mate or arbitrary Mate wakes are forbidden; use ask.open or coord.open instead.',
+        }),
+      )
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'NoticeOnly caller cannot send wakes.',
+        }),
+      )
+  }
+}
+
 export function authorizeEventSubscription(
   caller: Option.Option<Caller>,
   query: {
@@ -319,16 +611,9 @@ export function authorizeEventSubscription(
   },
   currentAssignment: Option.Option<Assignment>,
   activeLeaseGen: Option.Option<Generation>,
-): Effect.Effect<
-  Option.Option<{
-    readonly mateId: MateId
-    readonly generation: Generation
-    readonly sessionFile: Text
-  }>,
-  Fault
-> {
+): Effect.Effect<EventSubscriptionMode, Fault> {
   if (query.role === undefined || query.role === 'board')
-    return Effect.succeedNone
+    return Effect.succeed<EventSubscriptionMode>({ _tag: 'Observer' })
 
   if (query.role === 'mate') {
     if (query.mateId === undefined || query.generation === undefined) {
@@ -388,7 +673,8 @@ export function authorizeEventSubscription(
               }),
             )
           }
-          return Effect.succeedSome({
+          return Effect.succeed<EventSubscriptionMode>({
+            _tag: 'MateWake',
             mateId: targetMateId,
             generation: targetGen,
             sessionFile: requestedSessionFile,
@@ -406,8 +692,9 @@ export function authorizeEventSubscription(
       }),
     )
   }
+  const leaseGen = caller.value.leaseGen
   return Effect.as(
-    requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen),
-    Option.none(),
+    requireActiveFirstmateLease(leaseGen, activeLeaseGen),
+    { _tag: 'FirstmateWake' as const, leaseGen },
   )
 }

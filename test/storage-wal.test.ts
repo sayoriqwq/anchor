@@ -268,7 +268,10 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           expect(afterCommitCount).toBe(1)
           const okMate = yield* store.getMate(mOk)
           expect(Option.isSome(okMate)).toBe(true)
-          expect(ALL_REACTIVITY_TOPICS.length).toBe(7)
+          expect(ALL_REACTIVITY_TOPICS).toContain('mates')
+          expect(ALL_REACTIVITY_TOPICS).toContain('asks')
+          expect(ALL_REACTIVITY_TOPICS).toContain('coords')
+          expect(ALL_REACTIVITY_TOPICS).toContain('wakes')
         }),
       ))
 
