@@ -1,6 +1,9 @@
+import type { TerminalSurfaceShape } from '../surface/terminal'
+import type { CliSurfacePromptShape } from './surface-commands'
 import type { AssignmentHandoverPayload, Caller } from '@/wire'
 import { Array, Console, Effect, Option } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
+import { ChildProcessSpawner } from 'effect/process'
 import {
   ContinuitySummary,
   Fault,
@@ -11,6 +14,7 @@ import {
   TrackId as TrackIdSchema,
   WakeId,
 } from '@/wire'
+import { makeNullTerminalSurface, TerminalSurface } from '../surface/terminal'
 import { askCmd, coordCmd, followupCmd, leaseCmd, noticeAckCmd, wakeSendCmd } from './collab-commands'
 import {
   boardFlag,
@@ -35,8 +39,17 @@ import {
   trackRetireCheckCmd,
   trackRetireCmd,
 } from './deliver-commands'
+import {
+  CliSurfacePrompt,
+  configCmd,
+  crewCmd,
+  homeCmd,
+  makeDefaultCliSurfacePrompt,
+  openCmd,
+  runOpenWorkspace,
+} from './surface-commands'
 
-export { CliTty }
+export { CliSurfacePrompt, CliTty, makeDefaultCliSurfacePrompt }
 
 const viewCmd = Command.make(
   'view',
@@ -558,9 +571,26 @@ const noticeEmitCmd = Command.make(
 
 const noticeCmd = Command.make('notice').pipe(Command.withSubcommands([noticeEmitCmd, noticeAckCmd]))
 
-export const anchorCliCommand = Command.make('anchor').pipe(
-  Command.withDescription('Anchor v2 CLI client'),
+export const anchorCliCommand = Command.make('anchor', {}, () =>
+  Effect.gen(function* () {
+    const tty = yield* CliTty
+    if (!tty.isTty) {
+      yield* Console.log('Anchor v2 CLI — run "anchor" in an interactive terminal to open your workspace, or "anchor --help" for subcommands.')
+      return
+    }
+    yield* runOpenWorkspace({
+      workspaceArg: Option.none(),
+      presetArg: Option.none(),
+      dryRun: false,
+      noAttach: false,
+    })
+  })).pipe(
+  Command.withDescription('Anchor v2 CLI — interactive human surface & explicit agent primitives'),
   Command.withSubcommands([
+    openCmd,
+    crewCmd,
+    homeCmd,
+    configCmd,
     statusCmd,
     daemonCmd,
     initCmd,
@@ -580,8 +610,22 @@ export const anchorCliCommand = Command.make('anchor').pipe(
   ]),
 )
 
-export function runAnchorCliWith(args: ReadonlyArray<string>, options: { readonly isTty: boolean }) {
-  return Command.runWith(anchorCliCommand, { version: '0.2.0' })(args).pipe(
+export const runAnchorCliWith = Effect.fnUntraced(function* (
+  args: ReadonlyArray<string>,
+  options: {
+    readonly isTty: boolean
+    readonly surface?: TerminalSurfaceShape | undefined
+    readonly prompt?: CliSurfacePromptShape | undefined
+  },
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+  const surface = options.surface ?? makeNullTerminalSurface(spawner)
+  const prompt = options.prompt !== undefined
+    ? options.prompt
+    : yield* makeDefaultCliSurfacePrompt
+  return yield* Command.runWith(anchorCliCommand, { version: '0.2.0' })(args).pipe(
     Effect.provideService(CliTty, { isTty: options.isTty }),
+    Effect.provideService(TerminalSurface, surface),
+    Effect.provideService(CliSurfacePrompt, prompt),
   )
-}
+})

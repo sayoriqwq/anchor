@@ -1,0 +1,1245 @@
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import type { FocusStationTarget, OpenFirstmateOutcome, OpenFirstmateSpec, TerminalSurfaceShape } from '@/hosts/surface/terminal'
+import type { CrewBoardPromptUi } from '@/hosts/tui/board-actions'
+import type { CrewBoardAction } from '@/hosts/tui/crew-view'
+import type { AnchorRuntimePaths } from '@/wire'
+import { fileURLToPath } from 'node:url'
+import { visibleWidth } from '@earendil-works/pi-tui'
+import { NodeServices } from '@effect/platform-node'
+import { describe, expect, it } from '@effect/vitest'
+import {
+  Array,
+  ConfigProvider,
+  Deferred,
+  Effect,
+  Exit,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Record,
+  Schema,
+  Scope,
+  String as Str,
+} from 'effect'
+import { ChildProcessSpawner } from 'effect/process'
+import { Reactivity } from 'effect/reactivity'
+import { makeAnchorDaemonLayer } from '@/daemon/server'
+import { CliSurfacePrompt, CliTty, runAnchorCliWith } from '@/hosts/cli/commands'
+import { formatPlainCrewText, runOpenWorkspace } from '@/hosts/cli/surface-commands'
+import anchorPiExtension from '@/hosts/pi/index'
+import { loadSurfaceConfig, SURFACE_CONFIG_FILENAME } from '@/hosts/surface/config'
+import {
+  makeNullTerminalSurface,
+  matchStationTabInSnapshot,
+  parseHerdrPluginContextJson,
+  parseHerdrSnapshotJson,
+  TerminalSurface,
+  toHerdrAgentName,
+} from '@/hosts/surface/terminal'
+import { executeCrewBoardAction } from '@/hosts/tui/board-actions'
+import {
+  ansiCrewTheme,
+  createCrewBoardState,
+  handleCrewBoardKey,
+  plainCrewTheme,
+  renderCrewBoardLines,
+  wrapChineseKinsoku,
+} from '@/hosts/tui/crew-view'
+import { makeHostDeliveryPort } from '@/wake/host-delivery'
+import {
+  AnchorPathsEnvLayer,
+  AskId,
+  DeliverId,
+  Id,
+  makeScopedAnchorUdsClient,
+  MateId,
+  OpId,
+  Text,
+  TrackId,
+  WorkspaceId,
+} from '@/wire'
+
+const decodeWs = Schema.decodeEffect(WorkspaceId)
+const decodeMateId = Schema.decodeEffect(MateId)
+const decodeTrackId = Schema.decodeEffect(TrackId)
+const decodeAskId = Schema.decodeEffect(AskId)
+const decodeDeliverId = Schema.decodeEffect(DeliverId)
+const decodeOpId = Schema.decodeEffect(OpId)
+const decodeId = Schema.decodeEffect(Id)
+const decodeText = Schema.decodeEffect(Text)
+
+const TestEnvLayer = Layer.mergeAll(NodeServices.layer, AnchorPathsEnvLayer, Reactivity.layer)
+
+interface RecordedSurfaceSpy {
+  readonly surface: TerminalSurfaceShape
+  readonly opened: Array<OpenFirstmateSpec>
+  readonly focused: Array<FocusStationTarget>
+  readonly reportedLabels: Array<{ readonly paneId: string, readonly displayAgent: string }>
+  readonly notifications: Array<{ readonly title: string, readonly body: string, readonly urgent: boolean }>
+}
+
+function makeMemoryTerminalSurface(options?: {
+  readonly enabled?: boolean
+  readonly activeWorkspaceRoot?: string | undefined
+  readonly focusSucceeds?: boolean
+}): RecordedSurfaceSpy {
+  const opened: Array<OpenFirstmateSpec> = []
+  const focused: Array<FocusStationTarget> = []
+  const reportedLabels: Array<{ readonly paneId: string, readonly displayAgent: string }> = []
+  const notifications: Array<{ readonly title: string, readonly body: string, readonly urgent: boolean }> = []
+  const focusSucceeds = options?.focusSucceeds ?? true
+
+  const surface: TerminalSurfaceShape = {
+    enabled: options?.enabled ?? true,
+    resolveActiveWorkspace: () =>
+      Effect.succeed(
+        options?.activeWorkspaceRoot !== undefined
+          ? Option.some(options.activeWorkspaceRoot)
+          : Option.none(),
+      ),
+    openOrFocusFirstmate: spec =>
+      Effect.sync((): OpenFirstmateOutcome => {
+        opened.push(spec)
+        if (spec.dryRun === true)
+          return { _tag: 'DryRun', command: `pi ${Array.join(spec.piArgs, ' ')}` }
+        if (spec.alreadyOnline)
+          return { _tag: 'Focused', target: `firstmate (${spec.workspaceId})` }
+        return { _tag: 'LaunchedInSurface', target: `pane-${spec.workspaceId}`, attached: spec.noAttach !== true }
+      }),
+    focusStation: target =>
+      Effect.sync(() => {
+        focused.push(target)
+        return focusSucceeds
+      }),
+    reportAgentLabel: (paneId, displayAgent) =>
+      Effect.sync(() => {
+        reportedLabels.push({ paneId, displayAgent })
+        return true
+      }),
+    notify: (title, body, urgent) =>
+      Effect.sync(() => {
+        notifications.push({ title, body, urgent })
+        return true
+      }),
+  }
+
+  return {
+    surface,
+    opened,
+    focused,
+    reportedLabels,
+    notifications,
+  }
+}
+
+function makeFakePiHost(options: {
+  readonly cwd: string
+  readonly sessionFile?: string | undefined
+  readonly initialActiveTools?: ReadonlyArray<string>
+  readonly customAction?: CrewBoardAction
+  readonly deferCustomClose?: boolean
+  readonly onSelect?: ((title: string, choices: ReadonlyArray<string>) => string | undefined) | undefined
+  readonly onInput?: ((title: string) => string | undefined) | undefined
+}) {
+  const handlers: Record<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>> = {}
+  const commands: Record<string, { readonly handler: (args: string, ctx: ExtensionContext) => Promise<void> }> = {}
+  const registeredToolNames: Array<string> = []
+  let activeTools: Array<string> = [
+    ...(options.initialActiveTools ?? ['read', 'bash']),
+  ]
+  const notifications: Array<{ readonly message: string, readonly level: string }> = []
+  const entries: Array<unknown> = []
+  let renderRequests = 0
+  let overlayOpenCount = 0
+  let currentComponent: { readonly render: (w: number) => ReadonlyArray<string>, readonly handleInput?: (d: string) => void } | undefined
+  let closeCustomOverlay: ((action: CrewBoardAction) => void) | undefined
+
+  const pi = {
+    registerTool: (def: { readonly name: string }) => {
+      registeredToolNames.push(def.name)
+    },
+    registerCommand: (name: string, cmd: { readonly handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+      commands[name] = cmd
+    },
+    on: (event: string, fn: (e: unknown, ctx: ExtensionContext) => unknown) => {
+      const existing = handlers[event] ?? []
+      existing.push(fn)
+      handlers[event] = existing
+    },
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (names: Array<string>) => {
+      activeTools = [...names]
+    },
+    appendEntry: (customType: string, data: unknown) => {
+      entries.push({ type: 'custom', customType, data })
+    },
+    sendMessage: () => {},
+  } as unknown as ExtensionAPI
+
+  const ctx = {
+    cwd: options.cwd,
+    hasUI: true,
+    sessionManager: {
+      getSessionFile: () => options.sessionFile,
+      getEntries: () => [...entries],
+    },
+    ui: {
+      notify: (message: string, level: string) => {
+        notifications.push({ message, level })
+      },
+      custom: <T>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (val: T) => void) => unknown) => {
+        const fakeTui = {
+          requestRender: () => {
+            renderRequests += 1
+          },
+        }
+        const fakeTheme = {
+          fg: (_color: string, text: string) => text,
+          bold: (text: string) => text,
+        }
+        if (options.deferCustomClose === true) {
+          const deferred = Deferred.makeUnsafe<T>()
+          closeCustomOverlay = (action: CrewBoardAction) => {
+            Deferred.doneUnsafe(deferred, Exit.succeed(action as unknown as T))
+          }
+          const comp = factory(fakeTui, fakeTheme, null, (val: T) => {
+            Deferred.doneUnsafe(deferred, Exit.succeed(val))
+          }) as { readonly render: (w: number) => ReadonlyArray<string>, readonly handleInput?: (d: string) => void } | undefined
+          currentComponent = comp
+          overlayOpenCount += 1
+          return Deferred.await(deferred).pipe(Effect.runPromise)
+        }
+        let resolved: T = (options.customAction ?? { _tag: 'Close' }) as unknown as T
+        factory(fakeTui, null, null, (val: T) => {
+          resolved = val
+        })
+        return Promise.resolve(resolved)
+      },
+      select: (title: string, choices: Array<string>) =>
+        Promise.resolve(options.onSelect !== undefined
+          ? options.onSelect(title, choices)
+          : undefined),
+      input: (title: string) =>
+        Promise.resolve(options.onInput !== undefined
+          ? options.onInput(title)
+          : undefined),
+      confirm: () => Promise.resolve(false),
+    },
+  } as unknown as ExtensionContext
+
+  return {
+    pi,
+    ctx,
+    commands,
+    registeredToolNames,
+    getActiveTools: () => [...activeTools],
+    getRenderRequests: () => renderRequests,
+    getOverlayOpenCount: () => overlayOpenCount,
+    renderCurrentOverlay: (width: number) => currentComponent?.render(width) ?? [],
+    sendOverlayInput: (data: string) => {
+      currentComponent?.handleInput?.(data)
+    },
+    closeOverlay: (action: CrewBoardAction) => {
+      closeCustomOverlay?.(action)
+    },
+    notifications,
+    emit: (event: string) =>
+      Effect.forEach(handlers[event] ?? [], fn => Effect.promise(() => Promise.resolve(fn({}, ctx)))),
+  }
+}
+
+describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contracts', () => {
+  it.layer(TestEnvLayer, { excludeTestServices: true })('verifies Seam 1 (real UDS/WAL) + Seam 2 (TerminalSurface) across CLI, Crew TUI, Pi extension, and Herdr adapter', (it) => {
+    it.effect('exercises surface.json persistence, corrupt guard, Pi preset filtering, Herdr-disabled local fallback, and human CLI (init/config/open/home/crew)', () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem
+          const path = yield* Path.Path
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+          const sandbox = yield* fs.makeTempDirectoryScoped({ prefix: 'anchor-surface-cli-' })
+          const runtimeDir = path.join(sandbox, 'runtime')
+          const configHome = path.join(sandbox, 'xdg-config')
+          const anchorConfigDir = path.join(configHome, 'anchor')
+          const wsAlphaDir = path.join(sandbox, 'ws-alpha')
+          const wsBetaDir = path.join(sandbox, 'ws-beta')
+          yield* fs.makeDirectory(wsAlphaDir, { recursive: true })
+          yield* fs.makeDirectory(wsBetaDir, { recursive: true })
+          yield* fs.makeDirectory(anchorConfigDir, { recursive: true })
+
+          const presetsJson = `{"presets":{"fm-main":{"host":"Pi","provider":"anthropic","model":"claude-sonnet-4","thinkingLevel":"high"},"codex-only":{"host":"CodexApp","model":"gpt-5"}}}\n`
+          yield* fs.writeFileString(path.join(anchorConfigDir, 'presets.json'), presetsJson)
+
+          const paths: AnchorRuntimePaths = {
+            runtimeDir,
+            socketPath: path.join(runtimeDir, 'anchor.sock'),
+            lockPath: path.join(runtimeDir, 'daemon.lock'),
+            workspacesFile: path.join(runtimeDir, 'workspaces.json'),
+          }
+          const daemonScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(daemonScope, Exit.void))
+          yield* Layer.buildWithScope(
+            makeAnchorDaemonLayer({
+              paths,
+              deliveryPort: makeHostDeliveryPort({
+                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                herdrEnabled: false,
+              }),
+            }),
+            daemonScope,
+          )
+
+          const envProvider = ConfigProvider.fromEnv({
+            env: {
+              ANCHOR_RUNTIME: runtimeDir,
+              XDG_CONFIG_HOME: configHome,
+            },
+          })
+
+          const spy = makeMemoryTerminalSurface({ enabled: true, activeWorkspaceRoot: wsAlphaDir })
+
+          yield* runAnchorCliWith(
+            [
+              'init',
+              'alpha',
+              '--dir',
+              wsAlphaDir,
+              '--herdr-session',
+              'sayori',
+            ],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+
+          yield* runAnchorCliWith(
+            ['init', 'beta', '--dir', wsBetaDir],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+
+          yield* runAnchorCliWith(
+            [
+              'config',
+              'herdr',
+              '--enable',
+              '--session',
+              'sayori',
+            ],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+
+          const badRoleExit = yield* runAnchorCliWith(
+            [
+              'config',
+              'role',
+              'firstmate',
+              'codex-only',
+            ],
+            { isTty: false, surface: spy.surface },
+          ).pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, envProvider),
+            Effect.exit,
+          )
+          expect(badRoleExit._tag).toBe('Failure')
+
+          yield* runAnchorCliWith(
+            [
+              'config',
+              'role',
+              'firstmate',
+              'fm-main',
+            ],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+
+          const loadedSurface = yield* loadSurfaceConfig(anchorConfigDir)
+          expect(loadedSurface.herdr?.enabled).toBe(true)
+          expect(loadedSurface.herdr?.session).toBe('sayori')
+          expect(loadedSurface.roles?.firstmate).toBe('fm-main')
+          expect(Record.keys(loadedSurface.workspaces).sort()).toEqual(['alpha', 'beta'])
+          const presetsAfter = yield* fs.readFileString(path.join(anchorConfigDir, 'presets.json'))
+          expect(presetsAfter).toBe(presetsJson)
+
+          const badPresetOpenExit = yield* runAnchorCliWith(
+            [
+              'open',
+              'alpha',
+              '--preset',
+              'codex-only',
+              '--dry-run',
+            ],
+            { isTty: false, surface: spy.surface },
+          ).pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, envProvider),
+            Effect.exit,
+          )
+          expect(badPresetOpenExit._tag).toBe('Failure')
+
+          yield* runAnchorCliWith(
+            ['open', 'alpha', '--dry-run'],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+          expect(spy.opened.length).toBe(1)
+          expect(spy.opened[0]?.dryRun).toBe(true)
+          expect(spy.opened[0]?.piArgs).toEqual([
+            '--model',
+            'anthropic/claude-sonnet-4',
+            '--thinking',
+            'high',
+          ])
+
+          const nullSurface = makeNullTerminalSurface(spawner)
+          const localDry = yield* nullSurface.openOrFocusFirstmate({
+            workspaceId: yield* decodeWs('alpha'),
+            workspaceRoot: wsAlphaDir,
+            piArgs: ['--model', 'anthropic/claude-sonnet-4'],
+            alreadyOnline: false,
+            dryRun: true,
+          })
+          expect(localDry).toEqual({
+            _tag: 'DryRun',
+            command: 'pi --model anthropic/claude-sonnet-4',
+          })
+          const nullFocused = yield* nullSurface.focusStation({ workspaceRoot: wsAlphaDir, displayAgent: 'firstmate' })
+          expect(nullFocused).toBe(false)
+
+          yield* runAnchorCliWith(
+            ['open', 'alpha', '--no-attach'],
+            { isTty: true, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+          expect(spy.opened.length).toBe(2)
+          expect(spy.opened[1]?.alreadyOnline).toBe(false)
+          expect(spy.opened[1]?.herdrSession).toBe('sayori')
+
+          const wsAlphaId = yield* decodeWs('alpha')
+          const board = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Board' },
+          })
+          const leased = yield* board.rest.leaseAcquire({
+            params: { workspaceId: wsAlphaId },
+            payload: {
+              opId: yield* decodeOpId('op-fm-online'),
+              holderId: yield* decodeText('pi-fm-live'),
+              takeover: false,
+            },
+          })
+          expect(leased.acquired).toBe(true)
+          const fmClient = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Firstmate', leaseGen: leased.lease.leaseGen },
+          })
+          yield* fmClient.rest.presenceReport({
+            params: { workspaceId: wsAlphaId },
+            payload: { status: 'online' },
+          })
+
+          yield* runAnchorCliWith(
+            ['open', 'alpha'],
+            { isTty: true, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+          expect(spy.opened.length).toBe(3)
+          expect(spy.opened[2]?.alreadyOnline).toBe(true)
+
+          const outsideDir = path.join(sandbox, 'outside')
+          yield* fs.makeDirectory(outsideDir, { recursive: true })
+          const promptSeen: Array<string> = []
+          yield* runOpenWorkspace({
+            workspaceArg: Option.none(),
+            presetArg: Option.none(),
+            dryRun: false,
+            noAttach: true,
+            cwd: outsideDir,
+          }).pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, envProvider),
+            Effect.provideService(CliTty, { isTty: true }),
+            Effect.provideService(TerminalSurface, spy.surface),
+            Effect.provideService(CliSurfacePrompt, {
+              select: (message, choices) =>
+                Effect.sync(() => {
+                  promptSeen.push(message)
+                  const betaChoice = Array.findFirst(choices, c => Str.startsWith('beta')(c.title))
+                  return Option.map(betaChoice, c => c.value)
+                }),
+            }),
+          )
+          expect(promptSeen.length).toBe(1)
+          expect(spy.opened.length).toBe(4)
+          expect(spy.opened[3]?.workspaceId).toBe('beta')
+
+          yield* runAnchorCliWith(
+            ['home', '--from-herdr-active'],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+          expect(spy.focused.length).toBe(1)
+          expect(spy.focused[0]?.displayAgent).toBe('firstmate')
+          expect(spy.focused[0]?.herdrSession).toBe('sayori')
+
+          const alphaView = yield* board.rest.view({
+            params: { workspaceId: wsAlphaId },
+          })
+          const plainCrew = formatPlainCrewText(alphaView)
+          expect(plainCrew).toContain('Anchor Crew · alpha')
+          expect(plainCrew).toContain('Firstmate g')
+
+          yield* runAnchorCliWith(
+            ['crew', '-w', 'alpha', '--pretty'],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+
+          const surfaceFile = path.join(anchorConfigDir, SURFACE_CONFIG_FILENAME)
+          const corruptContent = '{not valid json'
+          yield* fs.writeFileString(surfaceFile, corruptContent)
+          const corruptExit = yield* loadSurfaceConfig(anchorConfigDir).pipe(Effect.exit)
+          expect(corruptExit._tag).toBe('Failure')
+          const stillCorrupt = yield* fs.readFileString(surfaceFile)
+          expect(stillCorrupt).toBe(corruptContent)
+        }),
+      ))
+
+    it.effect('enforces Crew TUI width/kinsoku/scroll invariants and real UDS board actions (Ask options, Deliver Accept/Reject/Evidence, NeedsRelay, Escape zero-mutation, Pi FocusMate)', () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem
+          const path = yield* Path.Path
+          const sandbox = yield* fs.makeTempDirectoryScoped({ prefix: 'anchor-surface-tui-' })
+          const runtimeDir = path.join(sandbox, 'runtime')
+          const wsRoot = path.join(sandbox, 'ws-tui')
+          yield* fs.makeDirectory(path.join(wsRoot, '.anchor'), { recursive: true })
+          const wsId = yield* decodeWs('ws-tui')
+          yield* fs.writeFileString(path.join(wsRoot, '.anchor', 'config.json'), `{"workspaceId":"${wsId}"}`)
+
+          const paths: AnchorRuntimePaths = {
+            runtimeDir,
+            socketPath: path.join(runtimeDir, 'anchor.sock'),
+            lockPath: path.join(runtimeDir, 'daemon.lock'),
+            workspacesFile: path.join(runtimeDir, 'workspaces.json'),
+          }
+          const daemonScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(daemonScope, Exit.void))
+          yield* Layer.buildWithScope(
+            makeAnchorDaemonLayer({
+              paths,
+              deliveryPort: makeHostDeliveryPort({
+                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                herdrEnabled: false,
+              }),
+            }),
+            daemonScope,
+          )
+
+          const board = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Board' },
+          })
+          yield* board.rest.workspaceOpen({
+            payload: { rootPath: yield* decodeText(wsRoot) },
+          })
+
+          const mateId = yield* decodeMateId('m-clean')
+          const trackId = yield* decodeTrackId('t-clean')
+          yield* board.rest.mateCreate({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-mate-clean'),
+              mateId,
+              mandate: yield* decodeText('数据清洗 Mate'),
+              standing: true,
+            },
+          })
+          yield* board.rest.trackOpen({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-open-t'),
+              trackId,
+              mateId,
+              title: yield* decodeText('超长中文清洗任务标题测试🚀验证全宽字符与标点禁则不会撑破任何终端宽度限制。'),
+              summary: yield* decodeText('正在进行第一阶段清洗，待确认是否保留异常值记录。'),
+            },
+          })
+          const attached = yield* board.rest.assignmentAttach({
+            params: { workspaceId: wsId, mateId },
+            payload: {
+              opId: yield* decodeOpId('op-disp-m'),
+              binding: {
+                _tag: 'Pi',
+                sessionFile: yield* decodeText(path.join(sandbox, 'm-clean.jsonl')),
+                herdrTabId: yield* decodeText('tab-pi-clean'),
+              },
+              instruction: yield* decodeText('开始清洗数据'),
+            },
+          })
+          const mateClient = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Mate', mateId, generation: attached.assignment.generation },
+          })
+
+          const askId = yield* decodeAskId('ask-opt')
+          yield* mateClient.rest.askOpen({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-ask-opt'),
+              askId,
+              trackId,
+              question: yield* decodeText('如何处理缺失电压的记录，是否直接丢弃还是插值补齐？'),
+              options: [
+                {
+                  id: yield* decodeId('drop'),
+                  label: yield* decodeText('直接丢弃异常行'),
+                  tradeoff: yield* decodeText('样本减少 2%，但避免引入伪造数据'),
+                },
+                {
+                  id: yield* decodeId('interp'),
+                  label: yield* decodeText('线性插值补齐'),
+                  tradeoff: yield* decodeText('保留完整时间序列，可能平滑峰值'),
+                },
+                {
+                  id: yield* decodeId('flag'),
+                  label: yield* decodeText('保留并附加缺失标记列'),
+                  tradeoff: yield* decodeText('下游模型需显式处理标志位'),
+                },
+              ],
+            },
+          })
+
+          const deliverId = yield* decodeDeliverId('del-1')
+          yield* mateClient.rest.deliverSubmit({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-del-1'),
+              deliverId,
+              trackId,
+              to: 'user',
+              body: yield* decodeText('已完成 10 万条清洗样本输出'),
+              evidence: [yield* decodeText('pytest 128 passed')],
+              assumptions: [
+                yield* decodeText('缺失值超过 30% 的站点整体剔除'),
+                yield* decodeText('时间戳统一转换为东八区 ISO 格式'),
+              ],
+            },
+          })
+
+          const relayMate = yield* decodeMateId('m-relay')
+          yield* board.rest.mateCreate({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-m-relay'),
+              mateId: relayMate,
+              mandate: yield* decodeText('外部伴生协助'),
+              standing: true,
+            },
+          })
+          yield* board.rest.assignmentAttach({
+            params: { workspaceId: wsId, mateId: relayMate },
+            payload: {
+              opId: yield* decodeOpId('op-att-relay'),
+              binding: {
+                _tag: 'AntigravityApp',
+                conversationId: yield* decodeText('conv-1'),
+                workspace: yield* decodeText(wsRoot),
+              },
+              instruction: yield* decodeText('人工接力验证项'),
+            },
+          })
+
+          const noticeClient = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'NoticeOnly' },
+          })
+          yield* noticeClient.rest.noticeEmit({
+            params: { workspaceId: wsId },
+            payload: {
+              noticeId: yield* decodeId('n-bg-1'),
+              kind: yield* decodeText('bg_exit'),
+              summary: yield* decodeText('后台下载任务已完成'),
+              evidence: yield* decodeText('exit=0'),
+            },
+          })
+
+          let viewBefore = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          for (let i = 0; i < 40; i++) {
+            if (Array.some(viewBefore.inbox, x => x._tag === 'WakeNeedsRelay'))
+              break
+            yield* Effect.sleep('20 millis')
+            viewBefore = yield* board.rest.view({
+              params: { workspaceId: wsId },
+            })
+          }
+
+          const state = createCrewBoardState(viewBefore)
+          expect(state.tab).toBe('inbox')
+          for (const width of [10, 40, 80, 120]) {
+            for (const theme of [ansiCrewTheme, plainCrewTheme]) {
+              const inboxLines = renderCrewBoardLines(state, width, theme)
+              for (const line of inboxLines)
+                expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+            }
+          }
+          const inboxRendered80 = Array.join(renderCrewBoardLines(state, 80, plainCrewTheme), '\n')
+          expect(inboxRendered80).toContain('ask-opt')
+          expect(inboxRendered80).toContain('del-1')
+          handleCrewBoardKey(state, ']')
+          renderCrewBoardLines(state, 40, plainCrewTheme)
+          expect(state.detailOffset).toBeGreaterThan(0)
+          handleCrewBoardKey(state, '[')
+
+          handleCrewBoardKey(state, '\t')
+          expect(state.tab).toBe('now')
+          for (const width of [10, 40, 80, 120]) {
+            for (const theme of [ansiCrewTheme, plainCrewTheme]) {
+              const nowLines = renderCrewBoardLines(state, width, theme)
+              for (const line of nowLines)
+                expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+            }
+          }
+          const nowRendered80 = Array.join(renderCrewBoardLines(state, 80, plainCrewTheme), '\n')
+          expect(nowRendered80).toContain('m-clean')
+          expect(nowRendered80).toContain('超长中文清洗任务标题测试')
+
+          const wrapped = wrapChineseKinsoku('数据清洗完成了）。但是还要核对一遍，确保没有遗漏！', 16)
+          for (const line of wrapped) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(16)
+            const first = [...line][0]
+            expect(['。', '，', '！', '？', '）']).not.toContain(first)
+          }
+
+          handleCrewBoardKey(state, '\t')
+          expect(handleCrewBoardKey(state, '\x1B[27u')).toEqual({ _tag: 'Close' })
+          expect(handleCrewBoardKey(state, '\x1B')).toEqual({ _tag: 'Close' })
+          const enterAction = handleCrewBoardKey(state, '\x1B[13u')
+          expect(enterAction?._tag).toBe('SelectInboxItem')
+
+          const cancelUi: CrewBoardPromptUi = {
+            select: () => Effect.succeedNone,
+            multiSelect: () => Effect.succeedNone,
+            input: () => Effect.succeedNone,
+            confirm: () => Effect.succeed(false),
+            notify: () => Effect.void,
+          }
+          const askInbox = Array.findFirst(viewBefore.inbox, i => i._tag === 'AskWaitingUser')
+          const deliverInbox0 = Array.findFirst(viewBefore.inbox, i => i._tag === 'DeliverWaitingUser')
+          const noticeInbox0 = Array.findFirst(viewBefore.inbox, i => i._tag === 'NoticeUnacked')
+          expect(Option.isSome(askInbox)).toBe(true)
+          expect(Option.isSome(deliverInbox0)).toBe(true)
+          expect(Option.isSome(noticeInbox0)).toBe(true)
+
+          if (Option.isSome(askInbox)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewBefore,
+              action: { _tag: 'SelectInboxItem', item: askInbox.value },
+              ui: cancelUi,
+            })
+          }
+          if (Option.isSome(deliverInbox0)) {
+            let selectStep = 0
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewBefore,
+              action: { _tag: 'SelectInboxItem', item: deliverInbox0.value },
+              ui: {
+                select: (_t, choices) => {
+                  selectStep += 1
+                  return selectStep === 1
+                    ? Effect.succeed(Option.fromUndefinedOr(choices[0]))
+                    : Effect.succeedNone
+                },
+                input: () => Effect.succeedNone,
+                confirm: () => Effect.succeed(false),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          if (Option.isSome(noticeInbox0)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewBefore,
+              action: { _tag: 'SelectInboxItem', item: noticeInbox0.value },
+              ui: cancelUi,
+            })
+          }
+          yield* executeCrewBoardAction({
+            client: board,
+            workspaceId: wsId,
+            view: viewBefore,
+            action: { _tag: 'QuickWake', mateId },
+            ui: cancelUi,
+          })
+          const viewAfterCancel = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          expect(viewAfterCancel.revision).toBe(viewBefore.revision)
+
+          if (Option.isSome(askInbox)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewAfterCancel,
+              action: { _tag: 'SelectInboxItem', item: askInbox.value },
+              ui: {
+                select: (_t, choices) => Effect.succeed(Option.fromUndefinedOr(choices[0])),
+                input: () => Effect.succeedSome('确认直接丢弃'),
+                confirm: () => Effect.succeed(true),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          const viewAfterAsk = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const answeredAsk = Array.findFirst(viewAfterAsk.asks, a => a.askId === askId)
+          expect(Option.isSome(answeredAsk)).toBe(true)
+          if (Option.isSome(answeredAsk) && answeredAsk.value.state._tag === 'Answered') {
+            expect(answeredAsk.value.state.reply.selectedOptionId).toBe('drop')
+            expect(answeredAsk.value.state.reply.quote).toBe('确认直接丢弃')
+          }
+
+          const deliverInbox = Array.findFirst(viewAfterAsk.inbox, i => i._tag === 'DeliverWaitingUser')
+          expect(Option.isSome(deliverInbox)).toBe(true)
+          if (Option.isSome(deliverInbox)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewAfterAsk,
+              action: { _tag: 'SelectInboxItem', item: deliverInbox.value },
+              ui: {
+                select: (_t, choices) => Effect.succeed(Option.fromUndefinedOr(choices[2])),
+                input: () => Effect.succeedSome('请补充缺失率分布直方图'),
+                confirm: () => Effect.succeed(true),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          const viewAfterEv = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const delAfterEv = Array.findFirst(viewAfterEv.delivers, d => d.deliverId === deliverId)
+          expect(Option.isSome(delAfterEv) && delAfterEv.value.state._tag === 'Open' && delAfterEv.value.state.currentTurn === 'mate').toBe(true)
+
+          yield* mateClient.rest.deliverEvidence({
+            params: { workspaceId: wsId, deliverId },
+            payload: {
+              _tag: 'Provide',
+              opId: yield* decodeOpId('op-ev-provide'),
+              note: yield* decodeText('已补全分布统计'),
+              evidence: [yield* decodeText('missing_rate_hist.csv')],
+            },
+          })
+
+          const viewBeforeAccept = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const deliverForAccept = Array.findFirst(viewBeforeAccept.inbox, i => i._tag === 'DeliverWaitingUser')
+          expect(Option.isSome(deliverForAccept)).toBe(true)
+          if (Option.isSome(deliverForAccept)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewBeforeAccept,
+              action: { _tag: 'SelectInboxItem', item: deliverForAccept.value },
+              ui: {
+                select: (_t, choices) => Effect.succeed(Option.fromUndefinedOr(choices[0])),
+                multiSelect: (_t, choices) => Effect.succeedSome([choices[0]!]),
+                input: () => Effect.succeedSome('数据质量达标，通过'),
+                confirm: () => Effect.succeed(true),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          const viewAfterDeliver = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const settledDeliver = Array.findFirst(viewAfterDeliver.delivers, d => d.deliverId === deliverId)
+          expect(Option.isSome(settledDeliver)).toBe(true)
+          expect(Option.isSome(settledDeliver) && settledDeliver.value.state._tag === 'Accepted').toBe(true)
+          const promotedDecisions = yield* board.rest.decisionList({
+            params: { workspaceId: wsId },
+            query: { trackId, heavyOnly: 'true' },
+          })
+          expect(promotedDecisions.decisions.length).toBe(1)
+          expect(promotedDecisions.decisions[0]?.quote).toBe('缺失值超过 30% 的站点整体剔除')
+          expect(promotedDecisions.decisions[0]?.heavy).toBe(true)
+
+          const deliver2Id = yield* decodeDeliverId('del-2')
+          yield* mateClient.rest.deliverSubmit({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-del-2'),
+              deliverId: deliver2Id,
+              trackId,
+              to: 'user',
+              body: yield* decodeText('第二批待退回交付'),
+              evidence: [],
+              assumptions: [],
+            },
+          })
+          const viewForReject = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const del2Inbox = Array.findFirst(
+            viewForReject.inbox,
+            i => i._tag === 'DeliverWaitingUser' && i.deliverId === deliver2Id,
+          )
+          expect(Option.isSome(del2Inbox)).toBe(true)
+          if (Option.isSome(del2Inbox)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewForReject,
+              action: { _tag: 'SelectInboxItem', item: del2Inbox.value },
+              ui: {
+                select: (_t, choices) => Effect.succeed(Option.fromUndefinedOr(choices[1])),
+                input: () => Effect.succeedSome('缺少边界样本验证'),
+                confirm: () => Effect.succeed(true),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          const viewAfterReject = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const rejectedDeliver = Array.findFirst(viewAfterReject.delivers, d => d.deliverId === deliver2Id)
+          expect(Option.isSome(rejectedDeliver) && rejectedDeliver.value.state._tag === 'Rejected').toBe(true)
+
+          const relayInbox = Array.findFirst(viewAfterReject.inbox, i => i._tag === 'WakeNeedsRelay')
+          expect(Option.isSome(relayInbox)).toBe(true)
+          if (Option.isSome(relayInbox)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewAfterReject,
+              action: { _tag: 'SelectInboxItem', item: relayInbox.value },
+              ui: {
+                select: () => Effect.succeedNone,
+                input: () => Effect.succeedNone,
+                confirm: () => Effect.succeed(true),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          const viewAfterRelay = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          expect(Array.some(viewAfterRelay.inbox, i => i._tag === 'WakeNeedsRelay')).toBe(false)
+
+          const noticeInbox = Array.findFirst(viewAfterRelay.inbox, i => i._tag === 'NoticeUnacked')
+          if (Option.isSome(noticeInbox)) {
+            yield* executeCrewBoardAction({
+              client: board,
+              workspaceId: wsId,
+              view: viewAfterRelay,
+              action: { _tag: 'SelectInboxItem', item: noticeInbox.value },
+              ui: {
+                select: () => Effect.succeedNone,
+                input: () => Effect.succeedNone,
+                confirm: () => Effect.succeed(true),
+                notify: () => Effect.void,
+              },
+            })
+          }
+          const viewAfterNotice = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          expect(viewAfterNotice.notices.length).toBe(0)
+
+          const focusCalls: Array<{ readonly id: string, readonly tabId: string | undefined }> = []
+          const focusRes = yield* executeCrewBoardAction({
+            client: board,
+            workspaceId: wsId,
+            view: viewAfterNotice,
+            action: { _tag: 'FocusMate', mateId },
+            ui: cancelUi,
+            onFocusMate: (id, tabId) =>
+              Effect.sync(() => {
+                focusCalls.push({ id, tabId })
+                return true
+              }),
+          })
+          expect(focusRes.closeAfter).toBe(true)
+          expect(focusCalls).toEqual([
+            { id: mateId, tabId: 'tab-pi-clean' },
+          ])
+
+          yield* executeCrewBoardAction({
+            client: board,
+            workspaceId: wsId,
+            view: viewAfterNotice,
+            action: { _tag: 'QuickWake', mateId },
+            ui: {
+              select: () => Effect.succeedNone,
+              input: () => Effect.succeedSome('补跑一下回归抽查'),
+              confirm: () => Effect.succeed(true),
+              notify: () => Effect.void,
+            },
+          })
+          const viewAfterWake = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const mView = Array.findFirst(viewAfterWake.mates, m => m.mate.mateId === mateId)
+          expect(Option.isSome(mView) && mView.value.wakes.length >= 2).toBe(true)
+        }),
+      ))
+
+    it.effect('auto-discovers workspace on bare pi, synchronously activates role tools, yields Observer, reports Herdr label, notifies on Nudge, and live-refreshes Pi /crew over SSE', () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem
+          const path = yield* Path.Path
+          const sandbox = yield* fs.makeTempDirectoryScoped({ prefix: 'anchor-surface-pi-' })
+          const runtimeDir = path.join(sandbox, 'runtime')
+          const configHome = path.join(sandbox, 'xdg-config')
+          const wsRoot = path.join(sandbox, 'ws-pi')
+          const nestedDir = path.join(wsRoot, 'packages', 'sub')
+          const outsideDir = path.join(sandbox, 'plain-dir')
+          yield* fs.makeDirectory(path.join(wsRoot, '.anchor'), { recursive: true })
+          yield* fs.makeDirectory(nestedDir, { recursive: true })
+          yield* fs.makeDirectory(outsideDir, { recursive: true })
+          const wsId = yield* decodeWs('ws-pi')
+          yield* fs.writeFileString(path.join(wsRoot, '.anchor', 'config.json'), `{"workspaceId":"${wsId}"}`)
+
+          const paths: AnchorRuntimePaths = {
+            runtimeDir,
+            socketPath: path.join(runtimeDir, 'anchor.sock'),
+            lockPath: path.join(runtimeDir, 'daemon.lock'),
+            workspacesFile: path.join(runtimeDir, 'workspaces.json'),
+          }
+          const daemonScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(daemonScope, Exit.void))
+          yield* Layer.buildWithScope(
+            makeAnchorDaemonLayer({
+              paths,
+              deliveryPort: makeHostDeliveryPort({
+                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                herdrEnabled: false,
+              }),
+            }),
+            daemonScope,
+          )
+
+          const envLayerWithPane = Layer.succeed(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromEnv({
+              env: {
+                ANCHOR_RUNTIME: runtimeDir,
+                XDG_CONFIG_HOME: configHome,
+                HERDR_PANE_ID: 'pane-fm-1',
+              },
+            }),
+          )
+
+          const spy1 = makeMemoryTerminalSurface({ enabled: true })
+          const host1 = makeFakePiHost({
+            cwd: nestedDir,
+            sessionFile: path.join(sandbox, 's1.jsonl'),
+            customAction: { _tag: 'FocusFirstmate' },
+          })
+          anchorPiExtension(host1.pi, { surface: spy1.surface, extraLayer: envLayerWithPane })
+          yield* Effect.addFinalizer(() =>
+            host1.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
+          )
+          yield* host1.emit('session_start')
+
+          expect(host1.getActiveTools()).toContain('read')
+          expect(host1.getActiveTools()).toContain('bash')
+          expect(host1.getActiveTools()).toContain('anchor_wake')
+          expect(host1.getActiveTools()).toContain('anchor_bg_run')
+          expect(host1.getActiveTools()).not.toContain('anchor_mate_update')
+          expect(host1.getActiveTools()).not.toContain('anchor_deliver_submit')
+
+          for (let i = 0; i < 40; i++) {
+            if (spy1.reportedLabels.length > 0)
+              break
+            yield* Effect.sleep('20 millis')
+          }
+          expect(spy1.reportedLabels).toEqual([
+            { paneId: 'pane-fm-1', displayAgent: 'firstmate' },
+          ])
+
+          let overlayCycles = 0
+          const spy2 = makeMemoryTerminalSurface({ enabled: true })
+          const host2 = makeFakePiHost({
+            cwd: wsRoot,
+            sessionFile: path.join(sandbox, 's2.jsonl'),
+            deferCustomClose: true,
+            onSelect: (_title, choices) => choices[0],
+            onInput: () => '通过 SSE 刷新后直接选选项',
+          })
+          anchorPiExtension(host2.pi, { surface: spy2.surface, extraLayer: envLayerWithPane })
+          yield* Effect.addFinalizer(() =>
+            host2.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
+          )
+          yield* host2.emit('session_start')
+
+          expect(host2.getActiveTools()).toEqual(['read', 'bash', 'anchor_view'])
+          expect(spy2.reportedLabels.length).toBe(0)
+
+          const spy3 = makeMemoryTerminalSurface({ enabled: true })
+          const host3 = makeFakePiHost({
+            cwd: outsideDir,
+            sessionFile: path.join(sandbox, 's3.jsonl'),
+          })
+          anchorPiExtension(host3.pi, { surface: spy3.surface, extraLayer: envLayerWithPane })
+          yield* Effect.addFinalizer(() =>
+            host3.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
+          )
+          yield* host3.emit('session_start')
+          expect(host3.getActiveTools()).toEqual(['read', 'bash'])
+
+          const crewCmd2 = host2.commands.crew
+          expect(crewCmd2).toBeDefined()
+          const overlayPromise = crewCmd2!.handler('', host2.ctx)
+          for (let i = 0; i < 40; i++) {
+            if (host2.getOverlayOpenCount() >= 1)
+              break
+            yield* Effect.sleep('20 millis')
+          }
+          expect(host2.getOverlayOpenCount()).toBe(1)
+
+          const board = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Board' },
+          })
+          const mateId = yield* decodeMateId('m-nudge')
+          yield* board.rest.mateCreate({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-m-nudge'),
+              mateId,
+              mandate: yield* decodeText('Nudge trigger mate'),
+              standing: true,
+            },
+          })
+          const disp = yield* board.rest.assignmentAttach({
+            params: { workspaceId: wsId, mateId },
+            payload: {
+              opId: yield* decodeOpId('op-d-nudge'),
+              binding: { _tag: 'Pi', sessionFile: yield* decodeText(path.join(sandbox, 'm-nudge.jsonl')) },
+              instruction: yield* decodeText('Trigger user ask'),
+            },
+          })
+          const mateClient = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Mate', mateId, generation: disp.assignment.generation },
+          })
+          const askNudgeId = yield* decodeAskId('ask-nudge')
+          yield* mateClient.rest.askOpen({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-ask-nudge'),
+              askId: askNudgeId,
+              question: yield* decodeText('需要确认是否继续执行？'),
+              options: [
+                {
+                  id: yield* decodeId('go'),
+                  label: yield* decodeText('立即继续'),
+                  tradeoff: yield* decodeText('直接进入下一步'),
+                },
+              ],
+            },
+          })
+
+          for (let i = 0; i < 60; i++) {
+            const rendered = Array.join(host2.renderCurrentOverlay(80), '\n')
+            if (spy1.notifications.length > 0 && Str.includes('Inbox (1)')(rendered))
+              break
+            yield* Effect.sleep('50 millis')
+          }
+          expect(spy1.notifications.length).toBeGreaterThanOrEqual(1)
+          expect(spy1.notifications[0]?.title).toBe('Anchor')
+          expect(host2.getRenderRequests()).toBeGreaterThanOrEqual(1)
+          host2.sendOverlayInput('\t')
+          expect(Array.join(host2.renderCurrentOverlay(80), '\n')).toContain('ask-nudge')
+
+          host2.sendOverlayInput('\r')
+          for (let i = 0; i < 60; i++) {
+            if (host2.getOverlayOpenCount() >= 2)
+              break
+            yield* Effect.sleep('25 millis')
+          }
+          expect(host2.getOverlayOpenCount()).toBe(2)
+
+          const afterOverlayAsk = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const answered = Array.findFirst(afterOverlayAsk.asks, a => a.askId === askNudgeId && a.state._tag === 'Answered')
+          expect(Option.isSome(answered)).toBe(true)
+          if (Option.isSome(answered) && answered.value.state._tag === 'Answered') {
+            overlayCycles = 1
+            expect(answered.value.state.reply.selectedOptionId).toBe('go')
+          }
+          expect(overlayCycles).toBe(1)
+          host2.sendOverlayInput('\x1B')
+          yield* Effect.promise(() => overlayPromise)
+
+          const crewCmd = host1.commands.crew
+          expect(crewCmd).toBeDefined()
+          if (crewCmd !== undefined)
+            yield* Effect.promise(() => crewCmd.handler('', host1.ctx))
+          expect(spy1.focused.length).toBe(1)
+          expect(spy1.focused[0]?.displayAgent).toBe('firstmate')
+        }),
+      ))
+
+    it.effect('validates Herdr snapshot/context parsing, agent name sanitization, station tab matching, and official plugins/herdr/herdr-plugin.toml manifest', () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const sampleSnapshot = `{"result":{"snapshot":{"focused_pane_id":"p1","workspaces":[{"workspace_id":"w1","label":"firstmate"}],"panes":[{"workspace_id":"w1","tab_id":"tab-fm","pane_id":"p1","cwd":"/ws/alpha","foreground_cwd":"/ws/alpha/src","display_agent":"firstmate"},{"workspace_id":"w1","tab_id":"tab-m1","pane_id":"p2","cwd":"/ws/alpha","display_agent":"m-data"},{"workspace_id":"w1","tab_id":"tab-other","pane_id":"p3","cwd":"/ws/beta","display_agent":"firstmate"}],"agents":[{"workspace_id":"w1","tab_id":"tab-m2","pane_id":"p4","display_agent":"m-pending","launch_pending":true}]}}}`
+        const parsed = parseHerdrSnapshotJson(sampleSnapshot)
+        expect(Option.isSome(parsed)).toBe(true)
+        if (Option.isSome(parsed)) {
+          expect(parsed.value.focused_pane_id).toBe('p1')
+          expect(
+            matchStationTabInSnapshot(parsed.value, {
+              workspaceRoot: '/ws/alpha',
+              displayAgent: 'firstmate',
+            }),
+          ).toEqual(Option.some('tab-fm'))
+          expect(
+            matchStationTabInSnapshot(parsed.value, {
+              workspaceRoot: '/ws/alpha',
+              displayAgent: 'ignored',
+              herdrTabId: 'tab-m1',
+            }),
+          ).toEqual(Option.some('tab-m1'))
+          expect(
+            matchStationTabInSnapshot(parsed.value, {
+              workspaceRoot: '/ws/alpha',
+              displayAgent: 'm-pending',
+            }),
+          ).toEqual(Option.none())
+        }
+        expect(parseHerdrSnapshotJson('not-json')).toEqual(Option.none())
+
+        const parsedCtx = parseHerdrPluginContextJson(`{"focused_pane_id":"p1","focused_pane_cwd":"/ws/alpha/sub","workspace_cwd":"/ws/alpha"}`)
+        expect(Option.isSome(parsedCtx)).toBe(true)
+        if (Option.isSome(parsedCtx)) {
+          expect(parsedCtx.value.focused_pane_cwd).toBe('/ws/alpha/sub')
+          expect(parsedCtx.value.focused_pane_id).toBe('p1')
+        }
+
+        const sanitizedName = toHerdrAgentName('My.Workspace:With.Very.Long.Name.1234567890')
+        expect(sanitizedName.length).toBeLessThanOrEqual(32)
+        expect(sanitizedName).toMatch(/^[a-z][a-z0-9_-]{0,31}$/)
+
+        const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+        const pluginDir = path.join(repoRoot, 'plugins', 'herdr')
+        const manifestPath = path.join(pluginDir, 'herdr-plugin.toml')
+        const manifest = yield* fs.readFileString(manifestPath)
+        expect(manifest).toContain('id = "anchor"')
+        expect(manifest).toContain('min_herdr_version = "0.9.0"')
+        expect(manifest).toContain('[[panes]]')
+        expect(manifest).toContain('placement = "popup"')
+        expect(manifest).toContain('[[actions]]')
+        expect(manifest).toContain('id = "crew"')
+        expect(manifest).toContain('id = "home"')
+        expect(manifest).not.toContain('config.toml')
+
+        const pluginFiles = yield* fs.readDirectory(pluginDir)
+        expect(pluginFiles).toEqual(['herdr-plugin.toml'])
+      }))
+  })
+})

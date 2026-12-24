@@ -31,6 +31,7 @@ export type PiToolRole
 export interface RegisterPiToolsOptions {
   readonly pi: ExtensionAPI
   readonly mode?: 'firstmate' | 'mate' | 'all' | undefined
+  readonly defaultActive?: boolean | undefined
   readonly getContext: () => Option.Option<{
     readonly socketPath: string
     readonly workspaceId: WorkspaceId
@@ -215,6 +216,9 @@ export function makePiToolRegistry(options: RegisterPiToolsOptions, registered: 
       label,
       description,
       parameters,
+      ...(options.defaultActive !== undefined
+        ? { defaultActive: options.defaultActive }
+        : {}),
       execute: (_id, params) =>
         runEffect(handler(params as Record<string, unknown>)).then(textResult),
     })

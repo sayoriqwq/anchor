@@ -1,10 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
-import type { CrewBoardAction } from './crew-tui'
+import type { TerminalSurfaceShape } from '../surface/terminal'
+import type { CrewBoardPromptUi } from '../tui/board-actions'
+import type { CrewBoardAction, CrewBoardTheme, CrewThemeColor } from '../tui/crew-view'
 import type { PiToolRole } from './tools'
 import type { Generation, WorkspaceId } from '@/wire'
 import { pid } from 'node:process'
 import { NodeServices } from '@effect/platform-node'
-import { Array, Clock, Config, Effect, Fiber, FileSystem, Layer, ManagedRuntime, Option, Path, Random, Schema, String } from 'effect'
+import { Array, Clock, Config, Effect, Fiber, Layer, ManagedRuntime, Option, Predicate, Random, Schema, Stream, String } from 'effect'
 import {
   AnchorPathsEnvLayer,
   GenerationFromString,
@@ -12,26 +14,36 @@ import {
   MateId,
   OpId,
   resolveAnchorPaths,
-  STRICT_PARSE_OPTIONS,
   Text,
-  WorkspaceConfig,
   WorkspaceId as WorkspaceIdSchema,
 } from '@/wire'
-import { createCrewBoardComponent } from './crew-tui'
-import { registerAnchorPiTools } from './tools'
+import {
+  discoverWorkspaceConfig,
+  EMPTY_SURFACE_CONFIG,
+  loadSurfaceConfig,
+  resolveEffectiveHerdrSession,
+} from '../surface/config'
+import { makeHerdrTerminalSurface } from '../surface/terminal'
+import { executeCrewBoardAction } from '../tui/board-actions'
+import { ansiCrewTheme, createCrewBoardComponent } from '../tui/crew-view'
+import { anchorToolNamesForRole, registerAnchorPiTools } from './tools'
 import { runPiFirstmateWakeSubscription, runPiWakeSubscription } from './wake-consumer'
 
-const WorkspaceConfigJson = Schema.fromJsonString(WorkspaceConfig)
-const decodeWorkspaceConfig = Schema.decodeUnknownEffect(WorkspaceConfigJson, STRICT_PARSE_OPTIONS)
 const decodeTextOption = Schema.decodeUnknownOption(Text)
 const decodeOpId = Schema.decodeEffect(OpId)
 const decodeText = Schema.decodeEffect(Text)
+
+export interface AnchorPiExtensionOptions {
+  readonly surface?: TerminalSurfaceShape | undefined
+  readonly extraLayer?: Layer.Layer<never> | undefined
+}
 
 type ExtensionModeConfig
   = | {
     readonly mode: 'firstmate'
     readonly workspaceId: WorkspaceId
     readonly holderId: string | undefined
+    readonly autoDiscovered?: boolean | undefined
   }
   | {
     readonly mode: 'mate'
@@ -41,7 +53,7 @@ type ExtensionModeConfig
     readonly expectedSessionFile: string | undefined
   }
 
-const readExtensionConfig: Effect.Effect<
+const readExplicitExtensionConfig: Effect.Effect<
   Option.Option<ExtensionModeConfig>,
   Config.ConfigError | Schema.SchemaError
 > = Effect.gen(function* () {
@@ -77,60 +89,120 @@ const readExtensionConfig: Effect.Effect<
   })
 })
 
-const findMatchingWorkspaceRoot = Effect.fn('hosts/pi/findMatchingWorkspaceRoot')(function* (
-  startDir: string,
-  expectedWorkspaceId: WorkspaceId,
-) {
-  const fs = yield* FileSystem.FileSystem
-  const path = yield* Path.Path
-  let current = path.resolve(startDir)
-
-  while (true) {
-    const configPath = path.join(current, '.anchor', 'config.json')
-    const exists = yield* fs.exists(configPath).pipe(Effect.orElseSucceed(() => false))
-    if (exists) {
-      const raw = yield* fs.readFileString(configPath).pipe(Effect.orElseSucceed(() => ''))
-      const parsed = yield* decodeWorkspaceConfig(raw).pipe(Effect.option)
-      if (Option.isSome(parsed) && parsed.value.workspaceId === expectedWorkspaceId)
-        return Option.some(current)
-    }
-    const parent = path.dirname(current)
-    if (parent === current)
-      return Option.none<string>()
-    current = parent
-  }
+const makeUniqueOpId = Effect.fnUntraced(function* (prefix: string) {
+  const now = yield* Clock.currentTimeMillis
+  const nonce = yield* Random.nextIntBetween(0, 1_679_616)
+  return yield* decodeOpId(`${prefix}-${now}-${pid}-${nonce.toString(36)}`)
 })
 
-function makeUniqueOpId(prefix: string) {
-  return Effect.gen(function* () {
-    const now = yield* Clock.currentTimeMillis
-    const nonce = yield* Random.nextIntBetween(0, 1_679_616)
-    return yield* decodeOpId(`${prefix}-${now}-${pid}-${nonce.toString(36)}`)
-  })
+function syncAnchorActiveTools(
+  pi: ExtensionAPI,
+  registeredTools: ReadonlyArray<string>,
+  role: PiToolRole | undefined,
+): void {
+  if (!Predicate.isFunction(pi.getActiveTools) || !Predicate.isFunction(pi.setActiveTools))
+    return
+  const registeredSet = new Set(registeredTools)
+  const currentActive = pi.getActiveTools()
+  const nonAnchor = Array.filter(currentActive, name => !registeredSet.has(name))
+  const desiredAnchor = Array.filter(anchorToolNamesForRole(role), name => registeredSet.has(name))
+  pi.setActiveTools([
+    ...nonAnchor,
+    ...desiredAnchor,
+  ])
 }
 
-export default function anchorPiExtension(pi: ExtensionAPI): void {
-  const runtime = ManagedRuntime.make(Layer.merge(AnchorPathsEnvLayer, NodeServices.layer))
+interface PiThemeLike {
+  readonly fg?: unknown
+  readonly bold?: unknown
+}
+
+function adaptPiTheme(theme: unknown): CrewBoardTheme {
+  if (!Predicate.isObject(theme))
+    return ansiCrewTheme
+  const candidate = theme as PiThemeLike
+  if (!Predicate.isFunction(candidate.fg) || !Predicate.isFunction(candidate.bold))
+    return ansiCrewTheme
+  const fgFn = candidate.fg.bind(candidate) as (color: string, text: string) => string
+  const boldFn = candidate.bold.bind(candidate) as (text: string) => string
+  return {
+    fg: (color: CrewThemeColor, text: string) => {
+      try {
+        return fgFn(color, text)
+      }
+      catch {
+        return ansiCrewTheme.fg(color, text)
+      }
+    },
+    bold: (text: string) => {
+      try {
+        return boldFn(text)
+      }
+      catch {
+        return ansiCrewTheme.bold(text)
+      }
+    },
+  }
+}
+
+function makePiPromptUi(ctx: ExtensionContext): CrewBoardPromptUi {
+  return {
+    select: (title, choices) =>
+      Effect.promise(() => ctx.ui.select(title, [...choices])).pipe(
+        Effect.map(Option.fromUndefinedOr),
+        Effect.orElseSucceed(() => Option.none<string>()),
+      ),
+    input: (title, placeholder) =>
+      Effect.promise(() => ctx.ui.input(title, placeholder)).pipe(
+        Effect.map(Option.fromUndefinedOr),
+        Effect.orElseSucceed(() => Option.none<string>()),
+      ),
+    confirm: (title, message) =>
+      Effect.promise(() => ctx.ui.confirm(title, message)).pipe(
+        Effect.orElseSucceed(() => false),
+      ),
+    notify: (message, level) =>
+      Effect.sync(() => {
+        ctx.ui.notify(message, level)
+      }),
+  }
+}
+
+interface TuiRenderHandle {
+  readonly requestRender?: ((force?: boolean) => void) | undefined
+}
+
+export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiExtensionOptions): void {
+  const baseLayer = Layer.merge(AnchorPathsEnvLayer, NodeServices.layer)
+  const finalLayer = options?.extraLayer !== undefined
+    ? Layer.merge(baseLayer, options.extraLayer)
+    : baseLayer
+  const runtime = ManagedRuntime.make(finalLayer)
+
   let activeFiber: Fiber.Fiber<void, never> | undefined
   let lifecycleQueue: Promise<void> = Promise.resolve()
   let activeToken = 0
   let activeToolContext: Option.Option<{
     readonly socketPath: string
     readonly workspaceId: WorkspaceId
+    readonly workspaceRoot: string
     readonly cwd: string
+    readonly herdrSession: string | undefined
+    readonly surface: TerminalSurfaceShape
     readonly role: PiToolRole
   }> = Option.none()
 
   const initialCfg = runtime.runSync(
-    readExtensionConfig.pipe(Effect.orElseSucceed(() => Option.none<ExtensionModeConfig>())),
+    readExplicitExtensionConfig.pipe(Effect.orElseSucceed(() => Option.none<ExtensionModeConfig>())),
   )
   const initialMode = Option.isSome(initialCfg)
     ? initialCfg.value.mode
     : 'all'
 
-  registerAnchorPiTools({
+  const registeredTools = registerAnchorPiTools({
     pi,
     mode: initialMode,
+    defaultActive: initialMode !== 'all',
     getContext: () => activeToolContext,
     isSessionActive: () => Option.isSome(activeToolContext) && activeToolContext.value.role._tag !== 'Observer',
     runEffect: eff => runtime.runPromise(eff),
@@ -145,6 +217,7 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
         return Promise.resolve()
       }
       const toolCtx = toolCtxOpt.value
+      const promptUi = makePiPromptUi(ctx)
 
       const withBoardClient = <A, E>(
         run: (client: Effect.Success<ReturnType<typeof makeScopedAnchorUdsClient>>) => Effect.Effect<A, E>,
@@ -178,218 +251,105 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
             return Promise.resolve()
           }
 
+          let latestView = view
+          let closed = false
+          let overlaySseFiber: Fiber.Fiber<void, never> | undefined
+          let stopPromise: Promise<void> | undefined
+          const stopOverlaySse = (): Promise<void> => {
+            closed = true
+            if (stopPromise !== undefined)
+              return stopPromise
+            const running = overlaySseFiber
+            overlaySseFiber = undefined
+            if (running === undefined)
+              return Promise.resolve()
+            stopPromise = runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
+            return stopPromise
+          }
+
           return ctx.ui
-            .custom<CrewBoardAction>((_tui, _theme, _kb, done) =>
-              createCrewBoardComponent(view, (action) => {
-                done(action)
-              }),
-            )
+            .custom<CrewBoardAction>((tui, theme, _kb, done) => {
+              const component = createCrewBoardComponent(
+                view,
+                (action) => {
+                  void stopOverlaySse()
+                  done(action)
+                },
+                adaptPiTheme(theme),
+              )
+              const tuiHandle = Predicate.isObject(tui)
+                ? (tui as TuiRenderHandle)
+                : undefined
+
+              overlaySseFiber = runtime.runFork(
+                Effect.scoped(
+                  Effect.gen(function* () {
+                    const client = yield* makeScopedAnchorUdsClient({
+                      socketPath: toolCtx.socketPath,
+                      caller: { _tag: 'Board' },
+                    })
+                    const stream = yield* client.events.subscribe({
+                      params: { workspaceId: toolCtx.workspaceId },
+                      query: { role: 'board' },
+                    })
+                    yield* Stream.runForEach(stream, event =>
+                      Effect.gen(function* () {
+                        if (closed || event._tag !== 'Invalidated')
+                          return
+                        const latest = yield* client.rest.view({
+                          params: { workspaceId: toolCtx.workspaceId },
+                        }).pipe(Effect.option)
+                        if (Option.isSome(latest) && !closed) {
+                          latestView = latest.value
+                          component.updateView(latest.value)
+                          if (tuiHandle !== undefined && Predicate.isFunction(tuiHandle.requestRender))
+                            tuiHandle.requestRender()
+                        }
+                      }))
+                  }),
+                ).pipe(Effect.orElseSucceed(() => undefined)),
+              )
+
+              return component
+            })
+            .finally(() => stopOverlaySse())
             .then((action): Promise<void> => {
               if (action._tag === 'Close')
                 return Promise.resolve()
               if (action._tag === 'Refresh')
                 return runBoardLoop()
 
-              if (action._tag === 'QuickWake') {
-                return ctx.ui
-                  .input(`Direct wake to ${action.mateId}`, 'Enter user message...')
-                  .then((raw) => {
-                    const trimmed = raw !== undefined
-                      ? String.trim(raw)
-                      : ''
-                    if (trimmed.length === 0)
-                      return undefined
-                    return withBoardClient(client =>
-                      Effect.gen(function* () {
-                        const opId = yield* makeUniqueOpId('crew-wake')
-                        const userQuote = yield* decodeText(trimmed)
-                        yield* client.rest.wakeSend({
-                          params: { workspaceId: toolCtx.workspaceId },
-                          payload: {
-                            opId,
-                            target: { _tag: 'Mate', mateId: action.mateId },
-                            userQuote,
-                          },
-                        })
-                      }),
-                    ).then(() => {
-                      ctx.ui.notify(`Wake queued for ${action.mateId}`, 'info')
-                    })
-                  })
-                  .catch(err => ctx.ui.notify(`Wake failed: ${globalThis.String(err)}`, 'error'))
-                  .then(() => runBoardLoop())
-              }
-
-              const item = action.item
-              if (item._tag === 'AskWaitingUser') {
-                const fullAsk = Array.findFirst(view.asks, a => a.askId === item.askId)
-                const expectedVersion = Option.isSome(fullAsk)
-                  ? fullAsk.value.version
-                  : (1 as Generation)
-                return ctx.ui
-                  .input(`Reply to Ask ${item.askId}: ${item.question}`, 'Your reply...')
-                  .then((raw) => {
-                    const trimmed = raw !== undefined
-                      ? String.trim(raw)
-                      : ''
-                    if (trimmed.length === 0)
-                      return undefined
-                    return withBoardClient(client =>
-                      Effect.gen(function* () {
-                        const opId = yield* makeUniqueOpId('crew-ask-reply')
-                        const quote = yield* decodeText(trimmed)
-                        yield* client.rest.askReply({
-                          params: { workspaceId: toolCtx.workspaceId, askId: item.askId },
-                          payload: { opId, expectedVersion, quote },
-                        })
-                      }),
-                    ).then(() => {
-                      ctx.ui.notify(`Replied to Ask ${item.askId}`, 'info')
-                    })
-                  })
-                  .catch(err => ctx.ui.notify(`Ask reply failed: ${globalThis.String(err)}`, 'error'))
-                  .then(() => runBoardLoop())
-              }
-
-              if (item._tag === 'DeliverWaitingUser') {
-                return ctx.ui
-                  .select(`Deliver ${item.deliverId} (${item.trackId})`, [
-                    'Accept',
-                    'Reject',
-                    'Request Evidence',
-                    'Cancel',
-                  ])
-                  .then((choice): Promise<void> => {
-                    if (choice === undefined || choice === 'Cancel')
-                      return Promise.resolve()
-                    if (choice === 'Accept') {
-                      return ctx.ui
-                        .input(`Acceptance note / quote for ${item.deliverId}`, 'Optional note...')
-                        .then((raw) => {
-                          if (raw === undefined)
-                            return undefined
-                          const trimmed = String.trim(raw)
-                          return withBoardClient(client =>
-                            Effect.gen(function* () {
-                              const opId = yield* makeUniqueOpId('crew-deliver-acc')
-                              const quote = trimmed.length > 0
-                                ? yield* decodeText(trimmed)
-                                : undefined
-                              yield* client.rest.deliverSettle({
-                                params: { workspaceId: toolCtx.workspaceId, deliverId: item.deliverId },
-                                payload: {
-                                  opId,
-                                  verdict: {
-                                    _tag: 'Accept',
-                                    judgedBy: 'user',
-                                    ...(quote !== undefined
-                                      ? { quote }
-                                      : {}),
-                                  },
-                                },
-                              })
-                            }),
-                          ).then(() => {
-                            ctx.ui.notify(`Accepted deliver ${item.deliverId}`, 'info')
-                          })
-                        })
-                    }
-                    if (choice === 'Reject') {
-                      return ctx.ui
-                        .input(`Rejection reason for ${item.deliverId}`, 'Required reason...')
-                        .then((raw) => {
-                          const trimmed = raw !== undefined
-                            ? String.trim(raw)
-                            : ''
-                          if (trimmed.length === 0)
-                            return undefined
-                          return withBoardClient(client =>
-                            Effect.gen(function* () {
-                              const opId = yield* makeUniqueOpId('crew-deliver-rej')
-                              const reason = yield* decodeText(trimmed)
-                              yield* client.rest.deliverSettle({
-                                params: { workspaceId: toolCtx.workspaceId, deliverId: item.deliverId },
-                                payload: {
-                                  opId,
-                                  verdict: { _tag: 'Reject', judgedBy: 'user', reason },
-                                },
-                              })
-                            }),
-                          ).then(() => {
-                            ctx.ui.notify(`Rejected deliver ${item.deliverId}`, 'info')
-                          })
-                        })
-                    }
-                    return ctx.ui
-                      .input(`Evidence request for ${item.deliverId}`, 'What evidence is needed?')
-                      .then((raw) => {
-                        const trimmed = raw !== undefined
-                          ? String.trim(raw)
-                          : ''
-                        if (trimmed.length === 0)
-                          return undefined
-                        return withBoardClient(client =>
-                          Effect.gen(function* () {
-                            const opId = yield* makeUniqueOpId('crew-deliver-ev')
-                            const request = yield* decodeText(trimmed)
-                            yield* client.rest.deliverEvidence({
-                              params: { workspaceId: toolCtx.workspaceId, deliverId: item.deliverId },
-                              payload: { _tag: 'Request', opId, request },
-                            })
-                          }),
-                        ).then(() => {
-                          ctx.ui.notify(`Requested evidence for ${item.deliverId}`, 'info')
-                        })
-                      })
-                  })
-                  .catch(err => ctx.ui.notify(`Deliver action failed: ${globalThis.String(err)}`, 'error'))
-                  .then(() => runBoardLoop())
-              }
-
-              if (item._tag === 'WakeNeedsRelay' || item._tag === 'WakeUnknownCheck') {
-                return ctx.ui
-                  .confirm(
-                    `${item._tag} · ${item.wakeId}`,
-                    `${item.reason}\nMark this wake as relayed / verified?`,
-                  )
-                  .then((confirmed) => {
-                    if (!confirmed)
-                      return undefined
-                    return withBoardClient(client =>
-                      Effect.gen(function* () {
-                        const opId = yield* makeUniqueOpId('crew-wake-done')
-                        yield* client.rest.wakeDone({
-                          params: { workspaceId: toolCtx.workspaceId },
-                          payload: { opId, wakeId: item.wakeId },
-                        })
-                      }),
-                    ).then(() => {
-                      ctx.ui.notify(`Cleared wake ${item.wakeId}`, 'info')
-                    })
-                  })
-                  .catch(err => ctx.ui.notify(`Wake ack failed: ${globalThis.String(err)}`, 'error'))
-                  .then(() => runBoardLoop())
-              }
-
-              return ctx.ui
-                .confirm(`Notice [${item.kind}] · ${item.noticeId}`, `${item.summary}\nAcknowledge notice?`)
-                .then((confirmed) => {
-                  if (!confirmed)
-                    return undefined
-                  return withBoardClient(client =>
-                    Effect.gen(function* () {
-                      const opId = yield* makeUniqueOpId('crew-notice-ack')
-                      yield* client.rest.noticeAck({
-                        params: { workspaceId: toolCtx.workspaceId, noticeId: item.noticeId },
-                        payload: { opId },
-                      })
+              return withBoardClient(client =>
+                executeCrewBoardAction({
+                  client,
+                  workspaceId: toolCtx.workspaceId,
+                  view: latestView,
+                  action,
+                  ui: promptUi,
+                  onFocusFirstmate: () =>
+                    toolCtx.surface.focusStation({
+                      workspaceRoot: toolCtx.workspaceRoot,
+                      displayAgent: 'firstmate',
+                      herdrSession: toolCtx.herdrSession,
                     }),
-                  ).then(() => {
-                    ctx.ui.notify(`Acknowledged notice ${item.noticeId}`, 'info')
-                  })
+                  onFocusMate: (mateId, herdrTabId) =>
+                    toolCtx.surface.focusStation({
+                      workspaceRoot: toolCtx.workspaceRoot,
+                      displayAgent: mateId,
+                      herdrTabId,
+                      herdrSession: toolCtx.herdrSession,
+                    }),
+                }),
+              )
+                .then((outcome): Promise<void> => {
+                  if (outcome.closeAfter)
+                    return Promise.resolve()
+                  return runBoardLoop()
                 })
-                .catch(err => ctx.ui.notify(`Notice ack failed: ${globalThis.String(err)}`, 'error'))
-                .then(() => runBoardLoop())
+                .catch((err) => {
+                  ctx.ui.notify(`Anchor Crew action failed: ${globalThis.String(err)}`, 'error')
+                  return runBoardLoop()
+                })
             })
         }).catch((err) => {
           ctx.ui.notify(`Anchor Crew error: ${globalThis.String(err)}`, 'error')
@@ -404,6 +364,7 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
     activeFiber = undefined
     activeToken += 1
     activeToolContext = Option.none()
+    syncAnchorActiveTools(pi, registeredTools, undefined)
     if (running === undefined)
       return Promise.resolve()
     return runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
@@ -414,17 +375,65 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
       .then(() => interruptActive())
       .then(() => {
         const myToken = ++activeToken
-        const startEffect = Effect.gen(function* () {
-          const cfgOpt = yield* readExtensionConfig
-          if (Option.isNone(cfgOpt))
-            return
+        const bindEffect = Effect.gen(function* () {
+          const explicitOpt = yield* readExplicitExtensionConfig
+          let cfgOpt: Option.Option<ExtensionModeConfig> = explicitOpt
+          let matchedRoot = Option.none<string>()
+
+          if (Option.isSome(explicitOpt)) {
+            const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
+              Effect.orElseSucceed(() => Option.none()),
+            )
+            if (Option.isSome(discovered) && discovered.value.workspaceId === explicitOpt.value.workspaceId)
+              matchedRoot = Option.some(discovered.value.rootPath)
+          }
+          else {
+            const explicitMate = yield* Config.option(Config.String('ANCHOR_MATE'))
+            const explicitWs = yield* Config.option(Config.String('ANCHOR_WORKSPACE'))
+            if (Option.isNone(explicitMate) && Option.isNone(explicitWs)) {
+              const discovered = yield* discoverWorkspaceConfig(ctx.cwd).pipe(
+                Effect.orElseSucceed(() => Option.none()),
+              )
+              if (Option.isSome(discovered)) {
+                cfgOpt = Option.some<ExtensionModeConfig>({
+                  mode: 'firstmate',
+                  workspaceId: discovered.value.workspaceId,
+                  holderId: undefined,
+                  autoDiscovered: true,
+                })
+                matchedRoot = Option.some(discovered.value.rootPath)
+              }
+            }
+          }
+
+          if (Option.isNone(cfgOpt)) {
+            syncAnchorActiveTools(pi, registeredTools, undefined)
+            return Option.none<Effect.Effect<void, never, never>>()
+          }
+
           const cfg = cfgOpt.value
           const paths = yield* resolveAnchorPaths()
-          const matchedRoot = yield* findMatchingWorkspaceRoot(ctx.cwd, cfg.workspaceId)
+          const surfaceCfg = yield* loadSurfaceConfig(paths.configDir).pipe(
+            Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
+          )
+          const effectiveHerdr = resolveEffectiveHerdrSession(surfaceCfg, cfg.workspaceId)
+          const surface = options?.surface !== undefined
+            ? options.surface
+            : yield* makeHerdrTerminalSurface({
+              enabled: effectiveHerdr.enabled,
+              session: effectiveHerdr.session,
+            })
+          const workspaceRoot = Option.getOrElse(matchedRoot, () => ctx.cwd)
+          const herdrPaneOpt = yield* Config.option(Config.String('HERDR_PANE_ID')).pipe(
+            Effect.orElseSucceed(() => Option.none<string>()),
+          )
+          const herdrPaneId = Option.isSome(herdrPaneOpt) && String.trim(herdrPaneOpt.value).length > 0
+            ? String.trim(herdrPaneOpt.value)
+            : undefined
 
           if (cfg.mode === 'firstmate') {
             const resolvedHolder = cfg.holderId ?? `pi-firstmate-${cfg.workspaceId}-${ctx.sessionManager.getSessionFile() ?? pid}`
-            const leaseResult = yield* Effect.scoped(
+            const leaseResultOpt = yield* Effect.scoped(
               Effect.gen(function* () {
                 const client = yield* makeScopedAnchorUdsClient({
                   socketPath: paths.socketPath,
@@ -443,50 +452,91 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
                   payload: { opId, holderId, takeover: false },
                 })
               }),
+            ).pipe(
+              cfg.autoDiscovered === true
+                ? Effect.option
+                : Effect.map(Option.some),
             )
+
+            if (Option.isNone(leaseResultOpt)) {
+              syncAnchorActiveTools(pi, registeredTools, undefined)
+              return Option.none<Effect.Effect<void, never, never>>()
+            }
+
+            const leaseResult = leaseResultOpt.value
             if (!leaseResult.acquired) {
+              const observerRole: PiToolRole = { _tag: 'Observer' }
               activeToolContext = Option.some({
                 socketPath: paths.socketPath,
                 workspaceId: cfg.workspaceId,
+                workspaceRoot,
                 cwd: ctx.cwd,
-                role: { _tag: 'Observer' },
+                herdrSession: effectiveHerdr.session,
+                surface,
+                role: observerRole,
               })
+              syncAnchorActiveTools(pi, registeredTools, observerRole)
               ctx.ui.notify(
                 `Anchor Firstmate yielded read-only to active holder ${leaseResult.yieldedTo ?? 'unknown'}.`,
                 'warning',
               )
-              return
+              return Option.none<Effect.Effect<void, never, never>>()
             }
+
+            const firstmateRole: PiToolRole = { _tag: 'Firstmate', leaseGen: leaseResult.lease.leaseGen }
             activeToolContext = Option.some({
               socketPath: paths.socketPath,
               workspaceId: cfg.workspaceId,
+              workspaceRoot,
               cwd: ctx.cwd,
-              role: { _tag: 'Firstmate', leaseGen: leaseResult.lease.leaseGen },
+              herdrSession: effectiveHerdr.session,
+              surface,
+              role: firstmateRole,
             })
-            yield* runPiFirstmateWakeSubscription({
-              socketPath: paths.socketPath,
-              workspaceId: cfg.workspaceId,
-              workspaceRoot: Option.getOrUndefined(matchedRoot),
-              leaseGen: leaseResult.lease.leaseGen,
-              autoReconnect: true,
-              onNudge: batch =>
-                Effect.sync(() => {
-                  ctx.ui.notify(batch.headline, batch.urgent ? 'warning' : 'info')
-                }),
-              host: {
-                appendEntry: (customType, data) => pi.appendEntry(customType, data),
-                sendMessage: (message, opts) => pi.sendMessage(message, opts),
-                getSessionEntries: () => ctx.sessionManager.getEntries(),
-              },
-            }).pipe(
+            syncAnchorActiveTools(pi, registeredTools, firstmateRole)
+
+            const bgEffect = Effect.scoped(
+              Effect.gen(function* () {
+                if (herdrPaneId !== undefined) {
+                  yield* Effect.forkScoped(
+                    surface.reportAgentLabel(herdrPaneId, 'firstmate').pipe(Effect.orElseSucceed(() => false)),
+                  )
+                }
+                yield* runPiFirstmateWakeSubscription({
+                  socketPath: paths.socketPath,
+                  workspaceId: cfg.workspaceId,
+                  workspaceRoot: Option.getOrUndefined(matchedRoot),
+                  leaseGen: leaseResult.lease.leaseGen,
+                  autoReconnect: true,
+                  onNudge: batch =>
+                    Effect.gen(function* () {
+                      ctx.ui.notify(batch.headline, batch.urgent ? 'warning' : 'info')
+                      yield* Effect.forkDetach(
+                        surface.notify('Anchor', batch.headline, batch.urgent).pipe(
+                          Effect.orElseSucceed(() => false),
+                        ),
+                      )
+                    }),
+                  host: {
+                    appendEntry: (customType, data) => pi.appendEntry(customType, data),
+                    sendMessage: (message, opts) => pi.sendMessage(message, opts),
+                    getSessionEntries: () => ctx.sessionManager.getEntries(),
+                  },
+                })
+              }),
+            ).pipe(
               Effect.ensuring(
                 Effect.sync(() => {
-                  if (activeToken === myToken)
+                  if (activeToken === myToken) {
                     activeToolContext = Option.none()
+                    syncAnchorActiveTools(pi, registeredTools, undefined)
+                  }
                 }),
               ),
+              Effect.tapError(err => Effect.logError(`Anchor Pi firstmate subscription failed: ${globalThis.String(err)}`)),
+              Effect.orElseSucceed(() => undefined),
             )
-            return
+            return Option.some(bgEffect)
           }
 
           const currentSessionFile = ctx.sessionManager.getSessionFile()
@@ -494,14 +544,16 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
             yield* Effect.logWarning(
               'Skipping Anchor Pi subscription: active Pi session has no sessionFile (--no-session mode).',
             )
-            return
+            syncAnchorActiveTools(pi, registeredTools, undefined)
+            return Option.none<Effect.Effect<void, never, never>>()
           }
           const verifiedSessionFileOpt = decodeTextOption(currentSessionFile)
           if (Option.isNone(verifiedSessionFileOpt)) {
             yield* Effect.logWarning(
               `Skipping Anchor Pi subscription: invalid sessionFile "${currentSessionFile}".`,
             )
-            return
+            syncAnchorActiveTools(pi, registeredTools, undefined)
+            return Option.none<Effect.Effect<void, never, never>>()
           }
           if (
             cfg.expectedSessionFile !== undefined
@@ -510,43 +562,66 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
             yield* Effect.logWarning(
               `Skipping Anchor Pi subscription: active session ${currentSessionFile} does not match ANCHOR_SESSION_FILE ${cfg.expectedSessionFile}.`,
             )
-            return
+            syncAnchorActiveTools(pi, registeredTools, undefined)
+            return Option.none<Effect.Effect<void, never, never>>()
           }
 
+          const mateRole: PiToolRole = { _tag: 'Mate', mateId: cfg.mateId, generation: cfg.generation }
           activeToolContext = Option.some({
             socketPath: paths.socketPath,
             workspaceId: cfg.workspaceId,
+            workspaceRoot,
             cwd: ctx.cwd,
-            role: { _tag: 'Mate', mateId: cfg.mateId, generation: cfg.generation },
+            herdrSession: effectiveHerdr.session,
+            surface,
+            role: mateRole,
           })
+          syncAnchorActiveTools(pi, registeredTools, mateRole)
 
-          yield* runPiWakeSubscription({
-            socketPath: paths.socketPath,
-            workspaceId: cfg.workspaceId,
-            workspaceRoot: Option.getOrUndefined(matchedRoot),
-            mateId: cfg.mateId,
-            generation: cfg.generation,
-            sessionFile: verifiedSessionFileOpt.value,
-            autoReconnect: true,
-            host: {
-              appendEntry: (customType, data) => pi.appendEntry(customType, data),
-              sendMessage: (message, opts) => pi.sendMessage(message, opts),
-              getSessionEntries: () => ctx.sessionManager.getEntries(),
-            },
-          }).pipe(
+          const bgEffect = Effect.scoped(
+            Effect.gen(function* () {
+              if (herdrPaneId !== undefined) {
+                yield* Effect.forkScoped(
+                  surface.reportAgentLabel(herdrPaneId, cfg.mateId).pipe(Effect.orElseSucceed(() => false)),
+                )
+              }
+              yield* runPiWakeSubscription({
+                socketPath: paths.socketPath,
+                workspaceId: cfg.workspaceId,
+                workspaceRoot: Option.getOrUndefined(matchedRoot),
+                mateId: cfg.mateId,
+                generation: cfg.generation,
+                sessionFile: verifiedSessionFileOpt.value,
+                autoReconnect: true,
+                host: {
+                  appendEntry: (customType, data) => pi.appendEntry(customType, data),
+                  sendMessage: (message, opts) => pi.sendMessage(message, opts),
+                  getSessionEntries: () => ctx.sessionManager.getEntries(),
+                },
+              })
+            }),
+          ).pipe(
             Effect.ensuring(
               Effect.sync(() => {
-                if (activeToken === myToken)
+                if (activeToken === myToken) {
                   activeToolContext = Option.none()
+                  syncAnchorActiveTools(pi, registeredTools, undefined)
+                }
               }),
             ),
+            Effect.tapError(err => Effect.logError(`Anchor Pi mate subscription failed: ${globalThis.String(err)}`)),
+            Effect.orElseSucceed(() => undefined),
           )
+          return Option.some(bgEffect)
         }).pipe(
-          Effect.tapError(err => Effect.logError(`Anchor Pi extension subscription failed: ${globalThis.String(err)}`)),
-          Effect.orElseSucceed(() => undefined),
+          Effect.tapError(err => Effect.logError(`Anchor Pi extension startup failed: ${globalThis.String(err)}`)),
+          Effect.orElseSucceed(() => Option.none<Effect.Effect<void, never, never>>()),
         )
 
-        activeFiber = runtime.runFork(startEffect)
+        return runtime.runPromise(bindEffect).then((bgOpt) => {
+          if (activeToken === myToken && Option.isSome(bgOpt))
+            activeFiber = runtime.runFork(bgOpt.value)
+        })
       })
     return lifecycleQueue
   })

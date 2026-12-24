@@ -1,0 +1,66 @@
+id = "anchor"
+name = "Anchor"
+version = "0.2.0"
+min_herdr_version = "0.9.0"
+description = "Anchor v2 multi-agent crew board and Firstmate quick-jump plugin for Herdr"
+platforms = [
+  "macos",
+  "linux"
+]
+
+[[panes]]
+id = "crew"
+title = "Anchor Crew"
+description = "Interactive Anchor Inbox and Now board"
+placement = "popup"
+width = "88%"
+height = "84%"
+command = [
+  "anchor",
+  "crew",
+  "--from-herdr-active"
+]
+
+[[actions]]
+id = "crew"
+title = "Open Anchor Crew"
+description = "Open the Anchor Crew interactive popup for the active workspace"
+contexts = [
+  "global",
+  "workspace",
+  "tab",
+  "pane"
+]
+command = [
+  "herdr",
+  "plugin",
+  "pane",
+  "open",
+  "--plugin",
+  "anchor",
+  "--entrypoint",
+  "crew",
+  "--placement",
+  "popup",
+  "--width",
+  "88%",
+  "--height",
+  "84%",
+  "--focus",
+]
+
+[[actions]]
+id = "home"
+title = "Focus Anchor Firstmate"
+description = "Jump back to the active workspace's Firstmate tab"
+contexts = [
+  "global",
+  "workspace",
+  "tab",
+  "pane"
+]
+command = [
+  "anchor",
+  "home",
+  "--from-herdr-active"
+]
