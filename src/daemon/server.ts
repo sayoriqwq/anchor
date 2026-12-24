@@ -1,5 +1,5 @@
 import type { PresetMap } from './presets'
-import type { ManagedLifecyclePort } from '@/wake/ports'
+import type { DeliveryPort, ManagedLifecyclePort } from '@/wake/ports'
 import type { AnchorRuntimePaths } from '@/wire'
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import { createServer } from 'node:http'
@@ -20,6 +20,7 @@ export interface StartAnchorDaemonOptions {
   readonly configDir?: string | undefined
   readonly presets?: PresetMap | undefined
   readonly lifecyclePort?: ManagedLifecyclePort | undefined
+  readonly deliveryPort?: DeliveryPort | undefined
 }
 
 export function makeAnchorDaemonLayer(options: StartAnchorDaemonOptions) {
@@ -27,7 +28,12 @@ export function makeAnchorDaemonLayer(options: StartAnchorDaemonOptions) {
   const ApiRoutes = HttpApiBuilder.layer(AnchorDaemonApi).pipe(
     Layer.provide([RestHandlersLive, EventsHandlersLive]),
     Layer.provide(CallerAuthLive),
-    Layer.provide(layerWorkspaceRegistry({ workspacesFile: paths.workspacesFile })),
+    Layer.provide(
+      layerWorkspaceRegistry({
+        workspacesFile: paths.workspacesFile,
+        deliveryPort: options.deliveryPort,
+      }),
+    ),
     Layer.provide(layerPresetResolver({ configDir: options.configDir, presets: options.presets })),
     Layer.provide(Layer.succeed(DaemonRuntimeInfo, { socketPath: paths.socketPath })),
     Layer.provide(

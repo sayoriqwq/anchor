@@ -637,11 +637,20 @@ export const MateUpdateResponse = Schema.Struct({
 })
 export type MateUpdateResponse = typeof MateUpdateResponse.Type
 
+const PresenceStatus = Schema.Literals(['online', 'busy', 'stale', 'offline'])
+
+export const StationPresence = Schema.Struct({
+  status: PresenceStatus,
+  lastSeenAt: opt(Nat),
+})
+export type StationPresence = typeof StationPresence.Type
+
 export const WorkspaceMateView = Schema.Struct({
   mate: Mate,
   activeTrack: opt(Track),
   retiredTracks: Schema.Array(Track),
   assignment: opt(Assignment),
+  presence: opt(StationPresence),
   wakes: Schema.Array(WakeJob),
 })
 export type WorkspaceMateView = typeof WorkspaceMateView.Type
@@ -714,6 +723,45 @@ export const AssignmentHandoverResponse = Schema.Struct({
   revision: AuditSeq,
 })
 export type AssignmentHandoverResponse = typeof AssignmentHandoverResponse.Type
+
+export const AssignmentAttachPayload = Schema.Struct({
+  opId: OpId,
+  binding: HostBinding,
+  instruction: opt(Text),
+})
+export type AssignmentAttachPayload = typeof AssignmentAttachPayload.Type
+
+export const AssignmentAttachResponse = Schema.Struct({
+  assignment: Assignment,
+  callbackHint: Text,
+  contextPack: opt(ContextPack),
+  wake: opt(WakeJob),
+  revision: AuditSeq,
+})
+export type AssignmentAttachResponse = typeof AssignmentAttachResponse.Type
+
+export const AssignmentBindSessionPayload = Schema.Struct({
+  opId: OpId,
+  conversationId: Text,
+})
+export type AssignmentBindSessionPayload = typeof AssignmentBindSessionPayload.Type
+
+export const AssignmentBindSessionResponse = Schema.Struct({
+  assignment: Assignment,
+  revision: AuditSeq,
+})
+export type AssignmentBindSessionResponse = typeof AssignmentBindSessionResponse.Type
+
+export const PresenceReportPayload = Schema.Struct({
+  status: Schema.Literals(['online', 'busy']),
+})
+export type PresenceReportPayload = typeof PresenceReportPayload.Type
+
+export const PresenceReportResponse = Schema.Struct({
+  station: Station,
+  presence: StationPresence,
+})
+export type PresenceReportResponse = typeof PresenceReportResponse.Type
 
 export const WakeDonePayload = Schema.Struct({
   opId: OpId,
@@ -1092,6 +1140,7 @@ export const WorkspaceView = Schema.Struct({
   workspaceId: WorkspaceId,
   revision: Nat,
   firstmateLease: opt(FirstmateLease),
+  firstmatePresence: opt(StationPresence),
   firstmateWakes: Schema.Array(WakeJob),
   mates: Schema.Array(WorkspaceMateView),
   asks: Schema.Array(Ask),
@@ -1103,6 +1152,7 @@ export const WorkspaceView = Schema.Struct({
   inbox: Schema.Array(InboxItem),
   waiting: Schema.Array(WaitingItem),
 })
+export type WorkspaceView = typeof WorkspaceView.Type
 
 export const AnchorSseEvent = Schema.Union([
   Schema.TaggedStruct('Connected', {

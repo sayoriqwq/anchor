@@ -40,7 +40,7 @@ export interface PiWakeHost {
   readonly getSessionEntries: () => ReadonlyArray<unknown>
 }
 
-const PersistedWakeEntrySchema = Schema.Struct({
+const PersistedMateWakeEntrySchema = Schema.Struct({
   type: Schema.Literal('custom'),
   customType: Schema.Literal(ANCHOR_WAKE_CUSTOM_TYPE),
   data: Schema.Struct({
@@ -51,17 +51,37 @@ const PersistedWakeEntrySchema = Schema.Struct({
   }),
 })
 
-const decodePersistedWakeEntry = Schema.decodeUnknownOption(PersistedWakeEntrySchema)
+const PersistedFirstmateWakeEntrySchema = Schema.Struct({
+  type: Schema.Literal('custom'),
+  customType: Schema.Literal(ANCHOR_WAKE_CUSTOM_TYPE),
+  data: Schema.Struct({
+    workspaceId: WorkspaceIdSchema,
+    role: Schema.Literal('firstmate'),
+    leaseGen: GenerationSchema,
+    wakeId: WakeIdSchema,
+  }),
+})
+
+const decodeMateWakeEntry = Schema.decodeUnknownOption(PersistedMateWakeEntrySchema)
+const decodeFirstmateWakeEntry = Schema.decodeUnknownOption(PersistedFirstmateWakeEntrySchema)
 const decodeOpId = Schema.decodeEffect(OpId)
 const decodeText = Schema.decodeEffect(TextSchema)
 
-function wakeDedupKey(
+function mateWakeDedupKey(
   workspaceId: WorkspaceId,
   mateId: MateId,
   generation: Generation,
   wakeId: WakeId,
 ): string {
   return `${workspaceId}:${mateId}:${generation}:${wakeId}`
+}
+
+function firstmateWakeDedupKey(
+  workspaceId: WorkspaceId,
+  leaseGen: Generation,
+  wakeId: WakeId,
+): string {
+  return `${workspaceId}:firstmate:${leaseGen}:${wakeId}`
 }
 
 const STREAM_DISCONNECT_CODES = new Set([
@@ -133,10 +153,16 @@ export function mapPiClientError(label: string) {
 export function hydrateSeenWakeKeys(entries: ReadonlyArray<unknown>): Set<string> {
   const seen = new Set<string>()
   for (const entry of entries) {
-    const parsed = decodePersistedWakeEntry(entry)
-    if (Option.isSome(parsed)) {
-      const { workspaceId, mateId, generation, wakeId } = parsed.value.data
-      seen.add(wakeDedupKey(workspaceId, mateId, generation, wakeId))
+    const mateParsed = decodeMateWakeEntry(entry)
+    if (Option.isSome(mateParsed)) {
+      const { workspaceId, mateId, generation, wakeId } = mateParsed.value.data
+      seen.add(mateWakeDedupKey(workspaceId, mateId, generation, wakeId))
+      continue
+    }
+    const fmParsed = decodeFirstmateWakeEntry(entry)
+    if (Option.isSome(fmParsed)) {
+      const { workspaceId, leaseGen, wakeId } = fmParsed.value.data
+      seen.add(firstmateWakeDedupKey(workspaceId, leaseGen, wakeId))
     }
   }
   return seen
@@ -154,6 +180,17 @@ export interface PiWakeConsumerOptions {
   readonly onConnected?: ((revision: number) => Effect.Effect<void>) | undefined
   readonly onWakeInjected?: ((job: WakeJob) => Effect.Effect<void>) | undefined
   readonly beforeAck?: ((job: WakeJob) => Effect.Effect<void, Fault>) | undefined
+}
+
+export interface PiFirstmateWakeConsumerOptions {
+  readonly socketPath: string
+  readonly workspaceId: WorkspaceId
+  readonly workspaceRoot?: string | undefined
+  readonly leaseGen: Generation
+  readonly host: PiWakeHost
+  readonly autoReconnect?: boolean | undefined
+  readonly onConnected?: ((revision: number) => Effect.Effect<void>) | undefined
+  readonly onWakeInjected?: ((job: WakeJob) => Effect.Effect<void>) | undefined
 }
 
 export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWakeToPiHost')(function* (input: {
@@ -178,7 +215,7 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
     })
   }
 
-  const key = wakeDedupKey(input.workspaceId, input.mateId, input.generation, input.job.wakeId)
+  const key = mateWakeDedupKey(input.workspaceId, input.mateId, input.generation, input.job.wakeId)
   if (input.seen.has(key)) {
     if (input.beforeAck !== undefined)
       yield* input.beforeAck(input.job)
@@ -225,6 +262,67 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
     yield* input.onWakeInjected(input.job)
   if (input.beforeAck !== undefined)
     yield* input.beforeAck(input.job)
+  yield* input.ackWakeDone(input.job.wakeId)
+  return true
+})
+
+const deliverFirstmateWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverFirstmateWakeToPiHost')(function* (input: {
+  readonly host: PiWakeHost
+  readonly seen: Set<string>
+  readonly workspaceId: WorkspaceId
+  readonly leaseGen: Generation
+  readonly job: WakeJob
+  readonly ackWakeDone: (wakeId: WakeId) => Effect.Effect<void, Fault>
+  readonly onWakeInjected?: ((job: WakeJob) => Effect.Effect<void>) | undefined
+}) {
+  if (input.job.target._tag !== 'Firstmate' || input.job.target.leaseGen !== input.leaseGen) {
+    return yield* Fault.make({
+      code: 'STALE_GENERATION',
+      message: `Wake ${input.job.wakeId} target does not match Firstmate leaseGen ${input.leaseGen}.`,
+    })
+  }
+  const key = firstmateWakeDedupKey(input.workspaceId, input.leaseGen, input.job.wakeId)
+  if (input.seen.has(key)) {
+    yield* input.ackWakeDone(input.job.wakeId)
+    return false
+  }
+  yield* Effect.try({
+    try: () =>
+      input.host.appendEntry(ANCHOR_WAKE_CUSTOM_TYPE, {
+        workspaceId: input.workspaceId,
+        role: 'firstmate',
+        leaseGen: input.leaseGen,
+        wakeId: input.job.wakeId,
+      }),
+    catch: err => Fault.make({ code: 'INTERNAL', message: `pi.appendEntry failed: ${String(err)}` }),
+  })
+  input.seen.add(key)
+
+  yield* Effect.try({
+    try: () =>
+      input.host.sendMessage(
+        {
+          customType: ANCHOR_WAKE_CUSTOM_TYPE,
+          content: input.job.message,
+          display: true,
+          details: {
+            workspaceId: input.workspaceId,
+            role: 'firstmate',
+            leaseGen: input.leaseGen,
+            wakeId: input.job.wakeId,
+            urgent: input.job.urgent,
+          },
+        },
+        {
+          triggerTurn: true,
+          deliverAs: input.job.urgent ? 'steer' : 'followUp',
+        },
+      ),
+    catch: err => Fault.make({ code: 'INTERNAL', message: `pi.sendMessage failed: ${String(err)}` }),
+  })
+
+  if (input.onWakeInjected !== undefined)
+    yield* input.onWakeInjected(input.job)
   yield* input.ackWakeDone(input.job.wakeId)
   return true
 })
@@ -330,6 +428,93 @@ export const runPiWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiWake
       ),
       Effect.tapError(err =>
         Effect.logWarning(`Anchor Pi wake subscription disconnected (${err.code}): ${err.message}`)),
+      Effect.retry({
+        while: err => err.code === 'UNAVAILABLE',
+        schedule: reconnectSchedule,
+      }),
+    )
+  }
+  else {
+    yield* runOnce
+  }
+})
+
+export const runPiFirstmateWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiFirstmateWakeSubscription')(function* (
+  options: PiFirstmateWakeConsumerOptions,
+) {
+  const seen = hydrateSeenWakeKeys(options.host.getSessionEntries())
+
+  const runOnce = Effect.scoped(
+    Effect.gen(function* () {
+      const client = yield* makeScopedAnchorUdsClient({
+        socketPath: options.socketPath,
+        caller: { _tag: 'Firstmate', leaseGen: options.leaseGen },
+      })
+
+      if (options.workspaceRoot !== undefined) {
+        const rootPath = yield* decodeText(options.workspaceRoot).pipe(
+          Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+        )
+        const opened = yield* client.rest
+          .workspaceOpen({
+            payload: { rootPath },
+          })
+          .pipe(Effect.mapError(mapPiClientError('workspace.open failed')))
+        if (opened.workspaceId !== options.workspaceId) {
+          return yield* Fault.make({
+            code: 'WORKSPACE_UNINITIALIZED',
+            message: `Workspace root ${options.workspaceRoot} belongs to ${opened.workspaceId}, not ${options.workspaceId}.`,
+          })
+        }
+      }
+
+      const ackWakeDone = Effect.fn('hosts/pi/wake-consumer/ackFirstmateWakeDone')(function* (wakeId: WakeId) {
+        const opId = yield* decodeOpId(`fm-wake-done:${wakeId}`).pipe(
+          Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+        )
+        yield* client.rest
+          .wakeDone({
+            params: { workspaceId: options.workspaceId },
+            payload: { opId, wakeId },
+          })
+          .pipe(Effect.mapError(mapPiClientError('wake.done transport error')))
+      })
+
+      const stream = yield* client.events
+        .subscribe({
+          params: { workspaceId: options.workspaceId },
+          query: { role: 'firstmate' as const },
+        })
+        .pipe(Effect.mapError(mapPiClientError('Firstmate SSE connect failed')))
+
+      yield* Stream.runForEach(stream, event =>
+        event._tag === 'Connected'
+          ? options.onConnected !== undefined
+            ? options.onConnected(event.revision)
+            : Effect.void
+          : event._tag === 'WakeDispatch' && event.workspaceId === options.workspaceId
+            ? deliverFirstmateWakeToPiHost({
+                host: options.host,
+                seen,
+                workspaceId: options.workspaceId,
+                leaseGen: options.leaseGen,
+                job: event.job,
+                ackWakeDone,
+                onWakeInjected: options.onWakeInjected,
+              }).pipe(Effect.as(undefined))
+            : Effect.void).pipe(Effect.mapError(mapPiClientError('Firstmate SSE stream error')))
+    }),
+  )
+
+  if (options.autoReconnect === true) {
+    return yield* runOnce.pipe(
+      Effect.andThen(
+        Effect.fail(
+          Fault.make({ code: 'UNAVAILABLE', message: 'Firstmate SSE closed by server; reconnecting.' }),
+        ),
+      ),
+      Effect.tapError(err =>
+        Effect.logWarning(`Anchor Firstmate SSE disconnected (${err.code}): ${err.message}`)),
       Effect.retry({
         while: err => err.code === 'UNAVAILABLE',
         schedule: reconnectSchedule,

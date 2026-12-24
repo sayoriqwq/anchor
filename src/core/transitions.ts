@@ -302,6 +302,76 @@ export const buildDispatchTransition = Effect.fn('core/transitions/buildDispatch
   } as const
 })
 
+export const buildAttachTransition = Effect.fn('core/transitions/buildAttachTransition')(function* (input: {
+  readonly workspaceId: WorkspaceId
+  readonly mate: Mate
+  readonly activeTrack?: Track | undefined
+  readonly auditSeq: AuditSeq
+  readonly updatedAt: Nat
+  readonly binding: import('@/wire').HostBinding
+  readonly instruction?: Text | undefined
+  readonly decisions: ReadonlyArray<Decision>
+  readonly openAsks?: ReadonlyArray<Ask> | undefined
+  readonly unresolvedFollowups?: ReadonlyArray<Followup> | undefined
+  readonly openCoords?: ReadonlyArray<Coordination> | undefined
+  readonly openDelivers?: ReadonlyArray<Deliver> | undefined
+  readonly reworkObligations?: ReadonlyArray<Deliver> | undefined
+  readonly askQuestionById?: ReadonlyMap<string, Text> | undefined
+}) {
+  const generation = yield* auditSeqToGeneration(input.auditSeq)
+  const assignment: Assignment = {
+    mateId: input.mate.mateId,
+    generation,
+    state: { _tag: 'Companion', binding: input.binding },
+    updatedAt: input.updatedAt,
+  }
+  const hintRaw = input.activeTrack !== undefined
+    ? `-w ${input.workspaceId} --mate ${input.mate.mateId} --gen ${generation} --track ${input.activeTrack.trackId}`
+    : `-w ${input.workspaceId} --mate ${input.mate.mateId} --gen ${generation}`
+  const callbackHint = yield* decodeText(hintRaw).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+  )
+
+  if (input.instruction === undefined) {
+    return {
+      assignment,
+      callbackHint,
+      contextPack: undefined,
+      wake: undefined,
+    } as const
+  }
+
+  const wakeId = yield* wakeIdFromAuditSeq(input.auditSeq)
+  const built = yield* buildContextPack({
+    workspaceId: input.workspaceId,
+    mate: input.mate,
+    track: input.activeTrack,
+    generation,
+    instruction: input.instruction,
+    decisions: input.decisions,
+    openAsks: input.openAsks,
+    unresolvedFollowups: input.unresolvedFollowups,
+    openCoords: input.openCoords,
+    openDelivers: input.openDelivers,
+    reworkObligations: input.reworkObligations,
+    askQuestionById: input.askQuestionById,
+  })
+  const wake: WakeJob = {
+    wakeId,
+    target: { _tag: 'Mate', mateId: input.mate.mateId, generation },
+    cause: { _tag: 'Boot', auditSeq: input.auditSeq },
+    message: built.message,
+    urgent: false,
+    status: { _tag: 'Queued' },
+  }
+  return {
+    assignment,
+    callbackHint,
+    contextPack: built.contextPack,
+    wake,
+  } as const
+})
+
 export const validateHandoverPreconditions = Effect.fn('core/transitions/validateHandoverPreconditions')(function* (input: {
   readonly mate: Option.Option<Mate>
   readonly mateId: MateId

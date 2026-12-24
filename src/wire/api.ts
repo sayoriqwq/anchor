@@ -18,6 +18,10 @@ import {
   AskOpenResponse,
   AskReplyPayload,
   AskReplyResponse,
+  AssignmentAttachPayload,
+  AssignmentAttachResponse,
+  AssignmentBindSessionPayload,
+  AssignmentBindSessionResponse,
   AssignmentDispatchPayload,
   AssignmentDispatchResponse,
   AssignmentHandoverPayload,
@@ -73,6 +77,8 @@ import {
   NoticeAckResponse,
   NoticeEmitPayload,
   NoticeEmitResponse,
+  PresenceReportPayload,
+  PresenceReportResponse,
   STRICT_PARSE_OPTIONS,
   Text,
   TrackId,
@@ -193,6 +199,24 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: AssignmentDispatchPayload,
       success: AssignmentDispatchResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('assignmentAttach', '/v1/workspaces/:workspaceId/mates/:mateId/attach', {
+      params: {
+        workspaceId: WorkspaceId,
+        mateId: MateId,
+      },
+      payload: AssignmentAttachPayload,
+      success: AssignmentAttachResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('assignmentBindSession', '/v1/workspaces/:workspaceId/mates/:mateId/session', {
+      params: {
+        workspaceId: WorkspaceId,
+        mateId: MateId,
+      },
+      payload: AssignmentBindSessionPayload,
+      success: AssignmentBindSessionResponse,
       error: Fault,
     }),
     HttpApiEndpoint.post('assignmentHandover', '/v1/workspaces/:workspaceId/mates/:mateId/handover', {
@@ -409,6 +433,14 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: NoticeAckPayload,
       success: NoticeAckResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('presenceReport', '/v1/workspaces/:workspaceId/presence', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      payload: PresenceReportPayload,
+      success: PresenceReportResponse,
       error: Fault,
     }),
   )

@@ -12,6 +12,7 @@ import {
   authorizeWakeDone,
   authorizeWakeDoneAbsent,
 } from '@/core/auth'
+import { firstmateStationKey, mateStationKey } from '@/core/keys'
 import { deriveActiveReworks, deriveInbox, deriveWaiting } from '@/core/projections'
 import {
   prepareMateCreate,
@@ -34,7 +35,12 @@ import {
   TrackSummaryResponse,
   WakeDoneResponse,
 } from '@/wire'
-import { handleAssignmentDispatch, handleAssignmentHandover } from './assignments'
+import {
+  handleAssignmentAttach,
+  handleAssignmentBindSession,
+  handleAssignmentDispatch,
+  handleAssignmentHandover,
+} from './assignments'
 import {
   handleAskCancel,
   handleAskOpen,
@@ -168,10 +174,12 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   const { activeTrack, retiredTracks } = partitionMateTracks(mateTracks)
                   const wakes = yield* ws.store.listWakesByMate(mate.mateId)
                   const assignment = assignmentByMate.get(mate.mateId)
+                  const presence = yield* ws.presence.get(mateStationKey(mate.mateId))
                   mateViews.push({
                     mate,
                     retiredTracks,
                     wakes,
+                    presence,
                     ...(activeTrack !== undefined
                       ? { activeTrack }
                       : {}),
@@ -181,6 +189,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   })
                 }
 
+                const firstmatePresence = yield* ws.presence.get(firstmateStationKey())
                 const inbox = deriveInbox({
                   asks,
                   delivers,
@@ -192,6 +201,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
                 return {
                   workspaceId: params.workspaceId,
                   revision,
+                  firstmatePresence,
                   firstmateWakes,
                   mates: mateViews,
                   asks,
@@ -534,6 +544,36 @@ export const RestHandlersLive = HttpApiBuilder.group(
               payload,
               lifecycleOpt,
               presetResolver,
+            })
+          }),
+        ),
+
+      assignmentAttach: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAssignmentAttach({
+              ws,
+              workspaceId: params.workspaceId,
+              mateId: params.mateId,
+              caller,
+              payload,
+              presetResolver,
+            })
+          }),
+        ),
+
+      assignmentBindSession: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAssignmentBindSession({
+              ws,
+              mateId: params.mateId,
+              caller,
+              payload,
             })
           }),
         ),
@@ -931,6 +971,36 @@ export const RestHandlersLive = HttpApiBuilder.group(
               caller,
               payload,
             })
+          }),
+        ),
+
+      presenceReport: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            if (Option.isNone(caller) || (caller.value._tag !== 'Firstmate' && caller.value._tag !== 'Mate')) {
+              return yield* Fault.make({
+                code: 'FORBIDDEN',
+                message: 'presence.report requires active Firstmate or Mate caller identity.',
+              })
+            }
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            if (caller.value._tag === 'Firstmate') {
+              const activeLease = yield* ws.store.getActiveLease()
+              yield* authorizeControlWrite(caller, activeLease)
+              const presence = yield* ws.presence.report(firstmateStationKey(), payload.status)
+              return {
+                station: { _tag: 'Firstmate' as const },
+                presence,
+              }
+            }
+            const currentAssignment = yield* ws.store.getAssignment(caller.value.mateId)
+            yield* authorizeMateUpdate(caller, caller.value.mateId, false, currentAssignment, Option.none())
+            const presence = yield* ws.presence.report(mateStationKey(caller.value.mateId), payload.status)
+            return {
+              station: { _tag: 'Mate' as const, mateId: caller.value.mateId },
+              presence,
+            }
           }),
         ),
     })

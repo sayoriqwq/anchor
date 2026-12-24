@@ -23,7 +23,14 @@ import {
   workspaceRootFlag,
 } from './common'
 import { decisionCmd } from './decision-commands'
-import { assignmentUnbindCmd, deliverCmd, mateEndCmd, trackRetireCmd } from './deliver-commands'
+import {
+  assignmentAttachCmd,
+  assignmentBindSessionCmd,
+  assignmentUnbindCmd,
+  deliverCmd,
+  mateEndCmd,
+  trackRetireCmd,
+} from './deliver-commands'
 
 export { CliTty }
 
@@ -395,7 +402,13 @@ const assignmentHandoverCmd = Command.make(
 )
 
 const assignmentCmd = Command.make('assignment').pipe(
-  Command.withSubcommands([assignmentDispatchCmd, assignmentHandoverCmd, assignmentUnbindCmd]),
+  Command.withSubcommands([
+    assignmentDispatchCmd,
+    assignmentAttachCmd,
+    assignmentBindSessionCmd,
+    assignmentHandoverCmd,
+    assignmentUnbindCmd,
+  ]),
 )
 
 const wakeDoneCmd = Command.make(

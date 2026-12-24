@@ -1,6 +1,8 @@
 import type { Scope } from 'effect'
+import type { PresenceMap } from './presence'
 import type { WorkspaceStore } from '@/storage/store'
 import type { StationLockMap } from '@/wake/dispatcher'
+import type { DeliveryPort } from '@/wake/ports'
 import { pid } from 'node:process'
 import { Context, Effect, FileSystem, Layer, Option, Path, RcMap, Record, Ref, Schema, Semaphore } from 'effect'
 import { Reactivity } from 'effect/reactivity'
@@ -13,6 +15,8 @@ import {
   WorkspaceConfig,
   WorkspaceId,
 } from '@/wire'
+import { forkOutboundWakeWorker } from './outbound'
+import { makePresenceMap } from './presence'
 
 const ANCHOR_DIR = '.anchor'
 const ANCHOR_CONFIG_FILE = 'config.json'
@@ -32,6 +36,7 @@ export interface WorkspaceRuntime {
   readonly rootPath: string
   readonly store: WorkspaceStore
   readonly stationLocks: StationLockMap
+  readonly presence: PresenceMap
 }
 
 interface WorkspaceRegistryService {
@@ -49,6 +54,7 @@ export class WorkspaceRegistry extends Context.Service<WorkspaceRegistry, Worksp
 
 const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry')(function* (options: {
   readonly workspacesFile: string
+  readonly deliveryPort?: DeliveryPort | undefined
 }) {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
@@ -200,11 +206,21 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
           recoveredInstances.add(instanceKey)
         }
         const stationLocks = yield* makeStationLockMap()
+        const presence = makePresenceMap()
+        if (options.deliveryPort !== undefined) {
+          yield* forkOutboundWakeWorker({
+            store,
+            stationLocks,
+            deliveryPort: options.deliveryPort,
+            reactivity,
+          })
+        }
         return {
           workspaceId,
           rootPath: normalizedRoot,
           store,
           stationLocks,
+          presence,
         } satisfies WorkspaceRuntime
       }),
     idleTimeToLive: '5 minutes',
@@ -279,6 +295,9 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
   })
 })
 
-export function layerWorkspaceRegistry(options: { readonly workspacesFile: string }) {
+export function layerWorkspaceRegistry(options: {
+  readonly workspacesFile: string
+  readonly deliveryPort?: DeliveryPort | undefined
+}) {
   return Layer.effect(WorkspaceRegistry, makeWorkspaceRegistry(options))
 }

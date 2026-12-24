@@ -428,6 +428,100 @@ export const trackRetireCmd = Command.make(
     ),
 )
 
+export const assignmentAttachCmd = Command.make(
+  'attach',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateId)),
+    host: Flag.Literals('host', [
+      'Pi',
+      'AgyCli',
+      'CodexApp',
+      'AntigravityApp',
+    ]),
+    sessionRef: Flag.String('session').pipe(Flag.withSchema(Text)),
+    cwd: Flag.String('cwd').pipe(Flag.withSchema(Text), Flag.optional),
+    instruction: Flag.String('instruction').pipe(Flag.withSchema(Text), Flag.optional),
+    board: boardFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, mateId, host, sessionRef, cwd, instruction, board, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'assignment.attach',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const cwdVal = Option.getOrUndefined(cwd) ?? sessionRef
+          const binding = host === 'Pi'
+            ? { _tag: 'Pi' as const, sessionFile: sessionRef }
+            : host === 'AgyCli'
+              ? { _tag: 'AgyCli' as const, herdrTabId: sessionRef }
+              : host === 'CodexApp'
+                ? { _tag: 'CodexApp' as const, threadId: sessionRef, cwd: cwdVal }
+                : { _tag: 'AntigravityApp' as const, conversationId: sessionRef, workspace: cwdVal }
+          const instVal = Option.getOrUndefined(instruction)
+          const res = yield* client.rest.assignmentAttach({
+            params: { workspaceId: workspace, mateId },
+            payload: {
+              opId: resolvedOpId,
+              binding,
+              ...(instVal !== undefined
+                ? { instruction: instVal }
+                : {}),
+            },
+          })
+          yield* Console.log(
+            `attached mate=${res.assignment.mateId} gen=${res.assignment.generation} hint="${res.callbackHint}" rev=${res.revision} op=${resolvedOpId}`,
+          )
+        }),
+    ),
+)
+
+export const assignmentBindSessionCmd = Command.make(
+  'bind-session',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateId)),
+    conversationId: Flag.String('conversation').pipe(Flag.withSchema(Text)),
+    board: boardFlag,
+    gen: genFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, mateId, conversationId, board, gen, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'assignment.bindSession',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        mateId,
+        gen,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const res = yield* client.rest.assignmentBindSession({
+            params: { workspaceId: workspace, mateId },
+            payload: { opId: resolvedOpId, conversationId },
+          })
+          yield* Console.log(
+            `bound session mate=${res.assignment.mateId} gen=${res.assignment.generation} rev=${res.revision} op=${resolvedOpId}`,
+          )
+        }),
+    ),
+)
+
 export const assignmentUnbindCmd = Command.make(
   'unbind',
   {

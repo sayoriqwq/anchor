@@ -460,6 +460,7 @@ export function makeWakesAccess(
     listAllWakes,
     insertWake,
     claimNextQueuedWake,
+    transitionWakeStatus,
     markSendingWakeIdsUnknown,
     recoverSendingWakes,
     deleteWake,

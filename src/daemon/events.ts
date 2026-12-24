@@ -91,16 +91,20 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                 const expectedGen = mode._tag === 'MateWake'
                   ? mode.generation
                   : mode.leaseGen
+                yield* ws.presence.markConnected(key)
                 yield* Effect.addFinalizer(() =>
-                  withStationLock(
-                    ws.stationLocks,
-                    key,
-                    ws.store.markSendingWakeIdsUnknown(
-                      [...claimedByThisStream],
-                      disconnectReason,
-                      expectedGen,
+                  ws.presence.markDisconnected(key).pipe(
+                    Effect.andThen(
+                      withStationLock(
+                        ws.stationLocks,
+                        key,
+                        ws.store.markSendingWakeIdsUnknown(
+                          [...claimedByThisStream],
+                          disconnectReason,
+                          expectedGen,
+                        ),
+                      ),
                     ),
-                  ).pipe(
                     Effect.provideService(Reactivity.Reactivity, reactivity),
                     Effect.tapError(err => Effect.logWarning(`SSE disconnect recovery failed: ${err.message}`)),
                     Effect.orElseSucceed(() => 0),
