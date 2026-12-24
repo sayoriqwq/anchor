@@ -690,6 +690,7 @@ export const TrackSummaryPayload = Schema.Struct({
   opId: OpId,
   summary: Text,
 })
+export type TrackSummaryPayload = typeof TrackSummaryPayload.Type
 
 export const TrackSummaryResponse = Schema.Struct({
   track: Track,
@@ -771,6 +772,7 @@ export const WakeDonePayload = Schema.Struct({
   opId: OpId,
   wakeId: WakeId,
 })
+export type WakeDonePayload = typeof WakeDonePayload.Type
 
 export const WakeDoneResponse = Schema.Struct({
   wakeId: WakeId,
@@ -786,6 +788,7 @@ export const NoticeEmitPayload = Schema.Struct({
   summary: Text,
   evidence: Text,
 })
+export type NoticeEmitPayload = typeof NoticeEmitPayload.Type
 
 export const NoticeEmitResponse = Schema.Struct({
   notice: Notice,

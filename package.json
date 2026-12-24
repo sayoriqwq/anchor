@@ -29,9 +29,7 @@
   },
   "knip": {
     "ignoreDependencies": [
-      "@typescript/native",
-      "@effect/sql-sqlite-node",
-      "@earendil-works/pi-tui"
+      "@typescript/native"
     ]
   },
   "peerDependencies": {

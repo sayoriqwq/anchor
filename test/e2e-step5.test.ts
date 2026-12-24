@@ -502,6 +502,46 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
               ),
             ).toBe(true)
           }
+
+          // Detached OS survival: even if parent Pi process disconnects/exits & completionFiber is interrupted,
+          // the OS-detached monitor finishes the command and posts NoticeOnly directly over UDS!
+          const slowDetached = yield* runWithAutoBackground({
+            command: 'node',
+            args: ['-e', 'setTimeout(() => process.stdout.write("survived-pi-exit"), 180)'],
+            cwd: sandbox,
+            threshold: '20 millis',
+            socketPath: paths.socketPath,
+            workspaceId: wsId,
+            isSessionActive: () => true,
+            host: {
+              sendMessage: () => {
+                throw new Error('parent Pi already exited')
+              },
+            },
+          })
+          expect(slowDetached._tag).toBe('Backgrounded')
+          if (slowDetached._tag === 'Backgrounded') {
+            yield* Fiber.interrupt(slowDetached.completionFiber)
+            yield* slowDetached.detachParentLink
+            const expectedNoticeId = `bg-${slowDetached.jobId}`
+            let foundDetached = false
+            for (let i = 0; i < 40; i++) {
+              const vDetached = yield* board.rest.view({
+                params: { workspaceId: wsId },
+              })
+              if (
+                Array.some(
+                  vDetached.notices,
+                  n => n.noticeId === expectedNoticeId && String.includes('survived-pi-exit')(n.evidence),
+                )
+              ) {
+                foundDetached = true
+                break
+              }
+              yield* Effect.sleep('25 millis')
+            }
+            expect(foundDetached).toBe(true)
+          }
         }),
       ))
   })

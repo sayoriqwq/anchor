@@ -23,6 +23,7 @@ import {
   workspaceFlag,
   workspaceRootFlag,
 } from './common'
+import { daemonCmd, initCmd, statusCmd } from './daemon-commands'
 import { decisionCmd } from './decision-commands'
 import {
   assignmentAttachCmd,
@@ -36,21 +37,6 @@ import {
 } from './deliver-commands'
 
 export { CliTty }
-
-function runStatus() {
-  return withUdsClient({
-    caller: Option.none(),
-  }, client =>
-    Effect.gen(function* () {
-      const status = yield* client.rest.status()
-      yield* Console.log(`ok version=${status.version} pid=${status.pid} socket=${status.socketPath}`)
-    }))
-}
-
-const statusCmd = Command.make('status', {}, runStatus)
-
-const daemonStatusCmd = Command.make('status', {}, runStatus)
-const daemonCmd = Command.make('daemon').pipe(Command.withSubcommands([daemonStatusCmd]))
 
 const viewCmd = Command.make(
   'view',
@@ -577,6 +563,7 @@ export const anchorCliCommand = Command.make('anchor').pipe(
   Command.withSubcommands([
     statusCmd,
     daemonCmd,
+    initCmd,
     viewCmd,
     leaseCmd,
     mateCmd,

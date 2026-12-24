@@ -1,12 +1,95 @@
 import type { Duration } from 'effect'
 import type { PiWakeHost } from './wake-consumer'
 import type { TrackId, WorkspaceId } from '@/wire'
-import { Clock, Effect, Fiber, Option, Random, Schema, Stream, String } from 'effect'
+import { execPath } from 'node:process'
+import { Clock, Effect, Exit, Fiber, Option, Queue, Random, Schema, Scope, Stream, String } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { Fault, Id, makeScopedAnchorUdsClient, Text } from '@/wire'
 
 const decodeId = Schema.decodeEffect(Id)
 const decodeText = Schema.decodeEffect(Text)
+
+const BgMonitorConfigJson = Schema.fromJsonString(
+  Schema.Struct({
+    command: Schema.String,
+    args: Schema.Array(Schema.String),
+    cwd: Schema.String,
+    socketPath: Schema.String,
+    workspaceId: Schema.String,
+    trackId: Schema.optional(Schema.String),
+    jobId: Schema.String,
+  }),
+)
+const encodeMonitorConfig = Schema.encodeEffect(BgMonitorConfigJson)
+
+const BgMonitorResultJson = Schema.fromJsonString(
+  Schema.Struct({
+    exitCode: Schema.Finite,
+    stdout: Schema.String,
+    stderr: Schema.String,
+  }),
+)
+const decodeMonitorResult = Schema.decodeUnknownOption(BgMonitorResultJson)
+
+const DETACHED_MONITOR_SCRIPT = `
+const { spawn } = require('node:child_process');
+const http = require('node:http');
+const cfg = JSON.parse(process.env.ANCHOR_BG_CONFIG || '{}');
+let parentAlive = true;
+process.stdin.on('end', () => { parentAlive = false; });
+process.stdin.on('close', () => { parentAlive = false; });
+process.stdin.resume();
+
+const child = spawn(cfg.command, cfg.args || [], { cwd: cfg.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+const outChunks = [];
+const errChunks = [];
+const MAX = 1024 * 1024;
+let outLen = 0;
+let errLen = 0;
+child.stdout.on('data', (c) => { if (outLen < MAX) { outChunks.push(c); outLen += c.length; } });
+child.stderr.on('data', (c) => { if (errLen < MAX) { errChunks.push(c); errLen += c.length; } });
+
+function sendNotice(exitCode, stdout, stderr) {
+  const preview = (stdout || stderr || '').trim().slice(0, 2000) || ('exitCode=' + exitCode);
+  const body = JSON.stringify({
+    noticeId: 'bg-' + cfg.jobId,
+    ...(cfg.trackId ? { trackId: cfg.trackId } : {}),
+    kind: 'background_command_finished',
+    summary: 'Background command "' + cfg.command + '" exited ' + exitCode + ' (job ' + cfg.jobId + ').',
+    evidence: preview,
+  });
+  const req = http.request({
+    socketPath: cfg.socketPath,
+    path: '/v1/workspaces/' + encodeURIComponent(cfg.workspaceId) + '/notices',
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+      'x-anchor-caller': JSON.stringify({ _tag: 'NoticeOnly' }),
+    },
+  }, (res) => { res.resume(); res.on('end', () => process.exit(0)); });
+  req.on('error', () => process.exit(0));
+  req.write(body);
+  req.end();
+}
+
+function finish(exitCode, stdout, stderr) {
+  if (!parentAlive) {
+    sendNotice(exitCode, stdout, stderr);
+    return;
+  }
+  const line = JSON.stringify({ exitCode, stdout, stderr });
+  process.stdout.on('error', () => sendNotice(exitCode, stdout, stderr));
+  process.stdout.write(line, () => process.exit(0));
+}
+
+child.on('error', (err) => finish(1, '', String(err && err.message ? err.message : err)));
+child.on('close', (code) => {
+  const stdout = Buffer.concat(outChunks).toString('utf8');
+  const stderr = Buffer.concat(errChunks).toString('utf8');
+  finish(typeof code === 'number' ? code : 1, stdout, stderr);
+});
+`
 
 export interface BgCommandOptions {
   readonly command: string
@@ -31,41 +114,12 @@ interface BgCommandOutcome {
 
 type BgCommandStartResult
   = | { readonly _tag: 'Completed', readonly outcome: BgCommandOutcome }
-    | { readonly _tag: 'Backgrounded', readonly jobId: string, readonly completionFiber: Fiber.Fiber<BgCommandOutcome, never> }
-
-const runSubprocess = Effect.fn('hosts/pi/bg-command/runSubprocess')(function* (
-  command: string,
-  args: ReadonlyArray<string>,
-  cwd: string,
-) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      const handle = yield* spawner.spawn(ChildProcess.make(command, [...args], { cwd }))
-      const [stdout, stderr, exitCode] = yield* Effect.all(
-        [
-          handle.stdout.pipe(Stream.decodeText(), Stream.mkString),
-          handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
-          handle.exitCode,
-        ],
-        { concurrency: 'unbounded' },
-      )
-      return {
-        exitCode: Number(exitCode),
-        stdout,
-        stderr,
-      }
-    }),
-  ).pipe(
-    Effect.catch(err =>
-      Effect.succeed({
-        exitCode: 1,
-        stdout: '',
-        stderr: err.message ?? globalThis.String(err),
-      }),
-    ),
-  )
-})
+    | {
+      readonly _tag: 'Backgrounded'
+      readonly jobId: string
+      readonly completionFiber: Fiber.Fiber<BgCommandOutcome, never>
+      readonly detachParentLink: Effect.Effect<void>
+    }
 
 const emitFallbackNotice = Effect.fn('hosts/pi/bg-command/emitFallbackNotice')(function* (input: {
   readonly socketPath: string
@@ -114,24 +168,101 @@ const emitFallbackNotice = Effect.fn('hosts/pi/bg-command/emitFallbackNotice')(f
 /**
  * Firstmate 5-second auto-background shell runner (`North surface.md#background`):
  * - Finishes within `threshold` (default 5 seconds): returns output inline.
- * - Exceeds `threshold`: detaches to background immediately; on finish delivers local `followUp`
- *   if same Firstmate session is still active, else emits an unprivileged `notice.emit`.
+ * - Exceeds `threshold`: detaches via `ChildProcessHandle.unref` inside an OS-detached Node
+ *   monitor so it survives even full Pi process exit; while Pi remains alive delivers local
+ *   `followUp` (or falls back to `notice.emit` if session inactive/throws); if Pi exits before
+ *   command completion, the detached monitor posts the idempotent `NoticeOnly` notice directly over UDS.
  */
 export const runWithAutoBackground = Effect.fn('hosts/pi/bg-command/runWithAutoBackground')(function* (
   options: BgCommandOptions,
 ) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const now = yield* Clock.currentTimeMillis
   const nonce = yield* Random.nextIntBetween(0, 1_679_616)
   const jobId = `job-${now}-${nonce.toString(36)}`
   const args = options.args ?? []
   const threshold = options.threshold ?? '5 seconds'
 
-  const procFiber = yield* Effect.forkDetach(runSubprocess(options.command, args, options.cwd))
+  const configJson = yield* encodeMonitorConfig({
+    command: options.command,
+    args,
+    cwd: options.cwd,
+    socketPath: options.socketPath,
+    workspaceId: options.workspaceId,
+    jobId,
+    ...(options.trackId !== undefined
+      ? { trackId: options.trackId }
+      : {}),
+  }).pipe(Effect.orElseSucceed(() => '{}'))
+
+  const keepaliveQueue = yield* Queue.unbounded<Uint8Array>()
+  const monitorScope = yield* Scope.make()
+  const handleOpt = yield* Scope.provide(monitorScope)(
+    spawner.spawn(
+      ChildProcess.make(execPath, ['-e', DETACHED_MONITOR_SCRIPT], {
+        cwd: options.cwd,
+        detached: true,
+        stdin: Stream.fromQueue(keepaliveQueue),
+        stdout: 'pipe',
+        stderr: 'ignore',
+        env: { ANCHOR_BG_CONFIG: configJson },
+        extendEnv: true,
+      }),
+    ),
+  ).pipe(Effect.option)
+
+  if (Option.isNone(handleOpt)) {
+    yield* Queue.shutdown(keepaliveQueue)
+    yield* Scope.close(monitorScope, Exit.void)
+    return {
+      _tag: 'Completed',
+      outcome: {
+        jobId,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Failed to spawn background command monitor.',
+        routedVia: 'inline',
+      },
+    } satisfies BgCommandStartResult
+  }
+
+  const handle = handleOpt.value
+
+  const procFiber = yield* Effect.forkDetach(
+    Effect.all(
+      [
+        handle.stdout.pipe(Stream.decodeText(), Stream.mkString),
+        handle.exitCode,
+      ],
+      { concurrency: 'unbounded' },
+    ).pipe(
+      Effect.map(([raw]) => {
+        const parsed = decodeMonitorResult(raw)
+        return Option.isSome(parsed)
+          ? parsed.value
+          : {
+              exitCode: 1,
+              stdout: '',
+              stderr: String.trim(raw),
+            }
+      }),
+      Effect.catch(err =>
+        Effect.succeed({
+          exitCode: 1,
+          stdout: '',
+          stderr: err.message ?? globalThis.String(err),
+        }),
+      ),
+    ),
+  )
+
   const quickOpt = yield* Fiber.join(procFiber).pipe(
     Effect.timeoutOption(threshold),
   )
 
   if (Option.isSome(quickOpt)) {
+    yield* Queue.shutdown(keepaliveQueue)
+    yield* Scope.close(monitorScope, Exit.void)
     const res = quickOpt.value
     const outcome: BgCommandOutcome = {
       jobId,
@@ -143,9 +274,13 @@ export const runWithAutoBackground = Effect.fn('hosts/pi/bg-command/runWithAutoB
     return { _tag: 'Completed', outcome } satisfies BgCommandStartResult
   }
 
+  yield* handle.unref.pipe(Effect.orElseSucceed(() => undefined))
+
   const completionFiber = yield* Effect.forkDetach(
     Effect.gen(function* () {
       const res = yield* Fiber.join(procFiber)
+      yield* Queue.shutdown(keepaliveQueue)
+      yield* Scope.close(monitorScope, Exit.void)
       const preview = String.trim(res.stdout || res.stderr)
       let routedVia: 'followUp' | 'notice'
       if (options.isSessionActive()) {
@@ -214,5 +349,8 @@ export const runWithAutoBackground = Effect.fn('hosts/pi/bg-command/runWithAutoB
     _tag: 'Backgrounded',
     jobId,
     completionFiber,
+    detachParentLink: Queue.shutdown(keepaliveQueue).pipe(
+      Effect.andThen(Scope.close(monitorScope, Exit.void)),
+    ),
   } satisfies BgCommandStartResult
 })
