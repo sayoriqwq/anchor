@@ -211,6 +211,17 @@ export const Assignment = Schema.Struct({
 })
 export type Assignment = typeof Assignment.Type
 
+export const DecisionDraft = Schema.Struct({
+  decisionId: DecisionId,
+  trackId: opt(TrackId),
+  mateId: opt(MateId),
+  quote: Text,
+  note: opt(Text),
+  heavy: Schema.Boolean,
+  supersedes: opt(DecisionId),
+})
+export type DecisionDraft = typeof DecisionDraft.Type
+
 export const Decision = Schema.Struct({
   decisionId: DecisionId,
   trackId: opt(TrackId),
@@ -222,6 +233,35 @@ export const Decision = Schema.Struct({
   at: Nat,
 })
 export type Decision = typeof Decision.Type
+
+const PresetHostKind = Schema.Literals([
+  'Pi',
+  'AgyCli',
+  'CodexApp',
+  'AntigravityApp',
+])
+
+export const PresetModelSnapshot = Schema.Struct({
+  preset: opt(Id),
+  host: PresetHostKind,
+  provider: opt(Text),
+  model: opt(Text),
+  thinkingLevel: opt(Text),
+  command: opt(Text),
+  args: Text.pipe(Schema.Array, opt),
+})
+export type PresetModelSnapshot = typeof PresetModelSnapshot.Type
+
+export const AuditEntry = Schema.Struct({
+  seq: AuditSeq,
+  verb: Schema.String,
+  mateId: opt(MateId),
+  trackId: opt(TrackId),
+  caller: Schema.NullOr(Caller),
+  payload: Schema.Unknown,
+  at: Nat,
+})
+export type AuditEntry = typeof AuditEntry.Type
 
 export const DecisionContextItem = Schema.Union([
   Schema.TaggedStruct('Full', { decision: Decision }),
@@ -658,6 +698,7 @@ export const AskReplyPayload = Schema.Struct({
   origin: opt(Text),
   selectedOptionId: opt(Id),
   followups: FollowupDraft.pipe(Schema.Array, opt),
+  decisions: DecisionDraft.pipe(Schema.Array, opt),
   wakeRequester: opt(Schema.Boolean),
 })
 export type AskReplyPayload = typeof AskReplyPayload.Type
@@ -665,6 +706,7 @@ export type AskReplyPayload = typeof AskReplyPayload.Type
 export const AskReplyResponse = Schema.Struct({
   ask: Ask,
   followups: Schema.Array(Followup),
+  decisions: Schema.Array(Decision),
   wake: opt(WakeJob),
   revision: AuditSeq,
 })
@@ -738,6 +780,45 @@ export const CoordCancelResponse = Schema.Struct({
   revision: AuditSeq,
 })
 export type CoordCancelResponse = typeof CoordCancelResponse.Type
+
+export const DecisionRecordPayload = Schema.Struct({
+  opId: OpId,
+  items: Schema.NonEmptyArray(DecisionDraft),
+})
+export type DecisionRecordPayload = typeof DecisionRecordPayload.Type
+
+export const DecisionRecordResponse = Schema.Struct({
+  decisions: Schema.Array(Decision),
+  revision: AuditSeq,
+})
+export type DecisionRecordResponse = typeof DecisionRecordResponse.Type
+
+export const DecisionListResponse = Schema.Struct({
+  workspaceId: WorkspaceId,
+  revision: Nat,
+  decisions: Schema.Array(Decision),
+})
+export type DecisionListResponse = typeof DecisionListResponse.Type
+
+export const DecisionExportResponse = Schema.Struct({
+  workspaceId: WorkspaceId,
+  trackId: opt(TrackId),
+  revision: Nat,
+  activeDecisions: Schema.Array(Decision),
+  allDecisions: Schema.Array(Decision),
+})
+export type DecisionExportResponse = typeof DecisionExportResponse.Type
+
+export const AuditListResponse = Schema.Struct({
+  workspaceId: WorkspaceId,
+  revision: Nat,
+  entries: Schema.Array(AuditEntry),
+  nextAfterSeq: opt(AuditSeq),
+})
+export type AuditListResponse = typeof AuditListResponse.Type
+
+export const BooleanFlagFromString = Schema.Literals(['true', 'false'])
+export const NatFromString = Schema.FiniteFromString.pipe(Schema.decodeTo(Nat))
 
 export const WakeSendPayload = Schema.Struct({
   opId: OpId,

@@ -6,7 +6,7 @@ import { makeAnchorDaemonLayer } from './server'
 const DaemonMainLayer = Layer.unwrap(
   Effect.gen(function* () {
     const paths = yield* resolveAnchorPaths()
-    return makeAnchorDaemonLayer({ paths })
+    return makeAnchorDaemonLayer({ paths, configDir: paths.configDir })
   }),
 ).pipe(Layer.provide(AnchorPathsEnvLayer))
 

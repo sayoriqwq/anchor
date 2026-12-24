@@ -22,6 +22,7 @@ import {
   workspaceFlag,
   workspaceRootFlag,
 } from './common'
+import { decisionCmd } from './decision-commands'
 
 export { CliTty }
 
@@ -481,6 +482,7 @@ export const anchorCliCommand = Command.make('anchor').pipe(
     askCmd,
     followupCmd,
     coordCmd,
+    decisionCmd,
     wakeCmd,
     noticeCmd,
   ]),

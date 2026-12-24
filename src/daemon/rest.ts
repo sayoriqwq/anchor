@@ -48,6 +48,13 @@ import {
   handleNoticeAck,
   handleWakeSend,
 } from './collaboration'
+import {
+  handleAuditList,
+  handleDecisionExport,
+  handleDecisionList,
+  handleDecisionRecord,
+} from './decisions'
+import { PresetResolverService } from './presets'
 import { WorkspaceRegistry } from './workspaces'
 
 export class DaemonRuntimeInfo extends Context.Service<
@@ -97,6 +104,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
     const registry = yield* WorkspaceRegistry
     const runtimeInfo = yield* DaemonRuntimeInfo
     const lifecycleOpt = yield* ManagedLifecycleService
+    const presetResolver = yield* PresetResolverService
 
     return handlers.handleAll({
       status: () =>
@@ -476,6 +484,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
               caller,
               payload,
               lifecycleOpt,
+              presetResolver,
             })
           }),
         ),
@@ -492,6 +501,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
               caller,
               payload,
               lifecycleOpt,
+              presetResolver,
             })
           }),
         ),
@@ -685,6 +695,57 @@ export const RestHandlersLive = HttpApiBuilder.group(
               coordId: params.coordId,
               caller,
               payload,
+            })
+          }),
+        ),
+
+      decisionRecord: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDecisionRecord({ ws, caller, payload })
+          }),
+        ),
+
+      decisionList: ({ params, query }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDecisionList({
+              ws,
+              workspaceId: params.workspaceId,
+              trackId: query.trackId,
+              mateId: query.mateId,
+              includeSuperseded: query.includeSuperseded === 'true',
+              heavyOnly: query.heavyOnly === 'true',
+            })
+          }),
+        ),
+
+      decisionExport: ({ params, query }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDecisionExport({
+              ws,
+              workspaceId: params.workspaceId,
+              trackId: query.trackId,
+            })
+          }),
+        ),
+
+      auditList: ({ params, query }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAuditList({
+              ws,
+              workspaceId: params.workspaceId,
+              afterSeq: query.afterSeq,
+              limit: query.limit,
+              mateId: query.mateId,
+              trackId: query.trackId,
             })
           }),
         ),

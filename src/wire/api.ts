@@ -22,6 +22,8 @@ import {
   AssignmentDispatchResponse,
   AssignmentHandoverPayload,
   AssignmentHandoverResponse,
+  AuditListResponse,
+  BooleanFlagFromString,
   CoordCancelPayload,
   CoordCancelResponse,
   CoordId,
@@ -30,6 +32,10 @@ import {
   CoordRespondPayload,
   CoordRespondResponse,
   DaemonStatus,
+  DecisionExportResponse,
+  DecisionListResponse,
+  DecisionRecordPayload,
+  DecisionRecordResponse,
   EventsQueryRole,
   Fault,
   FollowupId,
@@ -47,6 +53,7 @@ import {
   MateShowResponse,
   MateUpdatePayload,
   MateUpdateResponse,
+  NatFromString,
   NoticeAckPayload,
   NoticeAckResponse,
   NoticeEmitPayload,
@@ -253,6 +260,50 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: CoordCancelPayload,
       success: CoordCancelResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('decisionRecord', '/v1/workspaces/:workspaceId/decisions', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      payload: DecisionRecordPayload,
+      success: DecisionRecordResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.get('decisionList', '/v1/workspaces/:workspaceId/decisions', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      query: {
+        trackId: Schema.optional(TrackId),
+        mateId: Schema.optional(MateId),
+        includeSuperseded: Schema.optional(BooleanFlagFromString),
+        heavyOnly: Schema.optional(BooleanFlagFromString),
+      },
+      success: DecisionListResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.get('decisionExport', '/v1/workspaces/:workspaceId/decisions/export', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      query: {
+        trackId: Schema.optional(TrackId),
+      },
+      success: DecisionExportResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.get('auditList', '/v1/workspaces/:workspaceId/audit', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      query: {
+        afterSeq: Schema.optional(NatFromString),
+        limit: Schema.optional(NatFromString),
+        mateId: Schema.optional(MateId),
+        trackId: Schema.optional(TrackId),
+      },
+      success: AuditListResponse,
       error: Fault,
     }),
     HttpApiEndpoint.post('noticeEmit', '/v1/workspaces/:workspaceId/notices', {

@@ -40,6 +40,7 @@ import {
   prepareFollowupUpdate,
   prepareVerticalWake,
 } from '@/core/collaboration'
+import { authorizeAndPrepareDecisionBatch } from '@/core/decisions'
 import { firstmateStationKey } from '@/core/keys'
 import { withStationLock } from '@/wake/dispatcher'
 import {
@@ -301,6 +302,7 @@ export const handleAskReply = Effect.fn('daemon/collaboration/handleAskReply')(f
           origin: payload.origin ?? null,
           selectedOptionId: payload.selectedOptionId ?? null,
           followups: payload.followups ?? [],
+          decisions: payload.decisions ?? [],
           wakeRequester: payload.wakeRequester ?? true,
         },
         responseSchema: AskReplyResponse,
@@ -309,6 +311,20 @@ export const handleAskReply = Effect.fn('daemon/collaboration/handleAskReply')(f
             ? yield* ws.store.getAssignment(ask.asker.mateId)
             : Option.none()
           const at = yield* ws.store.nowMillis
+          const decisionsToRecord = (payload.decisions !== undefined && payload.decisions.length > 0)
+            ? yield* authorizeAndPrepareDecisionBatch({
+              caller,
+              items: payload.decisions,
+              callerAssignment,
+              activeLeaseGen: activeLease,
+              env: {
+                getMate: ws.store.getMate,
+                getTrack: ws.store.getTrack,
+                getDecision: ws.store.getDecision,
+              },
+              at,
+            })
+            : []
           const revision = yield* ws.store.appendAudit({
             verb: 'ask.reply',
             mateId: ask.asker._tag === 'Mate'
@@ -323,6 +339,7 @@ export const handleAskReply = Effect.fn('daemon/collaboration/handleAskReply')(f
               origin: payload.origin ?? null,
               selectedOptionId: payload.selectedOptionId ?? null,
               followupIds: Array.map(payload.followups ?? [], f => f.followupId),
+              decisionIds: Array.map(decisionsToRecord, d => d.decisionId),
             },
           })
 
@@ -346,17 +363,21 @@ export const handleAskReply = Effect.fn('daemon/collaboration/handleAskReply')(f
           yield* ws.store.updateAsk(prepared.ask)
           for (const followup of prepared.followups)
             yield* ws.store.insertFollowup(followup)
+          for (const decision of decisionsToRecord)
+            yield* ws.store.insertDecision(decision)
           if (prepared.wake !== undefined)
             yield* ws.store.insertWake(prepared.wake, { trackId: ask.trackId })
 
-          yield* ws.store.invalidate(
-            prepared.wake !== undefined
-              ? ['asks', 'followups', 'wakes', 'audit']
-              : ['asks', 'followups', 'audit'],
-          )
+          const topics: Array<import('@/storage/internal').ReactivityTopic> = ['asks', 'followups', 'audit']
+          if (decisionsToRecord.length > 0)
+            topics.push('decisions')
+          if (prepared.wake !== undefined)
+            topics.push('wakes')
+          yield* ws.store.invalidate(topics)
           return {
             ask: prepared.ask,
             followups: prepared.followups,
+            decisions: [...decisionsToRecord],
             revision,
             ...(prepared.wake !== undefined
               ? { wake: prepared.wake }

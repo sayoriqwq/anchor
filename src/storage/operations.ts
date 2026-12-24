@@ -1,17 +1,19 @@
 import type { StorageBase } from './internal'
-import type { Caller, FirstmateLease, MateId, OpId, TrackId } from '@/wire'
-import { Effect, Option, Schema } from 'effect'
+import type { AuditEntry, Caller, FirstmateLease, MateId, OpId, TrackId } from '@/wire'
+import { Array, Effect, Option, Schema } from 'effect'
 import {
   AuditSeq,
   Caller as CallerSchema,
   Fault,
   Generation as GenerationSchema,
+  MateId as MateIdSchema,
   Nat,
   OpId as OpIdSchema,
   STRICT_PARSE_OPTIONS,
   Text as TextSchema,
+  TrackId as TrackIdSchema,
 } from '@/wire'
-import { decodeOneOptionStrict, decodeOneStrict, mapStorageError } from './internal'
+import { decodeOneOptionStrict, decodeOneStrict, decodeRowsStrict, mapStorageError } from './internal'
 
 const CallerOrNullJson = CallerSchema.pipe(Schema.NullOr, Schema.fromJsonString)
 const UnknownJson = Schema.fromJsonString(Schema.Unknown)
@@ -43,6 +45,16 @@ const CountRow = Schema.Struct({
   count: Nat,
 })
 
+const AuditRow = Schema.Struct({
+  seq: AuditSeq,
+  verb: Schema.String,
+  mate_id: Schema.NullOr(MateIdSchema),
+  track_id: Schema.NullOr(TrackIdSchema),
+  caller_json: CallerOrNullJson,
+  payload_json: UnknownJson,
+  at: Nat,
+})
+
 interface AuditEntryInput {
   readonly verb: string
   readonly mateId?: MateId | undefined
@@ -60,6 +72,7 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
   const decodeMaxSeq = decodeOneStrict(MaxSeqRow, 'Failed to decode audit max seq')
   const decodeSeq = decodeOneStrict(SeqRow, 'Failed to decode audit seq')
   const decodeCount = decodeOneStrict(CountRow, 'Failed to decode count')
+  const decodeAuditRows = decodeRowsStrict(AuditRow, 'Failed to decode audit rows')
 
   const getRevision = Effect.fn('storage/operations/getRevision')(function* () {
     const rows = yield* sql`SELECT MAX(seq) AS max_seq FROM audit`.pipe(
@@ -191,6 +204,50 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
       return result
     })
 
+  const listAuditPaginated = Effect.fn('storage/operations/listAuditPaginated')(function* (options: {
+    readonly afterSeq?: number | undefined
+    readonly limit?: number | undefined
+    readonly mateId?: MateId | undefined
+    readonly trackId?: TrackId | undefined
+  }) {
+    const afterSeq = Math.max(0, options.afterSeq ?? 0)
+    const limit = Math.min(200, Math.max(1, options.limit ?? 50))
+    const rows = options.trackId !== undefined
+      ? yield* sql`
+          SELECT * FROM audit
+          WHERE seq > ${afterSeq} AND track_id = ${options.trackId}
+          ORDER BY seq ASC
+          LIMIT ${limit}
+        `.pipe(Effect.mapError(mapStorageError('Failed to list track audit')))
+      : options.mateId !== undefined
+        ? yield* sql`
+            SELECT * FROM audit
+            WHERE seq > ${afterSeq} AND mate_id = ${options.mateId}
+            ORDER BY seq ASC
+            LIMIT ${limit}
+          `.pipe(Effect.mapError(mapStorageError('Failed to list mate audit')))
+        : yield* sql`
+            SELECT * FROM audit
+            WHERE seq > ${afterSeq}
+            ORDER BY seq ASC
+            LIMIT ${limit}
+          `.pipe(Effect.mapError(mapStorageError('Failed to list audit')))
+    const decoded = yield* decodeAuditRows(rows)
+    return Array.map(decoded, (row): AuditEntry => ({
+      seq: row.seq,
+      verb: row.verb,
+      caller: row.caller_json,
+      payload: row.payload_json,
+      at: row.at,
+      ...(row.mate_id !== null
+        ? { mateId: row.mate_id }
+        : {}),
+      ...(row.track_id !== null
+        ? { trackId: row.track_id }
+        : {}),
+    }))
+  })
+
   const countOperations = Effect.fn('storage/operations/countOperations')(function* () {
     const rows = yield* sql`SELECT COUNT(*) AS count FROM operations`.pipe(
       Effect.mapError(mapStorageError('Failed to count operations')),
@@ -206,6 +263,7 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
     upsertLease,
     deleteLease,
     appendAudit,
+    listAuditPaginated,
     lookupOperation,
     runIdempotent,
     countOperations,

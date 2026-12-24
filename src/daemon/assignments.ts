@@ -1,3 +1,4 @@
+import type { PresetResolver } from './presets'
 import type { WorkspaceRuntime } from './workspaces'
 import type { WorkspaceStore } from '@/storage/store'
 import type { ManagedLifecyclePort } from '@/wake/ports'
@@ -79,8 +80,9 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
   readonly caller: Option.Option<Caller>
   readonly payload: AssignmentDispatchPayload
   readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+  readonly presetResolver: PresetResolver
 }) {
-  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt } = input
+  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt, presetResolver } = input
   const activeLease = yield* ws.store.getActiveLease()
   yield* authorizeControlWrite(caller, activeLease)
 
@@ -133,6 +135,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
     : { mateId, instruction: payload.instruction }
   const prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
   const sessionKey = hostSessionKey(prepared.handle.binding)
+  const modelSnapshot = yield* presetResolver.resolveForBinding(prepared.handle.binding, payload.preset)
 
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
@@ -170,6 +173,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
               instruction: payload.instruction,
               binding: prepared.handle.binding,
               preset: payload.preset ?? null,
+              modelSnapshot,
             },
           })
           const built = yield* buildDispatchTransition({
@@ -214,8 +218,9 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
   readonly caller: Option.Option<Caller>
   readonly payload: AssignmentHandoverPayload
   readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+  readonly presetResolver: PresetResolver
 }) {
-  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt } = input
+  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt, presetResolver } = input
   const activeLease = yield* ws.store.getActiveLease()
   yield* authorizeControlWrite(caller, activeLease)
 
@@ -284,6 +289,10 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
     ? resolvedTarget.handle.binding
     : resolvedTarget.binding
   const sessionKey = hostSessionKey(targetBinding)
+  const presetName = resolvedTarget._tag === 'Managed'
+    ? resolvedTarget.preset
+    : undefined
+  const modelSnapshot = yield* presetResolver.resolveForBinding(targetBinding, presetName)
 
   return yield* withStationLock(
     ws.stationLocks,
@@ -326,6 +335,7 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
                 previousGeneration: previousAssignment.generation,
                 target: resolvedTarget,
                 instruction: payload.instruction,
+                modelSnapshot,
               },
             })
             const built = yield* buildHandoverTransition({

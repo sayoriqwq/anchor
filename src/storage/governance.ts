@@ -180,6 +180,7 @@ export function makeGovernanceAccess(base: StorageBase) {
   const decodeTracks = decodeRowsStrict(TrackRow, 'Failed to decode track rows')
   const decodeAssignmentOpt = decodeOneOptionStrict(AssignmentRow, 'Failed to decode assignment row')
   const decodeAssignments = decodeRowsStrict(AssignmentRow, 'Failed to decode assignment rows')
+  const decodeDecisionOpt = decodeOneOptionStrict(DecisionRow, 'Failed to decode decision row')
   const decodeDecisions = decodeRowsStrict(DecisionRow, 'Failed to decode decision rows')
   const decodeNoticeOpt = decodeOneOptionStrict(NoticeRow, 'Failed to decode notice row')
   const decodeNotices = decodeRowsStrict(NoticeRow, 'Failed to decode notice rows')
@@ -346,6 +347,33 @@ export function makeGovernanceAccess(base: StorageBase) {
     `.pipe(Effect.mapError(mapStorageError('Failed to upsert assignment')))
   })
 
+  const getDecision = Effect.fn('storage/governance/getDecision')(function* (decisionId: DecisionId) {
+    const rows = yield* sql`SELECT * FROM decisions WHERE decision_id = ${decisionId}`.pipe(
+      Effect.mapError(mapStorageError('Failed to query decision')),
+    )
+    const row = yield* decodeDecisionOpt(rows)
+    return Option.map(row, rowToDecision)
+  })
+
+  const listDecisions = Effect.fn('storage/governance/listDecisions')(function* (filter?: {
+    readonly trackId?: TrackId | undefined
+    readonly mateId?: MateId | undefined
+  } | undefined) {
+    const rows = filter?.trackId !== undefined
+      ? yield* sql`
+          SELECT * FROM decisions WHERE track_id = ${filter.trackId} ORDER BY at ASC, decision_id ASC
+        `.pipe(Effect.mapError(mapStorageError('Failed to list track decisions')))
+      : filter?.mateId !== undefined
+        ? yield* sql`
+            SELECT * FROM decisions WHERE mate_id = ${filter.mateId} ORDER BY at ASC, decision_id ASC
+          `.pipe(Effect.mapError(mapStorageError('Failed to list mate decisions')))
+        : yield* sql`
+            SELECT * FROM decisions ORDER BY at ASC, decision_id ASC
+          `.pipe(Effect.mapError(mapStorageError('Failed to list workspace decisions')))
+    const decoded = yield* decodeDecisions(rows)
+    return Array.map(decoded, rowToDecision)
+  })
+
   const listDecisionsForContext = Effect.fn('storage/governance/listDecisionsForContext')(function* (
     mateId: MateId,
     trackId?: TrackId | undefined,
@@ -456,6 +484,8 @@ export function makeGovernanceAccess(base: StorageBase) {
     listAssignments,
     findActiveAssignmentBySession,
     upsertAssignment,
+    getDecision,
+    listDecisions,
     listDecisionsForContext,
     insertDecision,
     insertNoticeIdempotent,

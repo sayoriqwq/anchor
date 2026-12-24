@@ -4,7 +4,6 @@ import type {
   Coordination,
   Decision,
   DecisionContextItem,
-  DecisionId,
   Followup,
   Generation,
   Mate,
@@ -13,14 +12,10 @@ import type {
 } from '@/wire'
 import { Array, Effect, Schema } from 'effect'
 import { Fault, MAX_TEXT_UTF8_BYTES, Text, utf8ByteLength } from '@/wire'
+import { deriveActiveDecisions } from './projections'
 
 function deriveActiveHeavyDecisions(decisions: ReadonlyArray<Decision>): Array<Decision> {
-  const supersededIds = new Set<DecisionId>()
-  for (const decision of decisions) {
-    if (decision.supersedes !== undefined)
-      supersededIds.add(decision.supersedes)
-  }
-  return Array.filter(decisions, d => d.heavy && !supersededIds.has(d.decisionId))
+  return Array.filter(deriveActiveDecisions(decisions), d => d.heavy)
 }
 
 function truncateUtf8(input: string, maxBytes: number): string {

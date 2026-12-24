@@ -1,3 +1,4 @@
+import type { PresetMap } from './presets'
 import type { ManagedLifecyclePort } from '@/wake/ports'
 import type { AnchorRuntimePaths } from '@/wire'
 // @effect-diagnostics-next-line nodeBuiltinImport:off
@@ -10,11 +11,14 @@ import { Reactivity } from 'effect/reactivity'
 import { AnchorDaemonApi, Fault } from '@/wire'
 import { EventsHandlersLive } from './events'
 import { acquireDaemonLock } from './lock'
+import { layerPresetResolver } from './presets'
 import { CallerAuthLive, DaemonRuntimeInfo, ManagedLifecycleService, RestHandlersLive } from './rest'
 import { layerWorkspaceRegistry } from './workspaces'
 
 export interface StartAnchorDaemonOptions {
   readonly paths: AnchorRuntimePaths
+  readonly configDir?: string | undefined
+  readonly presets?: PresetMap | undefined
   readonly lifecyclePort?: ManagedLifecyclePort | undefined
 }
 
@@ -24,6 +28,7 @@ export function makeAnchorDaemonLayer(options: StartAnchorDaemonOptions) {
     Layer.provide([RestHandlersLive, EventsHandlersLive]),
     Layer.provide(CallerAuthLive),
     Layer.provide(layerWorkspaceRegistry({ workspacesFile: paths.workspacesFile })),
+    Layer.provide(layerPresetResolver({ configDir: options.configDir, presets: options.presets })),
     Layer.provide(Layer.succeed(DaemonRuntimeInfo, { socketPath: paths.socketPath })),
     Layer.provide(
       Layer.succeed(

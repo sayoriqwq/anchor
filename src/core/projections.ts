@@ -1,12 +1,24 @@
 import type {
   Ask,
   Coordination,
+  Decision,
+  DecisionId,
   Followup,
   InboxItem,
   Notice,
   WaitingItem,
   WakeJob,
 } from '@/wire'
+import { Array } from 'effect'
+
+export function deriveActiveDecisions(decisions: ReadonlyArray<Decision>): Array<Decision> {
+  const supersededIds = new Set<DecisionId>()
+  for (const decision of decisions) {
+    if (decision.supersedes !== undefined)
+      supersededIds.add(decision.supersedes)
+  }
+  return Array.filter(decisions, d => !supersededIds.has(d.decisionId))
+}
 
 export function deriveInbox(input: {
   readonly asks: ReadonlyArray<Ask>
