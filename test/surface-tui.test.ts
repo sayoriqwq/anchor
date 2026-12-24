@@ -30,6 +30,8 @@ import { formatPlainCrewText, runOpenWorkspace } from '@/hosts/cli/surface-comma
 import anchorPiExtension from '@/hosts/pi/index'
 import { loadSurfaceConfig, SURFACE_CONFIG_FILENAME } from '@/hosts/surface/config'
 import {
+  findClaimableIdlePaneInSnapshot,
+  isIdleShellProcessInfo,
   makeNullTerminalSurface,
   matchStationTabInSnapshot,
   parseHerdrPluginContextJson,
@@ -471,7 +473,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
           expect(spy.focused.length).toBe(1)
           expect(spy.focused[0]?.displayAgent).toBe('firstmate')
-          expect(spy.focused[0]?.herdrSession).toBe('sayori')
+          expect(spy.focused[0]?.herdrSession).toBeUndefined()
 
           const alphaView = yield* board.rest.view({
             params: { workspaceId: wsAlphaId },
@@ -1225,6 +1227,60 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         expect(sanitizedName.length).toBeLessThanOrEqual(32)
         expect(sanitizedName).toMatch(/^[a-z][a-z0-9_-]{0,31}$/)
 
+        const idleExistingSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t3","pane_id":"wK:p3","cwd":"/ws/alpha"}],"agents":[]}}}`)
+        expect(Option.isSome(idleExistingSnap)).toBe(true)
+        if (Option.isSome(idleExistingSnap)) {
+          expect(
+            findClaimableIdlePaneInSnapshot(idleExistingSnap.value, {
+              workspaceRoot: '/ws/alpha',
+              workspaceLabel: 'firstmate',
+            }),
+          ).toEqual(Option.some({
+            kind: 'existing_ws',
+            workspaceId: 'wK',
+            tabId: 'wK:t3',
+            paneId: 'wK:p3',
+          }))
+          expect(
+            findClaimableIdlePaneInSnapshot(idleExistingSnap.value, {
+              workspaceRoot: '/ws/other',
+              workspaceLabel: 'firstmate',
+            }),
+          ).toEqual(Option.none())
+        }
+
+        const freshDefaultSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"w1","label":"Workspace 1"}],"panes":[{"workspace_id":"w1","tab_id":"w1:t1","pane_id":"w1:p1","cwd":"/ws/alpha"}],"agents":[]}}}`)
+        expect(Option.isSome(freshDefaultSnap)).toBe(true)
+        if (Option.isSome(freshDefaultSnap)) {
+          expect(
+            findClaimableIdlePaneInSnapshot(freshDefaultSnap.value, {
+              workspaceRoot: '/ws/alpha',
+              workspaceLabel: 'firstmate',
+            }),
+          ).toEqual(Option.some({
+            kind: 'default_first_window',
+            workspaceId: 'w1',
+            tabId: 'w1:t1',
+            paneId: 'w1:p1',
+          }))
+        }
+
+        expect(isIdleShellProcessInfo({
+          shell_pid: 100,
+          foreground_process_group_id: 100,
+          foreground_processes: [
+            { pid: 100 },
+          ],
+        })).toBe(true)
+        expect(isIdleShellProcessInfo({
+          shell_pid: 100,
+          foreground_process_group_id: 205,
+          foreground_processes: [
+            { pid: 100 },
+            { pid: 205 },
+          ],
+        })).toBe(false)
+
         const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
         const pluginDir = path.join(repoRoot, 'plugins', 'herdr')
         const manifestPath = path.join(pluginDir, 'herdr-plugin.toml')
@@ -1234,8 +1290,8 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         expect(manifest).toContain('[[panes]]')
         expect(manifest).toContain('placement = "popup"')
         expect(manifest).toContain('[[actions]]')
-        expect(manifest).toContain('id = "crew"')
-        expect(manifest).toContain('id = "home"')
+        expect(manifest).toContain('id = "anchor-crew"')
+        expect(manifest).toContain('id = "anchor-home"')
         expect(manifest).not.toContain('config.toml')
 
         const pluginFiles = yield* fs.readDirectory(pluginDir)

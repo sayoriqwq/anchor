@@ -22,7 +22,7 @@ command = [
 ]
 
 [[actions]]
-id = "crew"
+id = "anchor-crew"
 title = "Open Anchor Crew"
 description = "Open the Anchor Crew interactive popup for the active workspace"
 contexts = [
@@ -50,7 +50,7 @@ command = [
 ]
 
 [[actions]]
-id = "home"
+id = "anchor-home"
 title = "Focus Anchor Firstmate"
 description = "Jump back to the active workspace's Firstmate tab"
 contexts = [

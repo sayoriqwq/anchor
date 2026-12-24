@@ -116,6 +116,129 @@ const HerdrIdEnvelopeJson = Schema.fromJsonString(
 
 const decodeHerdrIdEnvelope = Schema.decodeUnknownOption(HerdrIdEnvelopeJson)
 
+const HerdrProcessInfoPayload = Schema.Struct({
+  shell_pid: Schema.Finite,
+  foreground_process_group_id: Schema.Finite,
+  foreground_processes: Schema.Struct({
+    pid: Schema.Finite,
+  }).pipe(Schema.Array, Schema.optional),
+})
+
+const HerdrProcessInfoEnvelopeJson = Schema.fromJsonString(
+  Schema.Struct({
+    result: Schema.optional(
+      Schema.Struct({
+        process_info: Schema.optional(HerdrProcessInfoPayload),
+      }),
+    ),
+  }),
+)
+
+const decodeHerdrProcessInfo = Schema.decodeUnknownOption(HerdrProcessInfoEnvelopeJson)
+
+type HerdrProcessInfo = typeof HerdrProcessInfoPayload.Type
+
+export function isIdleShellProcessInfo(info: HerdrProcessInfo): boolean {
+  if (
+    !Number.isSafeInteger(info.shell_pid)
+    || info.shell_pid <= 0
+    || !Number.isSafeInteger(info.foreground_process_group_id)
+    || info.foreground_process_group_id <= 0
+    || info.foreground_process_group_id !== info.shell_pid
+  ) {
+    return false
+  }
+  if (info.foreground_processes !== undefined) {
+    for (const proc of info.foreground_processes) {
+      if (proc.pid !== info.shell_pid)
+        return false
+    }
+  }
+  return true
+}
+
+function isDefaultUnlabeledWorkspace(label: string): boolean {
+  const trimmed = String.trim(label)
+  return trimmed.length === 0 || trimmed === 'default' || trimmed === 'Workspace 1'
+}
+
+type ClaimableIdlePane
+  = | {
+    readonly kind: 'existing_ws'
+    readonly workspaceId: string
+    readonly tabId: string
+    readonly paneId: string
+  }
+  | {
+    readonly kind: 'default_first_window'
+    readonly workspaceId: string
+    readonly tabId: string
+    readonly paneId: string
+  }
+
+export function findClaimableIdlePaneInSnapshot(
+  snap: HerdrSnapshot,
+  options: {
+    readonly workspaceRoot: string
+    readonly workspaceLabel: string
+  },
+): Option.Option<ClaimableIdlePane> {
+  const isEmptyUnassignedSinglePane = (pane: typeof HerdrPaneRow.Type) => {
+    if (
+      (pane.agent !== undefined && pane.agent !== null)
+      || (pane.display_agent !== undefined && pane.display_agent !== null)
+    ) {
+      return false
+    }
+    if (!paneMatchesRoot(pane, options.workspaceRoot))
+      return false
+    const tabPanes = Array.filter(snap.panes, p => p.tab_id === pane.tab_id)
+    if (tabPanes.length !== 1)
+      return false
+    if (Array.some(snap.agents, a => a.pane_id === pane.pane_id))
+      return false
+    return true
+  }
+
+  const existingWs = Array.findFirst(snap.workspaces, w => w.label === options.workspaceLabel)
+  if (Option.isSome(existingWs)) {
+    const idleInWs = Array.findFirst(
+      snap.panes,
+      p => p.workspace_id === existingWs.value.workspace_id && isEmptyUnassignedSinglePane(p),
+    )
+    if (Option.isSome(idleInWs)) {
+      return Option.some<ClaimableIdlePane>({
+        kind: 'existing_ws',
+        workspaceId: existingWs.value.workspace_id,
+        tabId: idleInWs.value.tab_id,
+        paneId: idleInWs.value.pane_id,
+      })
+    }
+    return Option.none()
+  }
+
+  if (snap.workspaces.length === 1 && snap.panes.length === 1 && snap.agents.length === 0) {
+    const soleWs = snap.workspaces[0]
+    const solePane = snap.panes[0]
+    if (
+      soleWs !== undefined
+      && solePane !== undefined
+      && solePane.workspace_id === soleWs.workspace_id
+      && isDefaultUnlabeledWorkspace(soleWs.label)
+      && isEmptyUnassignedSinglePane(solePane)
+    ) {
+      return Option.some<ClaimableIdlePane>({
+        kind: 'default_first_window',
+        workspaceId: soleWs.workspace_id,
+        tabId: solePane.tab_id,
+        paneId: solePane.pane_id,
+      })
+    }
+  }
+
+  return Option.none()
+}
+
 export type HerdrSnapshot = typeof HerdrSnapshotPayload.Type
 
 export function parseHerdrSnapshotJson(raw: string): Option.Option<HerdrSnapshot> {
@@ -286,7 +409,15 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
     sessionOverride?: string | undefined,
     timeout: Duration.Input = '8 seconds',
   ) {
-    const activeSession = sessionOverride ?? defaultSession
+    const callerSocketOpt = yield* Config.option(Config.String('HERDR_SOCKET_PATH')).pipe(
+      Effect.orElseSucceed(() => Option.none<string>()),
+    )
+    const insideHerdrWithSocket = Option.isSome(callerSocketOpt) && String.trim(callerSocketOpt.value).length > 0
+    const activeSession = sessionOverride !== undefined
+      ? sessionOverride
+      : insideHerdrWithSocket
+        ? undefined
+        : defaultSession
     const fullArgs = activeSession !== undefined
       ? ['--session', activeSession, ...args]
       : [...args]
@@ -566,6 +697,27 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
       return Option.none<string>()
     })
 
+  const verifyIdleShell = Effect.fnUntraced(function* (
+    paneId: string,
+    sessionOverride?: string | undefined,
+  ) {
+    const res = yield* runHerdr([
+      'pane',
+      'process-info',
+      '--pane',
+      paneId,
+    ], undefined, sessionOverride).pipe(
+      Effect.orElseSucceed(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+    )
+    if (res.exitCode !== 0)
+      return false
+    const parsed = decodeHerdrProcessInfo(res.stdout)
+    const info = Option.isSome(parsed)
+      ? parsed.value.result?.process_info
+      : undefined
+    return info !== undefined && isIdleShellProcessInfo(info)
+  })
+
   const openOrFocusFirstmate = Effect.fnUntraced(function* (spec: OpenFirstmateSpec) {
     const activeSession = spec.herdrSession ?? defaultSession
     const piCmd = Array.join(['pi', ...spec.piArgs], ' ')
@@ -594,62 +746,114 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
     }
 
     const snapOpt = yield* fetchSnapshot(activeSession)
-    const existingWs = Option.isSome(snapOpt)
-      ? Array.findFirst(snapOpt.value.workspaces, w => w.label === 'firstmate')
-      : Option.none()
-
     let paneId: string | undefined
-    if (Option.isNone(existingWs)) {
-      const createdWs = yield* runHerdr([
-        'workspace',
-        'create',
-        '--cwd',
-        spec.workspaceRoot,
-        '--label',
-        'firstmate',
-        '--env',
-        `ANCHOR_WORKSPACE=${spec.workspaceId}`,
-        '--env',
-        'ANCHOR_ROLE=firstmate',
-        '--focus',
-      ], undefined, activeSession)
-      if (createdWs.exitCode !== 0) {
-        return yield* Fault.make({
-          code: 'UNAVAILABLE',
-          message: `herdr workspace create failed: ${String.trim(createdWs.stderr || createdWs.stdout)}`,
-        })
+    let claimedInPlace = false
+
+    if (Option.isSome(snapOpt)) {
+      const candidate = findClaimableIdlePaneInSnapshot(snapOpt.value, {
+        workspaceRoot: spec.workspaceRoot,
+        workspaceLabel: 'firstmate',
+      })
+      if (Option.isSome(candidate)) {
+        const isIdle = yield* verifyIdleShell(candidate.value.paneId, activeSession)
+        if (isIdle) {
+          claimedInPlace = true
+          paneId = candidate.value.paneId
+          if (candidate.value.kind === 'default_first_window') {
+            yield* runHerdr([
+              'workspace',
+              'rename',
+              candidate.value.workspaceId,
+              'firstmate',
+            ], undefined, activeSession).pipe(
+              Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
+            )
+          }
+          yield* runHerdr([
+            'tab',
+            'rename',
+            candidate.value.tabId,
+            'firstmate',
+          ], undefined, activeSession).pipe(
+            Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
+          )
+          yield* runHerdr(['tab', 'focus', candidate.value.tabId], undefined, activeSession).pipe(
+            Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
+          )
+        }
       }
-      const parsed = decodeHerdrIdEnvelope(createdWs.stdout)
-      paneId = Option.isSome(parsed)
-        ? parsed.value.result?.root_pane?.pane_id ?? parsed.value.result?.pane?.pane_id
-        : undefined
     }
-    else {
-      const createdTab = yield* runHerdr([
-        'tab',
-        'create',
-        '--workspace',
-        existingWs.value.workspace_id,
-        '--cwd',
-        spec.workspaceRoot,
-        '--label',
-        'firstmate',
-        '--env',
-        `ANCHOR_WORKSPACE=${spec.workspaceId}`,
-        '--env',
-        'ANCHOR_ROLE=firstmate',
-        '--focus',
-      ], undefined, activeSession)
-      if (createdTab.exitCode !== 0) {
-        return yield* Fault.make({
-          code: 'UNAVAILABLE',
-          message: `herdr tab create failed: ${String.trim(createdTab.stderr || createdTab.stdout)}`,
-        })
+
+    if (!claimedInPlace) {
+      const existingWs = Option.isSome(snapOpt)
+        ? Array.findFirst(snapOpt.value.workspaces, w => w.label === 'firstmate')
+        : Option.none()
+
+      if (Option.isNone(existingWs)) {
+        const createdWs = yield* runHerdr([
+          'workspace',
+          'create',
+          '--cwd',
+          spec.workspaceRoot,
+          '--label',
+          'firstmate',
+          '--env',
+          `ANCHOR_WORKSPACE=${spec.workspaceId}`,
+          '--env',
+          'ANCHOR_ROLE=firstmate',
+          '--focus',
+        ], undefined, activeSession)
+        if (createdWs.exitCode !== 0) {
+          return yield* Fault.make({
+            code: 'UNAVAILABLE',
+            message: `herdr workspace create failed: ${String.trim(createdWs.stderr || createdWs.stdout)}`,
+          })
+        }
+        const parsed = decodeHerdrIdEnvelope(createdWs.stdout)
+        paneId = Option.isSome(parsed)
+          ? parsed.value.result?.root_pane?.pane_id ?? parsed.value.result?.pane?.pane_id
+          : undefined
+        const createdTabId = Option.isSome(parsed)
+          ? parsed.value.result?.tab?.tab_id
+          : undefined
+        if (createdTabId !== undefined) {
+          yield* runHerdr([
+            'tab',
+            'rename',
+            createdTabId,
+            'firstmate',
+          ], undefined, activeSession).pipe(
+            Effect.orElseSucceed(() => ({ exitCode: 0, stdout: '', stderr: '' })),
+          )
+        }
       }
-      const parsed = decodeHerdrIdEnvelope(createdTab.stdout)
-      paneId = Option.isSome(parsed)
-        ? parsed.value.result?.pane?.pane_id ?? parsed.value.result?.root_pane?.pane_id
-        : undefined
+      else {
+        const createdTab = yield* runHerdr([
+          'tab',
+          'create',
+          '--workspace',
+          existingWs.value.workspace_id,
+          '--cwd',
+          spec.workspaceRoot,
+          '--label',
+          'firstmate',
+          '--env',
+          `ANCHOR_WORKSPACE=${spec.workspaceId}`,
+          '--env',
+          'ANCHOR_ROLE=firstmate',
+          '--focus',
+        ], undefined, activeSession)
+        if (createdTab.exitCode !== 0) {
+          return yield* Fault.make({
+            code: 'UNAVAILABLE',
+            message: `herdr tab create failed: ${String.trim(createdTab.stderr || createdTab.stdout)}`,
+          })
+        }
+        const parsed = decodeHerdrIdEnvelope(createdTab.stdout)
+        paneId = Option.isSome(parsed)
+          ? parsed.value.result?.pane?.pane_id ?? parsed.value.result?.root_pane?.pane_id
+          : undefined
+      }
     }
 
     if (paneId === undefined) {

@@ -400,7 +400,9 @@ export const crewCmd = Command.make(
         return
       const ws = wsOpt.value
       const effectiveHerdr = resolveEffectiveHerdrSession(surfaceConfig, ws.workspaceId)
-      const herdrSession = ws.herdrSession ?? effectiveHerdr.session
+      const herdrSession = fromHerdrActive
+        ? undefined
+        : (ws.herdrSession ?? effectiveHerdr.session)
 
       yield* ensureDaemonRunning({
         herdrEnabled: effectiveHerdr.enabled,
@@ -472,7 +474,9 @@ export const homeCmd = Command.make(
         return
       const ws = wsOpt.value
       const effectiveHerdr = resolveEffectiveHerdrSession(surfaceConfig, ws.workspaceId)
-      const herdrSession = ws.herdrSession ?? effectiveHerdr.session
+      const herdrSession = fromHerdrActive
+        ? undefined
+        : (ws.herdrSession ?? effectiveHerdr.session)
       const focused = yield* terminalSurface.focusStation({
         workspaceRoot: ws.rootPath,
         displayAgent: 'firstmate',
