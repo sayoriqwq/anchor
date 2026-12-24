@@ -4,6 +4,7 @@ import type {
   Coordination,
   Decision,
   DecisionContextItem,
+  Deliver,
   Followup,
   Generation,
   Mate,
@@ -127,6 +128,26 @@ function formatContextPackMessage(opts: RenderContextPackOptions): string {
       lines.push(`- ${coord.coordId}: ${coord.summary}`)
   }
 
+  if (pack.openDelivers.length > 0) {
+    lines.push('', 'Open Delivers:')
+    for (const d of pack.openDelivers) {
+      const turn = d.state._tag === 'Open'
+        ? d.state.currentTurn
+        : d.state._tag
+      lines.push(`- ${d.deliverId} (turn=${turn}): ${d.body}`)
+    }
+  }
+
+  if (pack.reworkObligations.length > 0) {
+    lines.push('', 'Active Rework Obligations:')
+    for (const d of pack.reworkObligations) {
+      const reason = d.state._tag === 'Rejected'
+        ? d.state.reason
+        : ''
+      lines.push(`- reworkOf=${d.deliverId}: ${reason}`)
+    }
+  }
+
   if (pack.heavyDecisions.length > 0) {
     lines.push('', 'Heavy Decisions:')
     for (const item of pack.heavyDecisions) {
@@ -158,6 +179,8 @@ export interface BuildContextPackInput {
   readonly openAsks?: ReadonlyArray<Ask> | undefined
   readonly unresolvedFollowups?: ReadonlyArray<Followup> | undefined
   readonly openCoords?: ReadonlyArray<Coordination> | undefined
+  readonly openDelivers?: ReadonlyArray<Deliver> | undefined
+  readonly reworkObligations?: ReadonlyArray<Deliver> | undefined
   readonly askQuestionById?: ReadonlyMap<string, Text> | undefined
   readonly handoverNotes?: ReadonlyArray<Text> | undefined
   readonly utf8BudgetBytes?: number | undefined
@@ -199,6 +222,12 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
   const openCoords: Array<Coordination> = input.openCoords !== undefined
     ? [...input.openCoords]
     : []
+  const openDelivers: Array<Deliver> = input.openDelivers !== undefined
+    ? [...input.openDelivers]
+    : []
+  const reworkObligations: Array<Deliver> = input.reworkObligations !== undefined
+    ? [...input.reworkObligations]
+    : []
 
   const mandatoryPack: ContextPack = input.track !== undefined
     ? {
@@ -210,6 +239,8 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
         openAsks: [],
         unresolvedFollowups: [],
         openCoords: [],
+        openDelivers: [],
+        reworkObligations: [],
         truncated: false,
         utf8BudgetBytes: budget,
       }
@@ -221,6 +252,8 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
         openAsks: [],
         unresolvedFollowups: [],
         openCoords: [],
+        openDelivers: [],
+        reworkObligations: [],
         truncated: false,
         utf8BudgetBytes: budget,
       }
@@ -267,6 +300,8 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
           openAsks: [...openAsks],
           unresolvedFollowups: [...unresolvedFollowups],
           openCoords: [...openCoords],
+          openDelivers: [...openDelivers],
+          reworkObligations: [...reworkObligations],
           truncated,
           utf8BudgetBytes: budget,
         }
@@ -278,6 +313,8 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
           openAsks: [...openAsks],
           unresolvedFollowups: [...unresolvedFollowups],
           openCoords: [...openCoords],
+          openDelivers: [...openDelivers],
+          reworkObligations: [...reworkObligations],
           truncated,
           utf8BudgetBytes: budget,
         }
@@ -333,6 +370,18 @@ export const buildContextPack = Effect.fn('core/context-pack/buildContextPack')(
 
   while (openCoords.length > 0 && utf8ByteLength(rendered) > budget) {
     openCoords.pop()
+    truncated = true
+    ;({ pack, rendered } = renderCurrent())
+  }
+
+  while (openDelivers.length > 0 && utf8ByteLength(rendered) > budget) {
+    openDelivers.pop()
+    truncated = true
+    ;({ pack, rendered } = renderCurrent())
+  }
+
+  while (reworkObligations.length > 0 && utf8ByteLength(rendered) > budget) {
+    reworkObligations.pop()
     truncated = true
     ;({ pack, rendered } = renderCurrent())
   }

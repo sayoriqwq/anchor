@@ -3,6 +3,7 @@ import { SqliteClient, SqliteMigrator } from '@effect/sql-sqlite-node'
 import { Effect } from 'effect'
 import { SqlClient } from 'effect/sql'
 import { makeCollaborationAccess } from './collaboration'
+import { makeDeliversAccess } from './delivers'
 import { makeGovernanceAccess } from './governance'
 import { makeStorageBase, mapStorageError } from './internal'
 import { anchorMigrationsLoader } from './migrations'
@@ -45,6 +46,7 @@ export const openWorkspaceStore = Effect.fn('storage/store/openWorkspaceStore')(
   const operations = makeOperationsAccess(base, maxOperations)
   const governance = makeGovernanceAccess(base)
   const collaboration = makeCollaborationAccess(base)
+  const delivers = makeDeliversAccess(base)
   const wakes = makeWakesAccess(base, governance.getAssignment, operations.getActiveLease)
 
   return {
@@ -59,6 +61,7 @@ export const openWorkspaceStore = Effect.fn('storage/store/openWorkspaceStore')(
     ...operations,
     ...governance,
     ...collaboration,
+    ...delivers,
     ...wakes,
   } as const
 })

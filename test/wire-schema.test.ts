@@ -1,4 +1,4 @@
-import type { AskId, AskState, CoordId, FollowupId, MateId, TrackId, WorkspaceId } from '@/wire'
+import type { AskId, AskState, CoordId, DeliverId, DeliverVerdict, FollowupId, MateId, TrackId, WorkspaceId } from '@/wire'
 import { describe, expect, it } from '@effect/vitest'
 import { ConfigProvider, Effect, Option, Schema, String } from 'effect'
 import { OpenApi } from 'effect/http-api'
@@ -196,6 +196,7 @@ describe('wire schema and HTTP API contract', () => {
         askId: AskId,
         coordId: CoordId,
         followupId: FollowupId,
+        deliverId: DeliverId,
       ) => {
         // @ts-expect-error branded TrackId cannot be assigned to WorkspaceId
         const _wrongWorkspace: WorkspaceId = trackId
@@ -207,12 +208,15 @@ describe('wire schema and HTTP API contract', () => {
         const _wrongCoord: CoordId = askId
         // @ts-expect-error branded FollowupId cannot be assigned to AskId
         const _wrongAsk: AskId = followupId
+        // @ts-expect-error branded DeliverId cannot be assigned to TrackId
+        const _wrongDeliver: TrackId = deliverId
         return [
           _wrongWorkspace,
           _wrongTrack,
           _wrongMate,
           _wrongCoord,
           _wrongAsk,
+          _wrongDeliver,
           coordId,
         ]
       }
@@ -229,7 +233,12 @@ describe('wire schema and HTTP API contract', () => {
         }
         // @ts-expect-error AskState cannot represent Accepted (only Deliver can be Accepted)
         const _badAskState: AskState = { _tag: 'Accepted' }
-        return [_badManaged, _badAskState]
+        // @ts-expect-error Deliver Accept cannot be judged by firstmate (user only)
+        const _badDeliverAccept: DeliverVerdict = {
+          _tag: 'Accept',
+          judgedBy: 'firstmate',
+        }
+        return [_badManaged, _badAskState, _badDeliverAccept]
       }
 
       expect(typeof checkBrands).toBe('function')

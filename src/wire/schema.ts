@@ -56,6 +56,9 @@ export type FollowupId = typeof FollowupId.Type
 export const CoordId = Id.pipe(Schema.brand('CoordId'))
 export type CoordId = typeof CoordId.Type
 
+export const DeliverId = Id.pipe(Schema.brand('DeliverId'))
+export type DeliverId = typeof DeliverId.Type
+
 export const WakeId = Id.pipe(Schema.brand('WakeId'))
 export type WakeId = typeof WakeId.Type
 
@@ -366,6 +369,81 @@ export const Coordination = Schema.Struct({
 })
 export type Coordination = typeof Coordination.Type
 
+export const DeliverRecipient = Schema.Literals(['user', 'firstmate'])
+export type DeliverRecipient = typeof DeliverRecipient.Type
+
+const DeliverTurn = Schema.Literals(['user', 'firstmate', 'mate'])
+
+export const DeliverProgressEntry = Schema.Union([
+  Schema.TaggedStruct('EvidenceRequested', {
+    by: DeliverRecipient,
+    via: EntryVia,
+    request: Text,
+    returnTo: DeliverRecipient,
+    at: Nat,
+  }),
+  Schema.TaggedStruct('EvidenceProvided', {
+    note: Text,
+    evidence: Schema.Array(Text),
+    returnedTo: DeliverRecipient,
+    at: Nat,
+  }),
+  Schema.TaggedStruct('EscalatedToUser', {
+    note: opt(Text),
+    at: Nat,
+  }),
+])
+export type DeliverProgressEntry = typeof DeliverProgressEntry.Type
+
+const DeliverReworkWaiver = Schema.Struct({
+  disposition: Text,
+  via: EntryVia,
+  quote: opt(Text),
+  waivedAt: Nat,
+})
+
+export const DeliverState = Schema.Union([
+  Schema.TaggedStruct('Open', {
+    currentTurn: DeliverTurn,
+  }),
+  Schema.TaggedStruct('Accepted', {
+    judgedBy: Schema.Literal('user'),
+    via: EntryVia,
+    quote: opt(Text),
+    note: opt(Text),
+    settledAt: Nat,
+  }),
+  Schema.TaggedStruct('Rejected', {
+    judgedBy: DeliverRecipient,
+    via: EntryVia,
+    reason: Text,
+    quote: opt(Text),
+    settledAt: Nat,
+    waived: opt(DeliverReworkWaiver),
+  }),
+  Schema.TaggedStruct('Cancelled', {
+    reason: Text,
+    cancelledAt: Nat,
+  }),
+])
+export type DeliverState = typeof DeliverState.Type
+
+export const Deliver = Schema.Struct({
+  deliverId: DeliverId,
+  trackId: TrackId,
+  mateId: MateId,
+  to: DeliverRecipient,
+  body: Text,
+  evidence: Schema.Array(Text),
+  assumptions: Schema.Array(Text),
+  reworkOf: opt(DeliverId),
+  progression: Schema.Array(DeliverProgressEntry),
+  state: DeliverState,
+  createdAt: Nat,
+  updatedAt: Nat,
+})
+export type Deliver = typeof Deliver.Type
+
 export const ContextPack = Schema.Struct({
   mate: Mate,
   track: opt(Track),
@@ -375,6 +453,8 @@ export const ContextPack = Schema.Struct({
   openAsks: Schema.Array(Ask),
   unresolvedFollowups: Schema.Array(Followup),
   openCoords: Schema.Array(Coordination),
+  openDelivers: Schema.Array(Deliver),
+  reworkObligations: Schema.Array(Deliver),
   truncated: Schema.Boolean,
   utf8BudgetBytes: Schema.Int.check(
     Schema.isGreaterThanOrEqualTo(1),
@@ -389,6 +469,13 @@ export const InboxItem = Schema.Union([
     asker: Station,
     trackId: opt(TrackId),
     question: Text,
+  }),
+  Schema.TaggedStruct('DeliverWaitingUser', {
+    deliverId: DeliverId,
+    trackId: TrackId,
+    mateId: MateId,
+    body: Text,
+    assumptions: Schema.Array(Text),
   }),
   Schema.TaggedStruct('WakeNeedsRelay', {
     wakeId: WakeId,
@@ -431,6 +518,27 @@ export const WaitingItem = Schema.Union([
     trackId: opt(TrackId),
     summary: Text,
   }),
+  Schema.TaggedStruct('WaitingFirstmateReview', {
+    deliverId: DeliverId,
+    trackId: TrackId,
+    mateId: MateId,
+  }),
+  Schema.TaggedStruct('WaitingUserAcceptance', {
+    deliverId: DeliverId,
+    trackId: TrackId,
+    mateId: MateId,
+  }),
+  Schema.TaggedStruct('WaitingMateEvidence', {
+    deliverId: DeliverId,
+    trackId: TrackId,
+    mateId: MateId,
+  }),
+  Schema.TaggedStruct('WaitingMateRework', {
+    deliverId: DeliverId,
+    trackId: TrackId,
+    mateId: MateId,
+    reason: Text,
+  }),
 ])
 export type WaitingItem = typeof WaitingItem.Type
 
@@ -440,6 +548,9 @@ export const WakeCause = Schema.Union([
   Schema.TaggedStruct('AskReply', { askId: AskId, auditSeq: AuditSeq }),
   Schema.TaggedStruct('CoordOpen', { coordId: CoordId, auditSeq: AuditSeq }),
   Schema.TaggedStruct('CoordRespond', { coordId: CoordId, auditSeq: AuditSeq }),
+  Schema.TaggedStruct('DeliverSubmit', { deliverId: DeliverId, auditSeq: AuditSeq }),
+  Schema.TaggedStruct('DeliverEvidence', { deliverId: DeliverId, auditSeq: AuditSeq }),
+  Schema.TaggedStruct('DeliverSettle', { deliverId: DeliverId, auditSeq: AuditSeq }),
 ])
 export type WakeCause = typeof WakeCause.Type
 
@@ -836,6 +947,147 @@ export const WakeSendResponse = Schema.Struct({
 })
 export type WakeSendResponse = typeof WakeSendResponse.Type
 
+export const DeliverSubmitPayload = Schema.Struct({
+  opId: OpId,
+  deliverId: DeliverId,
+  trackId: TrackId,
+  to: DeliverRecipient,
+  body: Text,
+  evidence: Schema.Array(Text),
+  assumptions: Schema.Array(Text),
+  reworkOf: opt(DeliverId),
+})
+export type DeliverSubmitPayload = typeof DeliverSubmitPayload.Type
+
+export const DeliverSubmitResponse = Schema.Struct({
+  deliver: Deliver,
+  wake: opt(WakeJob),
+  revision: AuditSeq,
+})
+export type DeliverSubmitResponse = typeof DeliverSubmitResponse.Type
+
+export const DeliverEvidencePayload = Schema.Union([
+  Schema.TaggedStruct('Request', {
+    opId: OpId,
+    request: Text,
+  }),
+  Schema.TaggedStruct('Provide', {
+    opId: OpId,
+    note: Text,
+    evidence: Schema.Array(Text),
+  }),
+])
+export type DeliverEvidencePayload = typeof DeliverEvidencePayload.Type
+
+export const DeliverEvidenceResponse = Schema.Struct({
+  deliver: Deliver,
+  wake: opt(WakeJob),
+  revision: AuditSeq,
+})
+export type DeliverEvidenceResponse = typeof DeliverEvidenceResponse.Type
+
+export const DeliverEscalatePayload = Schema.Struct({
+  opId: OpId,
+  note: opt(Text),
+})
+export type DeliverEscalatePayload = typeof DeliverEscalatePayload.Type
+
+export const DeliverEscalateResponse = Schema.Struct({
+  deliver: Deliver,
+  revision: AuditSeq,
+})
+export type DeliverEscalateResponse = typeof DeliverEscalateResponse.Type
+
+export const DeliverVerdict = Schema.Union([
+  Schema.TaggedStruct('Accept', {
+    judgedBy: Schema.Literal('user'),
+    quote: opt(Text),
+    note: opt(Text),
+  }),
+  Schema.TaggedStruct('Reject', {
+    judgedBy: DeliverRecipient,
+    reason: Text,
+    quote: opt(Text),
+  }),
+])
+export type DeliverVerdict = typeof DeliverVerdict.Type
+
+export const DeliverSettlePayload = Schema.Struct({
+  opId: OpId,
+  verdict: DeliverVerdict,
+  decisions: DecisionDraft.pipe(Schema.Array, opt),
+})
+export type DeliverSettlePayload = typeof DeliverSettlePayload.Type
+
+export const DeliverSettleResponse = Schema.Struct({
+  deliver: Deliver,
+  decisions: Schema.Array(Decision),
+  wake: opt(WakeJob),
+  revision: AuditSeq,
+})
+export type DeliverSettleResponse = typeof DeliverSettleResponse.Type
+
+export const DeliverCancelPayload = Schema.Union([
+  Schema.TaggedStruct('Withdraw', {
+    opId: OpId,
+    reason: Text,
+  }),
+  Schema.TaggedStruct('WaiveRework', {
+    opId: OpId,
+    judgedBy: Schema.Literal('user'),
+    disposition: Text,
+    quote: opt(Text),
+  }),
+])
+export type DeliverCancelPayload = typeof DeliverCancelPayload.Type
+
+export const DeliverCancelResponse = Schema.Struct({
+  deliver: Deliver,
+  revision: AuditSeq,
+})
+export type DeliverCancelResponse = typeof DeliverCancelResponse.Type
+
+export const TrackRetirePayload = Schema.Struct({
+  opId: OpId,
+  expectedRevision: Nat,
+})
+export type TrackRetirePayload = typeof TrackRetirePayload.Type
+
+export const TrackRetireResponse = Schema.Struct({
+  track: Track,
+  clearedWakes: Nat,
+  revision: AuditSeq,
+})
+export type TrackRetireResponse = typeof TrackRetireResponse.Type
+
+export const AssignmentUnbindPayload = Schema.Struct({
+  opId: OpId,
+  reason: Text,
+})
+export type AssignmentUnbindPayload = typeof AssignmentUnbindPayload.Type
+
+export const AssignmentUnbindResponse = Schema.Struct({
+  assignment: Assignment,
+  releasedHandle: Schema.Boolean,
+  cleanupFailedNoticeId: opt(Id),
+  revision: AuditSeq,
+})
+export type AssignmentUnbindResponse = typeof AssignmentUnbindResponse.Type
+
+export const MateEndPayload = Schema.Struct({
+  opId: OpId,
+  reason: Text,
+})
+export type MateEndPayload = typeof MateEndPayload.Type
+
+export const MateEndResponse = Schema.Struct({
+  mate: Mate,
+  releasedHandle: Schema.Boolean,
+  cleanupFailedNoticeId: opt(Id),
+  revision: AuditSeq,
+})
+export type MateEndResponse = typeof MateEndResponse.Type
+
 export const WorkspaceView = Schema.Struct({
   workspaceId: WorkspaceId,
   revision: Nat,
@@ -845,6 +1097,8 @@ export const WorkspaceView = Schema.Struct({
   asks: Schema.Array(Ask),
   followups: Schema.Array(Followup),
   coords: Schema.Array(Coordination),
+  delivers: Schema.Array(Deliver),
+  reworkObligations: Schema.Array(Deliver),
   notices: Schema.Array(Notice),
   inbox: Schema.Array(InboxItem),
   waiting: Schema.Array(WaitingItem),

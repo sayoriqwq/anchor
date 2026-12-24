@@ -3,6 +3,8 @@ import type {
   Coordination,
   Decision,
   DecisionId,
+  Deliver,
+  DeliverId,
   Followup,
   InboxItem,
   Notice,
@@ -20,8 +22,24 @@ export function deriveActiveDecisions(decisions: ReadonlyArray<Decision>): Array
   return Array.filter(decisions, d => !supersededIds.has(d.decisionId))
 }
 
+export function deriveActiveReworks(delivers: ReadonlyArray<Deliver>): Array<Deliver> {
+  const coveredRejectedIds = new Set<DeliverId>()
+  for (const deliver of delivers) {
+    if (deliver.reworkOf !== undefined && deliver.state._tag !== 'Cancelled')
+      coveredRejectedIds.add(deliver.reworkOf)
+  }
+  return Array.filter(
+    delivers,
+    d =>
+      d.state._tag === 'Rejected'
+      && d.state.waived === undefined
+      && !coveredRejectedIds.has(d.deliverId),
+  )
+}
+
 export function deriveInbox(input: {
   readonly asks: ReadonlyArray<Ask>
+  readonly delivers?: ReadonlyArray<Deliver> | undefined
   readonly wakes: ReadonlyArray<WakeJob>
   readonly notices: ReadonlyArray<Notice>
 }): Array<InboxItem> {
@@ -38,6 +56,19 @@ export function deriveInbox(input: {
       ...(ask.trackId !== undefined
         ? { trackId: ask.trackId }
         : {}),
+    })
+  }
+
+  for (const deliver of input.delivers ?? []) {
+    if (deliver.state._tag !== 'Open' || deliver.state.currentTurn !== 'user')
+      continue
+    items.push({
+      _tag: 'DeliverWaitingUser',
+      deliverId: deliver.deliverId,
+      trackId: deliver.trackId,
+      mateId: deliver.mateId,
+      body: deliver.body,
+      assumptions: [...deliver.assumptions],
     })
   }
 
@@ -83,6 +114,7 @@ export function deriveWaiting(input: {
   readonly asks: ReadonlyArray<Ask>
   readonly followups: ReadonlyArray<Followup>
   readonly coords: ReadonlyArray<Coordination>
+  readonly delivers?: ReadonlyArray<Deliver> | undefined
 }): Array<WaitingItem> {
   const items: Array<WaitingItem> = []
 
@@ -127,6 +159,48 @@ export function deriveWaiting(input: {
         ? { trackId: coord.trackId }
         : {}),
     })
+  }
+
+  const delivers = input.delivers ?? []
+  for (const deliver of delivers) {
+    if (deliver.state._tag !== 'Open')
+      continue
+    if (deliver.state.currentTurn === 'firstmate') {
+      items.push({
+        _tag: 'WaitingFirstmateReview',
+        deliverId: deliver.deliverId,
+        trackId: deliver.trackId,
+        mateId: deliver.mateId,
+      })
+    }
+    else if (deliver.state.currentTurn === 'user') {
+      items.push({
+        _tag: 'WaitingUserAcceptance',
+        deliverId: deliver.deliverId,
+        trackId: deliver.trackId,
+        mateId: deliver.mateId,
+      })
+    }
+    else {
+      items.push({
+        _tag: 'WaitingMateEvidence',
+        deliverId: deliver.deliverId,
+        trackId: deliver.trackId,
+        mateId: deliver.mateId,
+      })
+    }
+  }
+
+  for (const rework of deriveActiveReworks(delivers)) {
+    if (rework.state._tag === 'Rejected') {
+      items.push({
+        _tag: 'WaitingMateRework',
+        deliverId: rework.deliverId,
+        trackId: rework.trackId,
+        mateId: rework.mateId,
+        reason: rework.state.reason,
+      })
+    }
   }
 
   return items

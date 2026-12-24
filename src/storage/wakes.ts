@@ -4,6 +4,7 @@ import type { WakeWithHandoverNotes } from '@/core/transitions'
 import type {
   Assignment,
   CoordId,
+  DeliverId,
   Generation,
   MateId,
   Text,
@@ -416,6 +417,41 @@ export function makeWakesAccess(
     return removed
   })
 
+  const deleteQueuedWakesByCauseDeliver = Effect.fn('storage/wakes/deleteQueuedWakesByCauseDeliver')(function* (
+    deliverId: DeliverId,
+  ) {
+    const rows = yield* sql`
+      SELECT * FROM wakes WHERE station_key = 'firstmate' AND status_tag = 'Queued'
+    `.pipe(Effect.mapError(mapStorageError('Failed to scan Firstmate wakes by deliver cause')))
+    const decoded = yield* decodeWakes(rows)
+    let removed = 0
+    for (const row of decoded) {
+      if (
+        (row.cause_json._tag === 'DeliverSubmit' || row.cause_json._tag === 'DeliverEvidence')
+        && row.cause_json.deliverId === deliverId
+      ) {
+        const ok = yield* deleteWake(row.wake_id)
+        if (ok)
+          removed += 1
+      }
+    }
+    return removed
+  })
+
+  const deleteWakesByTrack = Effect.fn('storage/wakes/deleteWakesByTrack')(function* (trackId: TrackId) {
+    const deleted = yield* sql`
+      DELETE FROM wakes WHERE track_id = ${trackId} RETURNING wake_id
+    `.pipe(Effect.mapError(mapStorageError('Failed to clear retired track wakes')))
+    return deleted.length
+  })
+
+  const deleteWakesByMate = Effect.fn('storage/wakes/deleteWakesByMate')(function* (mateId: MateId) {
+    const deleted = yield* sql`
+      DELETE FROM wakes WHERE mate_id = ${mateId} RETURNING wake_id
+    `.pipe(Effect.mapError(mapStorageError('Failed to clear ended mate wakes')))
+    return deleted.length
+  })
+
   return {
     getWake,
     listWakesWithNotesByMate,
@@ -430,5 +466,8 @@ export function makeWakesAccess(
     deleteWakesByMateAndGen,
     deleteFirstmateWakesByGen,
     deleteQueuedWakesByCauseCoord,
+    deleteQueuedWakesByCauseDeliver,
+    deleteWakesByTrack,
+    deleteWakesByMate,
   } as const
 }

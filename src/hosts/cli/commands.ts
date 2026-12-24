@@ -23,6 +23,7 @@ import {
   workspaceRootFlag,
 } from './common'
 import { decisionCmd } from './decision-commands'
+import { assignmentUnbindCmd, deliverCmd, mateEndCmd, trackRetireCmd } from './deliver-commands'
 
 export { CliTty }
 
@@ -209,7 +210,12 @@ const mateUpdateCmd = Command.make(
 )
 
 const mateCmd = Command.make('mate').pipe(
-  Command.withSubcommands([mateCreateCmd, mateShowCmd, mateUpdateCmd]),
+  Command.withSubcommands([
+    mateCreateCmd,
+    mateShowCmd,
+    mateUpdateCmd,
+    mateEndCmd,
+  ]),
 )
 
 const trackOpenCmd = Command.make(
@@ -296,7 +302,7 @@ const trackSummaryCmd = Command.make(
     ),
 )
 
-const trackCmd = Command.make('track').pipe(Command.withSubcommands([trackOpenCmd, trackSummaryCmd]))
+const trackCmd = Command.make('track').pipe(Command.withSubcommands([trackOpenCmd, trackSummaryCmd, trackRetireCmd]))
 
 const assignmentDispatchCmd = Command.make(
   'dispatch',
@@ -389,7 +395,7 @@ const assignmentHandoverCmd = Command.make(
 )
 
 const assignmentCmd = Command.make('assignment').pipe(
-  Command.withSubcommands([assignmentDispatchCmd, assignmentHandoverCmd]),
+  Command.withSubcommands([assignmentDispatchCmd, assignmentHandoverCmd, assignmentUnbindCmd]),
 )
 
 const wakeDoneCmd = Command.make(
@@ -483,6 +489,7 @@ export const anchorCliCommand = Command.make('anchor').pipe(
     followupCmd,
     coordCmd,
     decisionCmd,
+    deliverCmd,
     wakeCmd,
     noticeCmd,
   ]),

@@ -12,7 +12,7 @@ import {
   authorizeWakeDone,
   authorizeWakeDoneAbsent,
 } from '@/core/auth'
-import { deriveInbox, deriveWaiting } from '@/core/projections'
+import { deriveActiveReworks, deriveInbox, deriveWaiting } from '@/core/projections'
 import {
   prepareMateCreate,
   prepareMateUpdate,
@@ -54,6 +54,16 @@ import {
   handleDecisionList,
   handleDecisionRecord,
 } from './decisions'
+import {
+  handleAssignmentUnbind,
+  handleDeliverCancel,
+  handleDeliverEscalate,
+  handleDeliverEvidence,
+  handleDeliverSettle,
+  handleDeliverSubmit,
+  handleMateEnd,
+  handleTrackRetire,
+} from './delivers'
 import { PresetResolverService } from './presets'
 import { WorkspaceRegistry } from './workspaces'
 
@@ -139,6 +149,8 @@ export const RestHandlersLive = HttpApiBuilder.group(
                 const asks = yield* ws.store.listAsks()
                 const followups = yield* ws.store.listUnresolvedFollowups()
                 const coords = yield* ws.store.listOpenCoords()
+                const delivers = yield* ws.store.listDelivers()
+                const reworkObligations = deriveActiveReworks(delivers)
                 const notices = yield* ws.store.listNotices()
                 const assignmentByMate = new Map(Array.map(assignments, a => [a.mateId, a] as const))
                 const tracksByMate = new Map<string, Array<Track>>()
@@ -169,8 +181,13 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   })
                 }
 
-                const inbox = deriveInbox({ asks, wakes: allWakes, notices })
-                const waiting = deriveWaiting({ asks, followups, coords })
+                const inbox = deriveInbox({
+                  asks,
+                  delivers,
+                  wakes: allWakes,
+                  notices,
+                })
+                const waiting = deriveWaiting({ asks, followups, coords, delivers })
 
                 return {
                   workspaceId: params.workspaceId,
@@ -180,6 +197,8 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   asks,
                   followups,
                   coords,
+                  delivers,
+                  reworkObligations,
                   notices,
                   inbox,
                   waiting,
@@ -324,6 +343,22 @@ export const RestHandlersLive = HttpApiBuilder.group(
                 })
               }),
             )
+          }),
+        ),
+
+      mateEnd: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleMateEnd({
+              ws,
+              workspaceId: params.workspaceId,
+              mateId: params.mateId,
+              caller,
+              payload,
+              lifecycleOpt,
+            })
           }),
         ),
 
@@ -472,6 +507,20 @@ export const RestHandlersLive = HttpApiBuilder.group(
           }),
         ),
 
+      trackRetire: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleTrackRetire({
+              ws,
+              trackId: params.trackId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
       assignmentDispatch: ({ params, payload }) =>
         Effect.scoped(
           Effect.gen(function* () {
@@ -502,6 +551,22 @@ export const RestHandlersLive = HttpApiBuilder.group(
               payload,
               lifecycleOpt,
               presetResolver,
+            })
+          }),
+        ),
+
+      assignmentUnbind: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleAssignmentUnbind({
+              ws,
+              workspaceId: params.workspaceId,
+              mateId: params.mateId,
+              caller,
+              payload,
+              lifecycleOpt,
             })
           }),
         ),
@@ -731,6 +796,78 @@ export const RestHandlersLive = HttpApiBuilder.group(
               ws,
               workspaceId: params.workspaceId,
               trackId: query.trackId,
+            })
+          }),
+        ),
+
+      deliverSubmit: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDeliverSubmit({
+              ws,
+              workspaceId: params.workspaceId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      deliverEvidence: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDeliverEvidence({
+              ws,
+              workspaceId: params.workspaceId,
+              deliverId: params.deliverId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      deliverEscalate: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDeliverEscalate({
+              ws,
+              deliverId: params.deliverId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      deliverSettle: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDeliverSettle({
+              ws,
+              workspaceId: params.workspaceId,
+              deliverId: params.deliverId,
+              caller,
+              payload,
+            })
+          }),
+        ),
+
+      deliverCancel: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* handleDeliverCancel({
+              ws,
+              deliverId: params.deliverId,
+              caller,
+              payload,
             })
           }),
         ),

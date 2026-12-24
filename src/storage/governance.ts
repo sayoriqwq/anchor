@@ -300,6 +300,15 @@ export function makeGovernanceAccess(base: StorageBase) {
     `.pipe(Effect.mapError(mapStorageError('Failed to update track summary')))
   })
 
+  const retireTrackRow = Effect.fn('storage/governance/retireTrackRow')(function* (trackId: TrackId) {
+    const at = yield* nowMillis
+    yield* sql`
+      UPDATE tracks
+      SET status = 'retired', updated_at = ${at}
+      WHERE track_id = ${trackId}
+    `.pipe(Effect.mapError(mapStorageError('Failed to retire track')))
+  })
+
   const getAssignment = Effect.fn('storage/governance/getAssignment')(function* (mateId: MateId) {
     const rows = yield* sql`SELECT * FROM assignments WHERE mate_id = ${mateId}`.pipe(
       Effect.mapError(mapStorageError('Failed to query assignment')),
@@ -480,6 +489,7 @@ export function makeGovernanceAccess(base: StorageBase) {
     listTracksByMate,
     insertTrack,
     updateTrackSummary,
+    retireTrackRow,
     getAssignment,
     listAssignments,
     findActiveAssignmentBySession,

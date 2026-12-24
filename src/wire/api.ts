@@ -22,6 +22,8 @@ import {
   AssignmentDispatchResponse,
   AssignmentHandoverPayload,
   AssignmentHandoverResponse,
+  AssignmentUnbindPayload,
+  AssignmentUnbindResponse,
   AuditListResponse,
   BooleanFlagFromString,
   CoordCancelPayload,
@@ -36,6 +38,17 @@ import {
   DecisionListResponse,
   DecisionRecordPayload,
   DecisionRecordResponse,
+  DeliverCancelPayload,
+  DeliverCancelResponse,
+  DeliverEscalatePayload,
+  DeliverEscalateResponse,
+  DeliverEvidencePayload,
+  DeliverEvidenceResponse,
+  DeliverId,
+  DeliverSettlePayload,
+  DeliverSettleResponse,
+  DeliverSubmitPayload,
+  DeliverSubmitResponse,
   EventsQueryRole,
   Fault,
   FollowupId,
@@ -49,6 +62,8 @@ import {
   LeaseReleaseResponse,
   MateCreatePayload,
   MateCreateResponse,
+  MateEndPayload,
+  MateEndResponse,
   MateId,
   MateShowResponse,
   MateUpdatePayload,
@@ -63,6 +78,8 @@ import {
   TrackId,
   TrackOpenPayload,
   TrackOpenResponse,
+  TrackRetirePayload,
+  TrackRetireResponse,
   TrackSummaryPayload,
   TrackSummaryResponse,
   WakeDonePayload,
@@ -134,6 +151,15 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       success: MateUpdateResponse,
       error: Fault,
     }),
+    HttpApiEndpoint.post('mateEnd', '/v1/workspaces/:workspaceId/mates/:mateId/end', {
+      params: {
+        workspaceId: WorkspaceId,
+        mateId: MateId,
+      },
+      payload: MateEndPayload,
+      success: MateEndResponse,
+      error: Fault,
+    }),
     HttpApiEndpoint.post('trackOpen', '/v1/workspaces/:workspaceId/tracks', {
       params: {
         workspaceId: WorkspaceId,
@@ -149,6 +175,15 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: TrackSummaryPayload,
       success: TrackSummaryResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('trackRetire', '/v1/workspaces/:workspaceId/tracks/:trackId/retire', {
+      params: {
+        workspaceId: WorkspaceId,
+        trackId: TrackId,
+      },
+      payload: TrackRetirePayload,
+      success: TrackRetireResponse,
       error: Fault,
     }),
     HttpApiEndpoint.post('assignmentDispatch', '/v1/workspaces/:workspaceId/mates/:mateId/dispatch', {
@@ -167,6 +202,15 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       },
       payload: AssignmentHandoverPayload,
       success: AssignmentHandoverResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('assignmentUnbind', '/v1/workspaces/:workspaceId/mates/:mateId/unbind', {
+      params: {
+        workspaceId: WorkspaceId,
+        mateId: MateId,
+      },
+      payload: AssignmentUnbindPayload,
+      success: AssignmentUnbindResponse,
       error: Fault,
     }),
     HttpApiEndpoint.post('wakeDone', '/v1/workspaces/:workspaceId/wakes/done', {
@@ -291,6 +335,50 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
         trackId: Schema.optional(TrackId),
       },
       success: DecisionExportResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('deliverSubmit', '/v1/workspaces/:workspaceId/delivers', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      payload: DeliverSubmitPayload,
+      success: DeliverSubmitResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('deliverEvidence', '/v1/workspaces/:workspaceId/delivers/:deliverId/evidence', {
+      params: {
+        workspaceId: WorkspaceId,
+        deliverId: DeliverId,
+      },
+      payload: DeliverEvidencePayload,
+      success: DeliverEvidenceResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('deliverEscalate', '/v1/workspaces/:workspaceId/delivers/:deliverId/escalate', {
+      params: {
+        workspaceId: WorkspaceId,
+        deliverId: DeliverId,
+      },
+      payload: DeliverEscalatePayload,
+      success: DeliverEscalateResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('deliverSettle', '/v1/workspaces/:workspaceId/delivers/:deliverId/settle', {
+      params: {
+        workspaceId: WorkspaceId,
+        deliverId: DeliverId,
+      },
+      payload: DeliverSettlePayload,
+      success: DeliverSettleResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.post('deliverCancel', '/v1/workspaces/:workspaceId/delivers/:deliverId/cancel', {
+      params: {
+        workspaceId: WorkspaceId,
+        deliverId: DeliverId,
+      },
+      payload: DeliverCancelPayload,
+      success: DeliverCancelResponse,
       error: Fault,
     }),
     HttpApiEndpoint.get('auditList', '/v1/workspaces/:workspaceId/audit', {

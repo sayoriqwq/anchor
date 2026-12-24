@@ -6,6 +6,7 @@ import type {
   AuditSeq,
   Coordination,
   Decision,
+  Deliver,
   Followup,
   Id,
   ManagedCliHandle,
@@ -37,6 +38,8 @@ interface AssignmentTransitionContext {
   readonly openAsks?: ReadonlyArray<Ask> | undefined
   readonly unresolvedFollowups?: ReadonlyArray<Followup> | undefined
   readonly openCoords?: ReadonlyArray<Coordination> | undefined
+  readonly openDelivers?: ReadonlyArray<Deliver> | undefined
+  readonly reworkObligations?: ReadonlyArray<Deliver> | undefined
   readonly askQuestionById?: ReadonlyMap<string, Text> | undefined
 }
 
@@ -280,6 +283,8 @@ export const buildDispatchTransition = Effect.fn('core/transitions/buildDispatch
     openAsks: input.openAsks,
     unresolvedFollowups: input.unresolvedFollowups,
     openCoords: input.openCoords,
+    openDelivers: input.openDelivers,
+    reworkObligations: input.reworkObligations,
     askQuestionById: input.askQuestionById,
   })
   const wake: WakeJob = {

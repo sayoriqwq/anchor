@@ -228,4 +228,34 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
     yield* sql`CREATE INDEX idx_coords_mate ON coordinations(requester_mate_id, status)`
     yield* sql`CREATE INDEX idx_coords_track ON coordinations(track_id, status)`
   }),
+  '0003_delivers': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    yield* sql`
+      CREATE TABLE delivers (
+        deliver_id TEXT PRIMARY KEY,
+        track_id TEXT NOT NULL REFERENCES tracks(track_id),
+        mate_id TEXT NOT NULL REFERENCES mates(mate_id),
+        recipient TEXT NOT NULL CHECK (recipient IN ('user', 'firstmate')),
+        body TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        assumptions_json TEXT NOT NULL,
+        rework_of TEXT REFERENCES delivers(deliver_id),
+        progression_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('Open', 'Accepted', 'Rejected', 'Cancelled')),
+        state_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (track_id, deliver_id),
+        FOREIGN KEY (track_id, rework_of) REFERENCES delivers(track_id, deliver_id)
+      )
+    `
+    yield* sql`
+      CREATE UNIQUE INDEX idx_delivers_one_active_rework
+      ON delivers(rework_of)
+      WHERE rework_of IS NOT NULL AND status != 'Cancelled'
+    `
+    yield* sql`CREATE INDEX idx_delivers_track ON delivers(track_id, created_at)`
+    yield* sql`CREATE INDEX idx_delivers_mate ON delivers(mate_id, status)`
+  }),
 })

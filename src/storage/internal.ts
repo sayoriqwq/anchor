@@ -16,6 +16,7 @@ export type ReactivityTopic
     | 'asks'
     | 'followups'
     | 'coords'
+    | 'delivers'
     | 'wakes'
     | 'notices'
     | 'audit'
@@ -29,6 +30,7 @@ export const ALL_REACTIVITY_TOPICS: ReadonlyArray<ReactivityTopic> = [
   'asks',
   'followups',
   'coords',
+  'delivers',
   'wakes',
   'notices',
   'audit',

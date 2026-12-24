@@ -15,6 +15,7 @@ import type {
 import { Array, Effect, Option } from 'effect'
 import { authorizeControlWrite } from '@/core/auth'
 import { hostSessionKey, mateStationKey } from '@/core/keys'
+import { deriveActiveReworks } from '@/core/projections'
 import {
   buildDispatchTransition,
   buildHandoverTransition,
@@ -162,6 +163,9 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
           const openAsks = yield* ws.store.listOpenAsksForMate(mateId)
           const unresolvedFollowups = yield* ws.store.listUnresolvedFollowupsForMate(mateId)
           const openCoords = yield* ws.store.listOpenCoordsForMate(mateId)
+          const mateDelivers = yield* ws.store.listDeliversByMate(mateId)
+          const openDelivers = Array.filter(mateDelivers, d => d.state._tag === 'Open')
+          const reworkObligations = deriveActiveReworks(mateDelivers)
           const askQuestionById = yield* ws.store.getAskQuestionMap(Array.map(unresolvedFollowups, f => f.askId))
           const updatedAt = yield* ws.store.nowMillis
           const revision = yield* ws.store.appendAudit({
@@ -189,6 +193,8 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
             openAsks,
             unresolvedFollowups,
             openCoords,
+            openDelivers,
+            reworkObligations,
             askQuestionById,
           })
           yield* ws.store.upsertAssignment(built.assignment)
@@ -324,6 +330,9 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
             const openAsks = yield* ws.store.listOpenAsksForMate(mateId)
             const unresolvedFollowups = yield* ws.store.listUnresolvedFollowupsForMate(mateId)
             const openCoords = yield* ws.store.listOpenCoordsForMate(mateId)
+            const mateDelivers = yield* ws.store.listDeliversByMate(mateId)
+            const openDelivers = Array.filter(mateDelivers, d => d.state._tag === 'Open')
+            const reworkObligations = deriveActiveReworks(mateDelivers)
             const askQuestionById = yield* ws.store.getAskQuestionMap(Array.map(unresolvedFollowups, f => f.askId))
             const updatedAt = yield* ws.store.nowMillis
             const revision = yield* ws.store.appendAudit({
@@ -352,6 +361,8 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
               openAsks,
               unresolvedFollowups,
               openCoords,
+              openDelivers,
+              reworkObligations,
               askQuestionById,
             })
             yield* ws.store.deleteWakesByMateAndGen(mateId, previousAssignment.generation)
