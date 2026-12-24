@@ -1,12 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import type { TerminalSurfaceShape } from '../surface/terminal'
-import type { CrewBoardPromptUi } from '../tui/board-actions'
-import type { CrewBoardAction, CrewBoardTheme, CrewThemeColor } from '../tui/crew-view'
 import type { PiToolRole } from './tools'
-import type { Generation, PresetModelSnapshot, WorkspaceId } from '@/wire'
+import type { Generation, WorkspaceId } from '@/wire'
 import { pid } from 'node:process'
 import { NodeServices } from '@effect/platform-node'
-import { Array, Clock, Config, Effect, Fiber, Layer, ManagedRuntime, Option, Predicate, Random, Record, Schema, Stream, String } from 'effect'
+import { Array, Clock, Config, Effect, Fiber, Layer, ManagedRuntime, Option, Predicate, Random, Schema, String } from 'effect'
 import {
   AnchorPathsEnvLayer,
   GenerationFromString,
@@ -26,137 +24,14 @@ import {
   resolveEffectiveHerdrSession,
 } from '../surface/config'
 import { makeHerdrTerminalSurface } from '../surface/terminal'
-import { executeCrewBoardAction } from '../tui/board-actions'
-import { ansiCrewTheme, createCrewBoardComponent } from '../tui/crew-view'
+import { runPiCrewBoard } from './crew-command'
+import { applyModelAndThinkingToPi, selectTakeoverPreset } from './preset-switch'
 import { anchorToolNamesForRole, registerAnchorPiTools } from './tools'
 import { runPiFirstmateWakeSubscription, runPiWakeSubscription } from './wake-consumer'
 
 const decodeTextOption = Schema.decodeUnknownOption(Text)
 const decodeOpId = Schema.decodeEffect(OpId)
 const decodeText = Schema.decodeEffect(Text)
-
-const PI_THINKING_LEVELS = [
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-] as const
-type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number]
-
-function parseThinkingLevel(raw: string | undefined): PiThinkingLevel | undefined {
-  if (raw === undefined)
-    return undefined
-  const trimmed = String.toLowerCase(String.trim(raw))
-  for (const level of PI_THINKING_LEVELS) {
-    if (level === trimmed)
-      return level
-  }
-  return undefined
-}
-
-interface PresetApplyOutcome {
-  readonly appliedParts: ReadonlyArray<string>
-  readonly warnings: ReadonlyArray<string>
-}
-
-const applyModelAndThinkingToPi = Effect.fnUntraced(function* (
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  options: {
-    readonly preset?: PresetModelSnapshot | undefined
-    readonly thinkingOverride?: PiThinkingLevel | undefined
-  },
-) {
-  const appliedParts: Array<string> = []
-  const warnings: Array<string> = []
-  const preset = options.preset
-
-  if (preset?.model !== undefined) {
-    const registry = ctx.modelRegistry
-    let foundModel: ReturnType<ExtensionContext['modelRegistry']['find']>
-    if (Predicate.isObject(registry)) {
-      if (preset.provider !== undefined && Predicate.isFunction(registry.find)) {
-        foundModel = registry.find(preset.provider, preset.model)
-      }
-      else if (Predicate.isFunction(registry.getAll)) {
-        const matched = Array.findFirst(registry.getAll(), m => m.id === preset.model)
-        foundModel = Option.getOrUndefined(matched)
-      }
-    }
-    const label = preset.provider !== undefined
-      ? `${preset.provider}/${preset.model}`
-      : preset.model
-    if (foundModel === undefined) {
-      warnings.push(`模型 ${label} 未在当前 Pi 注册表中找到`)
-    }
-    else if (!Predicate.isFunction(pi.setModel)) {
-      warnings.push('当前 Pi 宿主不支持会话内切换模型')
-    }
-    else {
-      const targetModel = foundModel
-      const modelRes = yield* Effect.tryPromise({
-        try: () => pi.setModel(targetModel),
-        catch: err => globalThis.String(err),
-      }).pipe(Effect.result)
-      if (modelRes._tag === 'Success') {
-        if (modelRes.success)
-          appliedParts.push(`${targetModel.provider}/${targetModel.id}`)
-        else
-          warnings.push(`模型 ${targetModel.provider}/${targetModel.id} 认证未配置，未切换`)
-      }
-      else {
-        warnings.push(`切换模型 ${label} 失败：${modelRes.failure}`)
-      }
-    }
-  }
-
-  const rawThinking = options.thinkingOverride ?? preset?.thinkingLevel
-  if (rawThinking !== undefined) {
-    const parsed = parseThinkingLevel(rawThinking)
-    if (parsed === undefined) {
-      warnings.push(`不支持的思考强度 "${rawThinking}"`)
-    }
-    else if (!Predicate.isFunction(pi.setThinkingLevel)) {
-      warnings.push('当前 Pi 宿主不支持会话内切换思考强度')
-    }
-    else {
-      const thinkRes = yield* Effect.try({
-        try: () => {
-          pi.setThinkingLevel(parsed)
-        },
-        catch: err => globalThis.String(err),
-      }).pipe(Effect.result)
-      if (thinkRes._tag === 'Success')
-        appliedParts.push(`thinking=${parsed}`)
-      else
-        warnings.push(`切换思考强度 ${parsed} 失败：${thinkRes.failure}`)
-    }
-  }
-
-  return { appliedParts, warnings } satisfies PresetApplyOutcome
-})
-
-function formatPresetChoiceLabel(
-  presetId: string,
-  snap: PresetModelSnapshot,
-  isDefaultFirstmate: boolean,
-): string {
-  const modelPart = snap.model !== undefined
-    ? (snap.provider !== undefined
-        ? `${snap.provider}/${snap.model}`
-        : snap.model)
-    : '(默认模型)'
-  const thinkingPart = snap.thinkingLevel !== undefined
-    ? `, thinking=${snap.thinkingLevel}`
-    : ''
-  const tag = isDefaultFirstmate
-    ? ' [默认 Firstmate]'
-    : ''
-  return `${presetId}${tag} · ${modelPart}${thinkingPart}`
-}
 
 export interface AnchorPiExtensionOptions {
   readonly surface?: TerminalSurfaceShape | undefined
@@ -234,66 +109,6 @@ function syncAnchorActiveTools(
     ...nonAnchor,
     ...desiredAnchor,
   ])
-}
-
-interface PiThemeLike {
-  readonly fg?: unknown
-  readonly bold?: unknown
-}
-
-function adaptPiTheme(theme: unknown): CrewBoardTheme {
-  if (!Predicate.isObject(theme))
-    return ansiCrewTheme
-  const candidate = theme as PiThemeLike
-  if (!Predicate.isFunction(candidate.fg) || !Predicate.isFunction(candidate.bold))
-    return ansiCrewTheme
-  const fgFn = candidate.fg.bind(candidate) as (color: string, text: string) => string
-  const boldFn = candidate.bold.bind(candidate) as (text: string) => string
-  return {
-    fg: (color: CrewThemeColor, text: string) => {
-      try {
-        return fgFn(color, text)
-      }
-      catch {
-        return ansiCrewTheme.fg(color, text)
-      }
-    },
-    bold: (text: string) => {
-      try {
-        return boldFn(text)
-      }
-      catch {
-        return ansiCrewTheme.bold(text)
-      }
-    },
-  }
-}
-
-function makePiPromptUi(ctx: ExtensionContext): CrewBoardPromptUi {
-  return {
-    select: (title, choices) =>
-      Effect.promise(() => ctx.ui.select(title, [...choices])).pipe(
-        Effect.map(Option.fromUndefinedOr),
-        Effect.orElseSucceed(() => Option.none<string>()),
-      ),
-    input: (title, placeholder) =>
-      Effect.promise(() => ctx.ui.input(title, placeholder)).pipe(
-        Effect.map(Option.fromUndefinedOr),
-        Effect.orElseSucceed(() => Option.none<string>()),
-      ),
-    confirm: (title, message) =>
-      Effect.promise(() => ctx.ui.confirm(title, message)).pipe(
-        Effect.orElseSucceed(() => false),
-      ),
-    notify: (message, level) =>
-      Effect.sync(() => {
-        ctx.ui.notify(message, level)
-      }),
-  }
-}
-
-interface TuiRenderHandle {
-  readonly requestRender?: ((force?: boolean) => void) | undefined
 }
 
 interface ActivePiToolContext {
@@ -380,163 +195,6 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
         role: { _tag: 'Observer' },
       })
     }).pipe(Effect.orElseSucceed(() => Option.none<ActivePiToolContext>()))
-
-  pi.registerCommand('crew', {
-    description: 'Open Anchor Crew interactive Inbox & Now board',
-    handler: (_args, ctx) =>
-      runtime.runPromise(resolveOnDemandWorkspaceContext(ctx)).then((toolCtxOpt) => {
-        if (Option.isNone(toolCtxOpt)) {
-          ctx.ui.notify('Anchor Crew: 当前目录未初始化 Anchor 工作区。', 'warning')
-          return Promise.resolve()
-        }
-        const toolCtx = toolCtxOpt.value
-        const promptUi = makePiPromptUi(ctx)
-
-        const withBoardClient = <A, E>(
-          run: (client: Effect.Success<ReturnType<typeof makeScopedAnchorUdsClient>>) => Effect.Effect<A, E>,
-        ) =>
-          runtime.runPromise(
-            Effect.scoped(
-              Effect.gen(function* () {
-                const client = yield* makeScopedAnchorUdsClient({
-                  socketPath: toolCtx.socketPath,
-                  caller: { _tag: 'Board' },
-                })
-                return yield* run(client)
-              }),
-            ),
-          )
-
-        const loadView = () =>
-          withBoardClient(client =>
-            Effect.gen(function* () {
-              const rootPath = yield* decodeText(toolCtx.workspaceRoot)
-              yield* client.rest.workspaceOpen({
-                payload: { rootPath },
-              })
-              return yield* client.rest.view({
-                params: { workspaceId: toolCtx.workspaceId },
-              })
-            }),
-          )
-
-        const runBoardLoop = (): Promise<void> =>
-          loadView().then((view): Promise<void> => {
-            if (!ctx.hasUI) {
-              ctx.ui.notify(
-                `Anchor ${view.workspaceId}: inbox=${view.inbox.length} waiting=${view.waiting.length} mates=${view.mates.length}`,
-                'info',
-              )
-              return Promise.resolve()
-            }
-
-            let latestView = view
-            let closed = false
-            let overlaySseFiber: Fiber.Fiber<void, never> | undefined
-            let stopPromise: Promise<void> | undefined
-            const stopOverlaySse = (): Promise<void> => {
-              closed = true
-              if (stopPromise !== undefined)
-                return stopPromise
-              const running = overlaySseFiber
-              overlaySseFiber = undefined
-              if (running === undefined)
-                return Promise.resolve()
-              stopPromise = runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
-              return stopPromise
-            }
-
-            return ctx.ui
-              .custom<CrewBoardAction>((tui, theme, _kb, done) => {
-                const component = createCrewBoardComponent(
-                  view,
-                  (action) => {
-                    void stopOverlaySse()
-                    done(action)
-                  },
-                  adaptPiTheme(theme),
-                )
-                const tuiHandle = Predicate.isObject(tui)
-                  ? (tui as TuiRenderHandle)
-                  : undefined
-
-                overlaySseFiber = runtime.runFork(
-                  Effect.scoped(
-                    Effect.gen(function* () {
-                      const client = yield* makeScopedAnchorUdsClient({
-                        socketPath: toolCtx.socketPath,
-                        caller: { _tag: 'Board' },
-                      })
-                      const stream = yield* client.events.subscribe({
-                        params: { workspaceId: toolCtx.workspaceId },
-                        query: { role: 'board' },
-                      })
-                      yield* Stream.runForEach(stream, event =>
-                        Effect.gen(function* () {
-                          if (closed || event._tag !== 'Invalidated')
-                            return
-                          const latest = yield* client.rest.view({
-                            params: { workspaceId: toolCtx.workspaceId },
-                          }).pipe(Effect.option)
-                          if (Option.isSome(latest) && !closed) {
-                            latestView = latest.value
-                            component.updateView(latest.value)
-                            if (tuiHandle !== undefined && Predicate.isFunction(tuiHandle.requestRender))
-                              tuiHandle.requestRender()
-                          }
-                        }))
-                    }),
-                  ).pipe(Effect.orElseSucceed(() => undefined)),
-                )
-
-                return component
-              })
-              .finally(() => stopOverlaySse())
-              .then((action): Promise<void> => {
-                if (action._tag === 'Close')
-                  return Promise.resolve()
-                if (action._tag === 'Refresh')
-                  return runBoardLoop()
-
-                return withBoardClient(client =>
-                  executeCrewBoardAction({
-                    client,
-                    workspaceId: toolCtx.workspaceId,
-                    view: latestView,
-                    action,
-                    ui: promptUi,
-                    onFocusFirstmate: () =>
-                      toolCtx.surface.focusStation({
-                        workspaceRoot: toolCtx.workspaceRoot,
-                        displayAgent: 'firstmate',
-                        herdrSession: toolCtx.herdrSession,
-                      }),
-                    onFocusMate: (mateId, herdrTabId) =>
-                      toolCtx.surface.focusStation({
-                        workspaceRoot: toolCtx.workspaceRoot,
-                        displayAgent: mateId,
-                        herdrTabId,
-                        herdrSession: toolCtx.herdrSession,
-                      }),
-                  }),
-                )
-                  .then((outcome): Promise<void> => {
-                    if (outcome.closeAfter)
-                      return Promise.resolve()
-                    return runBoardLoop()
-                  })
-                  .catch((err) => {
-                    ctx.ui.notify(`Anchor Crew action failed: ${globalThis.String(err)}`, 'error')
-                    return runBoardLoop()
-                  })
-              })
-          }).catch((err) => {
-            ctx.ui.notify(`Anchor Crew error: ${globalThis.String(err)}`, 'error')
-          })
-
-        return runBoardLoop()
-      }),
-  })
 
   const clearHerdrLabelIfActive = (
     ctx: Pick<ActivePiToolContext, 'herdrPaneId' | 'surface' | 'role'>,
@@ -652,7 +310,7 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
             })
             syncAnchorActiveTools(pi, registeredTools, observerRole)
             input.ctx.ui.notify(
-              `Anchor Firstmate 租约已交出，当前会话已切换为只读 Observer。`,
+              'Anchor Firstmate 租约已交出，当前会话已切换为只读 Observer。',
               'warning',
             )
             if (input.toolCtx.herdrPaneId !== undefined) {
@@ -667,6 +325,23 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
       Effect.tapError(err => Effect.logError(`Anchor Pi firstmate subscription failed: ${globalThis.String(err)}`)),
       Effect.orElseSucceed(() => undefined),
     )
+
+  pi.registerCommand('crew', {
+    description: 'Open Anchor Crew interactive Inbox & Now board',
+    handler: (_args, ctx) =>
+      runtime.runPromise(resolveOnDemandWorkspaceContext(ctx)).then((toolCtxOpt) => {
+        if (Option.isNone(toolCtxOpt)) {
+          ctx.ui.notify('Anchor Crew: 当前目录未初始化 Anchor 工作区。', 'warning')
+          return Promise.resolve()
+        }
+        return runPiCrewBoard({
+          ctx,
+          toolCtx: toolCtxOpt.value,
+          runPromise: eff => runtime.runPromise(eff),
+          runFork: eff => runtime.runFork(eff),
+        })
+      }),
+  })
 
   pi.registerCommand('release', {
     description: 'Release active Anchor Firstmate lease and switch this session to read-only Observer',
@@ -728,107 +403,19 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
             const allPresets = yield* loadConfiguredPresets(baseCtx.configDir).pipe(
               Effect.orElseSucceed(() => ({})),
             )
-            const defaultFirstmatePreset = surfaceCfg.roles?.firstmate
-            const piPresets = filterPiPresets(allPresets)
-
-            const trimmedArgs = String.trim(args)
-            const argParts = trimmedArgs.length > 0
-              ? Array.filter(String.split(/\s+/u)(trimmedArgs), part => part.length > 0)
-              : []
-
-            let chosenPresetId: string | undefined
-            let chosenPreset: PresetModelSnapshot | undefined
-            let thinkingOverride: PiThinkingLevel | undefined
-
-            if (argParts.length > 0) {
-              const firstArg = argParts[0]!
-              const secondArg = argParts[1]
-              if (String.toLowerCase(firstArg) === 'keep') {
-                if (secondArg !== undefined) {
-                  const parsedLevel = parseThinkingLevel(secondArg)
-                  if (parsedLevel === undefined) {
-                    ctx.ui.notify(`不支持的思考强度 "${secondArg}"（可选：${Array.join(PI_THINKING_LEVELS, ', ')}）。`, 'error')
-                    return
-                  }
-                  thinkingOverride = parsedLevel
-                }
-              }
-              else {
-                const matchOpt = Record.get(piPresets, firstArg)
-                if (Option.isNone(matchOpt)) {
-                  const parsedDirectLevel = parseThinkingLevel(firstArg)
-                  if (parsedDirectLevel !== undefined && secondArg === undefined) {
-                    thinkingOverride = parsedDirectLevel
-                  }
-                  else {
-                    const available = Record.keys(piPresets)
-                    const hint = available.length > 0
-                      ? `（可用预设：${Array.join(available, ', ')}，或传 keep / 思考强度）`
-                      : '（未配置 Pi 预设，可传 keep 或思考强度）'
-                    ctx.ui.notify(`未找到 Pi 预设 "${firstArg}"${hint}。`, 'error')
-                    return
-                  }
-                }
-                else {
-                  chosenPresetId = firstArg
-                  chosenPreset = matchOpt.value
-                  if (secondArg !== undefined) {
-                    const parsedLevel = parseThinkingLevel(secondArg)
-                    if (parsedLevel === undefined) {
-                      ctx.ui.notify(`不支持的思考强度 "${secondArg}"（可选：${Array.join(PI_THINKING_LEVELS, ', ')}）。`, 'error')
-                      return
-                    }
-                    thinkingOverride = parsedLevel
-                  }
-                }
-              }
-            }
-            else if (ctx.hasUI) {
-              const presetEntries = Record.toEntries(piPresets)
-              const orderedEntries: Array<readonly [string, PresetModelSnapshot]> = []
-              if (defaultFirstmatePreset !== undefined) {
-                const defSnap = Record.get(piPresets, defaultFirstmatePreset)
-                if (Option.isSome(defSnap))
-                  orderedEntries.push([defaultFirstmatePreset, defSnap.value])
-              }
-              for (const entry of presetEntries) {
-                if (entry[0] !== defaultFirstmatePreset)
-                  orderedEntries.push(entry)
-              }
-              const keepLabel = '保持当前模型与思考强度'
-              const thinkingOnlyLabel = '仅切换思考强度...'
-              const labelToEntry = new Map<string, readonly [string, PresetModelSnapshot]>()
-              const choiceLabels: Array<string> = []
-              for (const [id, snap] of orderedEntries) {
-                const label = formatPresetChoiceLabel(id, snap, id === defaultFirstmatePreset)
-                labelToEntry.set(label, [id, snap])
-                choiceLabels.push(label)
-              }
-              choiceLabels.push(thinkingOnlyLabel)
-              choiceLabels.push(keepLabel)
-
-              const title = baseCtx.role._tag === 'Firstmate'
-                ? `切换 ${baseCtx.workspaceId} Firstmate 模型与思考强度`
-                : `接管 ${baseCtx.workspaceId} Firstmate：选择模型与思考强度`
-              const picked = yield* Effect.promise(() => ctx.ui.select(title, choiceLabels))
-              if (picked === undefined)
-                return
-
-              if (picked === thinkingOnlyLabel) {
-                const levelPicked = yield* Effect.promise(() =>
-                  ctx.ui.select('选择思考强度（保持当前模型）', [...PI_THINKING_LEVELS]),
-                )
-                if (levelPicked === undefined)
-                  return
-                thinkingOverride = parseThinkingLevel(levelPicked)
-              }
-              else if (picked !== keepLabel) {
-                const matched = labelToEntry.get(picked)
-                if (matched !== undefined) {
-                  chosenPresetId = matched[0]
-                  chosenPreset = matched[1]
-                }
-              }
+            const selection = yield* selectTakeoverPreset({
+              args,
+              ctx,
+              workspaceId: baseCtx.workspaceId,
+              alreadyFirstmate: baseCtx.role._tag === 'Firstmate',
+              piPresets: filterPiPresets(allPresets),
+              defaultFirstmatePreset: surfaceCfg.roles?.firstmate,
+            })
+            if (selection._tag === 'Cancelled')
+              return
+            if (selection._tag === 'Error') {
+              ctx.ui.notify(selection.message, 'error')
+              return
             }
 
             const resolvedHolder = baseCtx.holderIdHint ?? `pi-firstmate-${baseCtx.workspaceId}-${ctx.sessionManager.getSessionFile() ?? pid}`
@@ -907,16 +494,16 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
             }
 
             const presetOutcome = yield* applyModelAndThinkingToPi(pi, ctx, {
-              preset: chosenPreset,
-              thinkingOverride,
+              preset: selection.preset,
+              thinkingOverride: selection.thinkingOverride,
             })
             const actionWord = leaseOutcome._tag === 'AlreadyHeld'
               ? '已保留'
               : '已接管'
             const appliedSummary = Array.join(presetOutcome.appliedParts, ', ')
             const presetDesc = presetOutcome.appliedParts.length > 0
-              ? (chosenPresetId !== undefined
-                  ? ` · ${chosenPresetId} (${appliedSummary})`
+              ? (selection.presetId !== undefined
+                  ? ` · ${selection.presetId} (${appliedSummary})`
                   : ` · ${appliedSummary}`)
               : ''
             ctx.ui.notify(
