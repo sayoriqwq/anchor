@@ -359,15 +359,54 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
     },
   })
 
+  const releaseFirstmateLeaseIfHeld = (
+    ctx: {
+      readonly socketPath: string
+      readonly workspaceId: WorkspaceId
+      readonly role: PiToolRole
+    },
+  ): Promise<void> => {
+    if (ctx.role._tag !== 'Firstmate')
+      return Promise.resolve()
+    const { socketPath, workspaceId } = ctx
+    const leaseGen = ctx.role.leaseGen
+    return runtime
+      .runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* makeScopedAnchorUdsClient({
+              socketPath,
+              caller: { _tag: 'Firstmate', leaseGen },
+            })
+            const opId = yield* makeUniqueOpId(`pi-fm-rel-${workspaceId}`)
+            yield* client.rest.leaseRelease({
+              params: { workspaceId },
+              payload: { opId },
+            })
+          }),
+        ).pipe(
+          Effect.timeoutOption('2 seconds'),
+          Effect.orElseSucceed(() => undefined),
+        ),
+      )
+      .then(() => undefined, () => undefined)
+  }
+
   const interruptActive = (): Promise<void> => {
     const running = activeFiber
+    const previousCtx = activeToolContext
     activeFiber = undefined
     activeToken += 1
     activeToolContext = Option.none()
     syncAnchorActiveTools(pi, registeredTools, undefined)
-    if (running === undefined)
-      return Promise.resolve()
-    return runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
+    const interruptPromise = running === undefined
+      ? Promise.resolve()
+      : runtime.runPromise(Fiber.interrupt(running)).then(() => undefined, () => undefined)
+    return interruptPromise.then(() =>
+      Option.isSome(previousCtx)
+        ? releaseFirstmateLeaseIfHeld(previousCtx.value)
+        : Promise.resolve(),
+    )
   }
 
   pi.on('session_start', (_event, ctx: ExtensionContext) => {
@@ -445,12 +484,32 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
                     payload: { rootPath },
                   })
                 }
+                const currentViewOpt = yield* client.rest.view({
+                  params: { workspaceId: cfg.workspaceId },
+                }).pipe(Effect.option)
+                const anotherHolderOnline = Option.isSome(currentViewOpt)
+                  && currentViewOpt.value.firstmateLease !== undefined
+                  && (
+                    currentViewOpt.value.firstmatePresence?.status === 'online'
+                    || currentViewOpt.value.firstmatePresence?.status === 'busy'
+                  )
                 const opId = yield* makeUniqueOpId(`pi-fm-lease-${cfg.workspaceId}`)
                 const holderId = yield* decodeText(resolvedHolder)
-                return yield* client.rest.leaseAcquire({
+                const acquired = yield* client.rest.leaseAcquire({
                   params: { workspaceId: cfg.workspaceId },
-                  payload: { opId, holderId, takeover: false },
+                  payload: { opId, holderId, takeover: !anotherHolderOnline },
                 })
+                if (acquired.acquired) {
+                  const fmClient = yield* makeScopedAnchorUdsClient({
+                    socketPath: paths.socketPath,
+                    caller: { _tag: 'Firstmate', leaseGen: acquired.lease.leaseGen },
+                  })
+                  yield* fmClient.rest.presenceReport({
+                    params: { workspaceId: cfg.workspaceId },
+                    payload: { status: 'online' },
+                  }).pipe(Effect.orElseSucceed(() => undefined))
+                }
+                return acquired
               }),
             ).pipe(
               cfg.autoDiscovered === true

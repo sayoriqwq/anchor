@@ -69,6 +69,7 @@ const HerdrAgentRow = Schema.Struct({
   name: optNullableString,
   agent: optNullableString,
   display_agent: optNullableString,
+  agent_status: optNullableString,
   launch_pending: Schema.optional(Schema.Boolean),
 })
 
@@ -175,6 +176,33 @@ type ClaimableIdlePane
     readonly tabId: string
     readonly paneId: string
   }
+
+export function findLiveFirstmateTabInSnapshot(
+  snap: HerdrSnapshot,
+  options: {
+    readonly workspaceRoot: string
+    readonly agentName: string
+  },
+): Option.Option<string> {
+  const byName = Array.findFirst(snap.agents, (a) => {
+    if (a.name !== options.agentName || a.agent_status === 'exited')
+      return false
+    const pane = Array.findFirst(snap.panes, p => p.pane_id === a.pane_id)
+    return Option.isNone(pane) || paneMatchesRoot(pane.value, options.workspaceRoot)
+  })
+  if (Option.isSome(byName))
+    return Option.some(byName.value.tab_id)
+
+  const byDisplay = Array.filter(snap.agents, (a) => {
+    if (a.display_agent !== 'firstmate' || a.launch_pending === true || a.agent_status === 'exited')
+      return false
+    const pane = Array.findFirst(snap.panes, p => p.pane_id === a.pane_id)
+    return Option.isSome(pane) && paneMatchesRoot(pane.value, options.workspaceRoot)
+  })
+  if (byDisplay.length === 1 && byDisplay[0] !== undefined)
+    return Option.some(byDisplay[0].tab_id)
+  return Option.none()
+}
 
 export function findClaimableIdlePaneInSnapshot(
   snap: HerdrSnapshot,
@@ -732,6 +760,26 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
 
     yield* ensureSessionRunning(spec.workspaceRoot, activeSession)
 
+    const agentName = toHerdrAgentName(spec.workspaceId)
+    const snapOpt = yield* fetchSnapshot(activeSession)
+
+    if (Option.isSome(snapOpt)) {
+      const liveTabOpt = findLiveFirstmateTabInSnapshot(snapOpt.value, {
+        workspaceRoot: spec.workspaceRoot,
+        agentName,
+      })
+      if (Option.isSome(liveTabOpt)) {
+        const focusRes = yield* runHerdr(['tab', 'focus', liveTabOpt.value], undefined, activeSession).pipe(
+          Effect.orElseSucceed(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+        )
+        if (focusRes.exitCode === 0) {
+          if (spec.noAttach !== true)
+            yield* attachIfOutside(spec.workspaceRoot, activeSession)
+          return { _tag: 'Focused' as const, target: `firstmate (${spec.workspaceId})` }
+        }
+      }
+    }
+
     if (spec.alreadyOnline) {
       const focused = yield* focusStation({
         workspaceRoot: spec.workspaceRoot,
@@ -745,7 +793,6 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
       }
     }
 
-    const snapOpt = yield* fetchSnapshot(activeSession)
     let paneId: string | undefined
     let claimedInPlace = false
 
@@ -863,7 +910,6 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
       })
     }
 
-    const agentName = toHerdrAgentName(spec.workspaceId)
     const startArgs = [
       'agent',
       'start',

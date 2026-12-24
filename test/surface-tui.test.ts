@@ -31,6 +31,7 @@ import anchorPiExtension from '@/hosts/pi/index'
 import { loadSurfaceConfig, suggestWorkspaceIdFromDir, SURFACE_CONFIG_FILENAME } from '@/hosts/surface/config'
 import {
   findClaimableIdlePaneInSnapshot,
+  findLiveFirstmateTabInSnapshot,
   isIdleShellProcessInfo,
   makeNullTerminalSurface,
   matchStationTabInSnapshot,
@@ -1266,6 +1267,17 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         const sanitizedName = toHerdrAgentName('My.Workspace:With.Very.Long.Name.1234567890')
         expect(sanitizedName.length).toBeLessThanOrEqual(32)
         expect(sanitizedName).toMatch(/^[a-z][a-z0-9_-]{0,31}$/)
+
+        const liveAgentSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","cwd":"/ws/alpha","display_agent":"firstmate"}],"agents":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","name":"anc-fm-alpha","display_agent":"firstmate","agent_status":"idle"}]}}}`)
+        expect(Option.isSome(liveAgentSnap)).toBe(true)
+        if (Option.isSome(liveAgentSnap)) {
+          expect(
+            findLiveFirstmateTabInSnapshot(liveAgentSnap.value, {
+              workspaceRoot: '/ws/alpha',
+              agentName: 'anc-fm-alpha',
+            }),
+          ).toEqual(Option.some('wK:t4'))
+        }
 
         const idleExistingSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t3","pane_id":"wK:p3","cwd":"/ws/alpha"}],"agents":[]}}}`)
         expect(Option.isSome(idleExistingSnap)).toBe(true)
