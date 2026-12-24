@@ -1,18 +1,23 @@
 import type { ManagedLifecyclePort } from '@/wake/ports'
-import type { WorkspaceTrackView } from '@/wire'
+import type { Mate, Track, WorkspaceMateView } from '@/wire'
 import { pid } from 'node:process'
 import { Array, Context, Effect, Layer, Option, Schema } from 'effect'
 import { Headers, HttpServerRequest } from 'effect/http'
 import { HttpApiBuilder } from 'effect/http-api'
 import {
   authorizeControlWrite,
+  authorizeMateUpdate,
   authorizeNoticeEmit,
   authorizeTrackSummaryWrite,
   authorizeWakeDone,
   authorizeWakeDoneAbsent,
 } from '@/core/auth'
-import { derivePendingProjections } from '@/core/context-pack'
-import { prepareTrackOpen, prepareTrackSummary } from '@/core/transitions'
+import {
+  prepareMateCreate,
+  prepareMateUpdate,
+  prepareTrackOpen,
+  prepareTrackSummary,
+} from '@/core/transitions'
 import {
   AnchorDaemonApi,
   CALLER_HEADER,
@@ -20,6 +25,9 @@ import {
   CurrentCaller,
   decodeCallerHeader,
   Fault,
+  MateCreateResponse,
+  MateId,
+  MateUpdateResponse,
   Nat,
   TrackOpenResponse,
   TrackSummaryResponse,
@@ -39,6 +47,7 @@ export class ManagedLifecycleService extends Context.Service<
 >()('anchor/daemon/rest/ManagedLifecycleService') {}
 
 const decodeNat = Schema.decodeEffect(Nat)
+const decodeMateId = Schema.decodeEffect(MateId)
 
 export const CallerAuthLive = Layer.succeed(
   CallerAuth,
@@ -51,6 +60,21 @@ export const CallerAuthLive = Layer.succeed(
     }),
   ),
 )
+
+function partitionMateTracks(tracks: ReadonlyArray<Track>): {
+  readonly activeTrack: Track | undefined
+  readonly retiredTracks: Array<Track>
+} {
+  let activeTrack: Track | undefined
+  const retiredTracks: Array<Track> = []
+  for (const track of tracks) {
+    if (track.status === 'active')
+      activeTrack = track
+    else
+      retiredTracks.push(track)
+  }
+  return { activeTrack, retiredTracks }
+}
 
 export const RestHandlersLive = HttpApiBuilder.group(
   AnchorDaemonApi,
@@ -83,43 +107,180 @@ export const RestHandlersLive = HttpApiBuilder.group(
             return yield* ws.store.withReadSnapshot(
               Effect.gen(function* () {
                 const revision = yield* ws.store.getRevision()
+                const mates = yield* ws.store.listMates()
                 const tracks = yield* ws.store.listTracks()
                 const assignments = yield* ws.store.listAssignments()
                 const notices = yield* ws.store.listNotices()
-                const assignmentByTrack = new Map(Array.map(assignments, a => [a.trackId, a] as const))
-
-                const trackViews: Array<WorkspaceTrackView> = []
+                const assignmentByMate = new Map(Array.map(assignments, a => [a.mateId, a] as const))
+                const tracksByMate = new Map<string, Array<Track>>()
                 for (const track of tracks) {
-                  if (track.status === 'retired')
+                  const list = tracksByMate.get(track.mateId) ?? []
+                  list.push(track)
+                  tracksByMate.set(track.mateId, list)
+                }
+
+                const mateViews: Array<WorkspaceMateView> = []
+                for (const mate of mates) {
+                  if (mate.status === 'ended')
                     continue
-                  const pendings = yield* ws.store.listPendings(track.trackId)
-                  const { openPendings, pendingReworks } = derivePendingProjections(pendings)
-                  const wakes = yield* ws.store.listWakesByTrack(track.trackId)
-                  const assignment = assignmentByTrack.get(track.trackId)
-                  trackViews.push(
-                    assignment !== undefined
-                      ? {
-                          track,
-                          assignment,
-                          openPendings,
-                          pendingReworks,
-                          wakes,
-                        }
-                      : {
-                          track,
-                          openPendings,
-                          pendingReworks,
-                          wakes,
-                        },
-                  )
+                  const mateTracks = tracksByMate.get(mate.mateId) ?? []
+                  const { activeTrack, retiredTracks } = partitionMateTracks(mateTracks)
+                  const wakes = yield* ws.store.listWakesByMate(mate.mateId)
+                  const assignment = assignmentByMate.get(mate.mateId)
+                  mateViews.push({
+                    mate,
+                    retiredTracks,
+                    wakes,
+                    ...(activeTrack !== undefined
+                      ? { activeTrack }
+                      : {}),
+                    ...(assignment !== undefined
+                      ? { assignment }
+                      : {}),
+                  })
                 }
 
                 return {
                   workspaceId: params.workspaceId,
                   revision,
-                  tracks: trackViews,
+                  mates: mateViews,
                   notices,
                 }
+              }),
+            )
+          }),
+        ),
+
+      mateCreate: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* ws.store.withWriteTx(
+              Effect.gen(function* () {
+                const activeLease = yield* ws.store.getActiveLease()
+                yield* authorizeControlWrite(caller, activeLease)
+                return yield* ws.store.runIdempotent({
+                  opId: payload.opId,
+                  verb: 'mate.create',
+                  fingerprint: {
+                    caller: Option.getOrNull(caller),
+                    mateId: payload.mateId,
+                    mandate: payload.mandate,
+                    standing: payload.standing,
+                    continuity: payload.continuity ?? null,
+                  },
+                  responseSchema: MateCreateResponse,
+                  execute: Effect.gen(function* () {
+                    const existing = yield* ws.store.getMate(payload.mateId)
+                    const mate = yield* prepareMateCreate({
+                      mateId: payload.mateId,
+                      mandate: payload.mandate,
+                      standing: payload.standing,
+                      continuity: payload.continuity,
+                      existing,
+                    })
+                    yield* ws.store.insertMate(mate)
+                    const revision = yield* ws.store.appendAudit({
+                      verb: 'mate.create',
+                      mateId: mate.mateId,
+                      caller,
+                      payload: mate,
+                    })
+                    yield* ws.store.invalidate(['mates', 'audit'])
+                    return { mate, revision }
+                  }),
+                })
+              }),
+            )
+          }),
+        ),
+
+      mateShow: ({ params }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* ws.store.withReadSnapshot(
+              Effect.gen(function* () {
+                const mateOpt = yield* ws.store.getMate(params.mateId)
+                if (Option.isNone(mateOpt)) {
+                  return yield* Fault.make({
+                    code: 'NOT_FOUND',
+                    message: `Mate ${params.mateId} not found.`,
+                  })
+                }
+                const revision = yield* ws.store.getRevision()
+                const mateTracks = yield* ws.store.listTracksByMate(params.mateId)
+                const { activeTrack, retiredTracks } = partitionMateTracks(mateTracks)
+                const assignmentOpt = yield* ws.store.getAssignment(params.mateId)
+                const assignment = Option.getOrUndefined(assignmentOpt)
+                const wakes = yield* ws.store.listWakesByMate(params.mateId)
+                return {
+                  workspaceId: params.workspaceId,
+                  revision,
+                  mate: mateOpt.value,
+                  retiredTracks,
+                  wakes,
+                  ...(activeTrack !== undefined
+                    ? { activeTrack }
+                    : {}),
+                  ...(assignment !== undefined
+                    ? { assignment }
+                    : {}),
+                }
+              }),
+            )
+          }),
+        ),
+
+      mateUpdate: ({ params, payload }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const caller = yield* CurrentCaller
+            const ws = yield* registry.borrowWorkspace(params.workspaceId)
+            return yield* ws.store.withWriteTx(
+              Effect.gen(function* () {
+                const activeLease = yield* ws.store.getActiveLease()
+                const currentAssignment = yield* ws.store.getAssignment(params.mateId)
+                const mutatesDelegation = payload.mandate !== undefined || payload.standing !== undefined
+                yield* authorizeMateUpdate(
+                  caller,
+                  params.mateId,
+                  mutatesDelegation,
+                  currentAssignment,
+                  activeLease,
+                )
+                return yield* ws.store.runIdempotent({
+                  opId: payload.opId,
+                  verb: 'mate.update',
+                  fingerprint: {
+                    caller: Option.getOrNull(caller),
+                    mateId: params.mateId,
+                    mandate: payload.mandate ?? null,
+                    standing: payload.standing ?? null,
+                    continuity: payload.continuity ?? null,
+                  },
+                  responseSchema: MateUpdateResponse,
+                  execute: Effect.gen(function* () {
+                    const existing = yield* ws.store.getMate(params.mateId)
+                    const updated = yield* prepareMateUpdate({
+                      mateId: params.mateId,
+                      existing,
+                      mandate: payload.mandate,
+                      standing: payload.standing,
+                      continuity: payload.continuity,
+                    })
+                    yield* ws.store.updateMate(updated)
+                    const revision = yield* ws.store.appendAudit({
+                      verb: 'mate.update',
+                      mateId: updated.mateId,
+                      caller,
+                      payload: updated,
+                    })
+                    yield* ws.store.invalidate(['mates', 'audit'])
+                    return { mate: updated, revision }
+                  }),
+                })
               }),
             )
           }),
@@ -141,28 +302,65 @@ export const RestHandlersLive = HttpApiBuilder.group(
                     caller: Option.getOrNull(caller),
                     trackId: payload.trackId,
                     title: payload.title,
-                    standing: payload.standing,
+                    mateId: payload.mateId ?? null,
                     summary: payload.summary ?? null,
                   },
                   responseSchema: TrackOpenResponse,
                   execute: Effect.gen(function* () {
-                    const existing = yield* ws.store.getTrack(payload.trackId)
+                    const existingTrack = yield* ws.store.getTrack(payload.trackId)
+                    let mate: Mate
+                    let createdAutoMate = false
+                    if (payload.mateId !== undefined) {
+                      const mateOpt = yield* ws.store.getMate(payload.mateId)
+                      if (Option.isNone(mateOpt)) {
+                        return yield* Fault.make({
+                          code: 'NOT_FOUND',
+                          message: `Mate ${payload.mateId} not found.`,
+                        })
+                      }
+                      mate = mateOpt.value
+                    }
+                    else {
+                      const autoMateId = yield* decodeMateId(payload.trackId).pipe(
+                        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+                      )
+                      const existingMate = yield* ws.store.getMate(autoMateId)
+                      mate = yield* prepareMateCreate({
+                        mateId: autoMateId,
+                        mandate: payload.title,
+                        standing: false,
+                        existing: existingMate,
+                      })
+                      createdAutoMate = true
+                    }
+
+                    const mateActiveTrack = createdAutoMate
+                      ? Option.none<Track>()
+                      : yield* ws.store.getActiveTrackByMate(mate.mateId)
                     const track = yield* prepareTrackOpen({
                       trackId: payload.trackId,
                       title: payload.title,
-                      standing: payload.standing,
+                      mate,
                       summary: payload.summary,
-                      existing,
+                      existingTrack,
+                      mateActiveTrack,
                     })
+                    if (createdAutoMate)
+                      yield* ws.store.insertMate(mate)
                     yield* ws.store.insertTrack(track)
                     const revision = yield* ws.store.appendAudit({
                       verb: 'track.open',
+                      mateId: mate.mateId,
                       trackId: track.trackId,
                       caller,
-                      payload: track,
+                      payload: { mate, track, autoCreatedMate: createdAutoMate },
                     })
-                    yield* ws.store.invalidate(['tracks', 'audit'])
-                    return { track, revision }
+                    yield* ws.store.invalidate(
+                      createdAutoMate
+                        ? ['mates', 'tracks', 'audit']
+                        : ['tracks', 'audit'],
+                    )
+                    return { mate, track, revision }
                   }),
                 })
               }),
@@ -177,9 +375,30 @@ export const RestHandlersLive = HttpApiBuilder.group(
             const ws = yield* registry.borrowWorkspace(params.workspaceId)
             return yield* ws.store.withWriteTx(
               Effect.gen(function* () {
-                const currentAssignment = yield* ws.store.getAssignment(params.trackId)
                 const activeLease = yield* ws.store.getActiveLease()
-                yield* authorizeTrackSummaryWrite(caller, params.trackId, currentAssignment, activeLease)
+                if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly') {
+                  return yield* Fault.make({
+                    code: 'FORBIDDEN',
+                    message: 'track.summary requires explicit non-NoticeOnly caller identity.',
+                  })
+                }
+                const existingTrack = yield* ws.store.getTrack(params.trackId)
+                if (Option.isNone(existingTrack)) {
+                  if (caller.value._tag === 'Firstmate') {
+                    yield* authorizeControlWrite(caller, activeLease)
+                  }
+                  else if (caller.value._tag === 'Mate') {
+                    const selfAssign = yield* ws.store.getAssignment(caller.value.mateId)
+                    yield* authorizeTrackSummaryWrite(caller, caller.value.mateId, selfAssign, activeLease)
+                  }
+                  return yield* Fault.make({
+                    code: 'NOT_FOUND',
+                    message: `Track ${params.trackId} not found.`,
+                  })
+                }
+                const ownerMateId = existingTrack.value.mateId
+                const currentAssignment = yield* ws.store.getAssignment(ownerMateId)
+                yield* authorizeTrackSummaryWrite(caller, ownerMateId, currentAssignment, activeLease)
                 return yield* ws.store.runIdempotent({
                   opId: payload.opId,
                   verb: 'track.summary',
@@ -190,7 +409,6 @@ export const RestHandlersLive = HttpApiBuilder.group(
                   },
                   responseSchema: TrackSummaryResponse,
                   execute: Effect.gen(function* () {
-                    const existingTrack = yield* ws.store.getTrack(params.trackId)
                     const updatedTrack = yield* prepareTrackSummary({
                       track: existingTrack,
                       trackId: params.trackId,
@@ -199,6 +417,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
                     yield* ws.store.updateTrackSummary(params.trackId, payload.summary)
                     const revision = yield* ws.store.appendAudit({
                       verb: 'track.summary',
+                      mateId: ownerMateId,
                       trackId: params.trackId,
                       caller,
                       payload: { summary: payload.summary },
@@ -220,7 +439,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
             return yield* handleAssignmentDispatch({
               ws,
               workspaceId: params.workspaceId,
-              trackId: params.trackId,
+              mateId: params.mateId,
               caller,
               payload,
               lifecycleOpt,
@@ -236,7 +455,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
             return yield* handleAssignmentHandover({
               ws,
               workspaceId: params.workspaceId,
-              trackId: params.trackId,
+              mateId: params.mateId,
               caller,
               payload,
               lifecycleOpt,
@@ -255,14 +474,14 @@ export const RestHandlersLive = HttpApiBuilder.group(
                 const wakeOpt = yield* ws.store.getWake(payload.wakeId)
                 if (Option.isNone(wakeOpt)) {
                   const callerAssignment = Option.isSome(caller) && caller.value._tag === 'Mate'
-                    ? yield* ws.store.getAssignment(caller.value.trackId)
+                    ? yield* ws.store.getAssignment(caller.value.mateId)
                     : Option.none()
                   yield* authorizeWakeDoneAbsent(caller, callerAssignment, activeLease)
                 }
                 else {
                   const wake = wakeOpt.value
                   const currentAssignment = wake.target._tag === 'Mate'
-                    ? yield* ws.store.getAssignment(wake.target.trackId)
+                    ? yield* ws.store.getAssignment(wake.target.mateId)
                     : Option.none()
                   yield* authorizeWakeDone(caller, wake, currentAssignment, activeLease)
                 }
@@ -295,8 +514,8 @@ export const RestHandlersLive = HttpApiBuilder.group(
                     const cleared = yield* ws.store.deleteWake(wake.wakeId)
                     const revision = yield* ws.store.appendAudit({
                       verb: 'wake.done',
-                      trackId: wake.target._tag === 'Mate'
-                        ? wake.target.trackId
+                      mateId: wake.target._tag === 'Mate'
+                        ? wake.target.mateId
                         : undefined,
                       caller,
                       payload: { wakeId: wake.wakeId, cleared },

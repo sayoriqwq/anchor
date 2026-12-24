@@ -4,6 +4,8 @@ import type {
   Assignment,
   AssignmentState,
   Decision,
+  Mate,
+  MateId,
   Notice,
   Text,
   Track,
@@ -16,8 +18,10 @@ import {
   DecisionId,
   Generation as GenerationSchema,
   Id,
+  MateContinuity as MateContinuitySchema,
+  MateId as MateIdSchema,
+  MateStatus,
   Nat,
-  Pending as PendingSchema,
   Text as TextSchema,
   TrackId as TrackIdSchema,
   TrackStatus,
@@ -26,12 +30,22 @@ import {
 import { decodeOneOptionStrict, decodeRowsStrict, mapStorageError } from './internal'
 
 const AssignmentStateJson = Schema.fromJsonString(AssignmentStateSchema)
-const PendingJson = Schema.fromJsonString(PendingSchema)
+const MateContinuityJson = Schema.fromJsonString(MateContinuitySchema)
+
+const MateRow = Schema.Struct({
+  mate_id: MateIdSchema,
+  mandate: TextSchema,
+  standing: Schema.Literals([0, 1]),
+  status: MateStatus,
+  continuity_json: Schema.NullOr(MateContinuityJson),
+  created_at: Nat,
+  updated_at: Nat,
+})
 
 const TrackRow = Schema.Struct({
   track_id: TrackIdSchema,
+  mate_id: MateIdSchema,
   title: TextSchema,
-  standing: Schema.Literals([0, 1]),
   status: TrackStatus,
   summary: Schema.NullOr(TextSchema),
   created_at: Nat,
@@ -39,7 +53,7 @@ const TrackRow = Schema.Struct({
 })
 
 const AssignmentRow = Schema.Struct({
-  track_id: TrackIdSchema,
+  mate_id: MateIdSchema,
   generation: GenerationSchema,
   state_json: AssignmentStateJson,
   session_key: Schema.NullOr(Schema.String),
@@ -48,16 +62,13 @@ const AssignmentRow = Schema.Struct({
 
 const DecisionRow = Schema.Struct({
   decision_id: DecisionId,
-  track_id: TrackIdSchema,
+  track_id: Schema.NullOr(TrackIdSchema),
+  mate_id: Schema.NullOr(MateIdSchema),
   quote: TextSchema,
   note: Schema.NullOr(TextSchema),
   heavy: Schema.Literals([0, 1]),
   supersedes: Schema.NullOr(DecisionId),
   at: Nat,
-})
-
-const PendingRow = Schema.Struct({
-  payload_json: PendingJson,
 })
 
 const NoticeRow = Schema.Struct({
@@ -71,18 +82,35 @@ const NoticeRow = Schema.Struct({
   created_at: Nat,
 })
 
-function rowToTrack(row: typeof TrackRow.Type): Track {
-  return row.summary === null
+function rowToMate(row: typeof MateRow.Type): Mate {
+  return row.continuity_json === null
     ? {
-        trackId: row.track_id,
-        title: row.title,
+        mateId: row.mate_id,
+        mandate: row.mandate,
         standing: row.standing === 1,
         status: row.status,
       }
     : {
-        trackId: row.track_id,
-        title: row.title,
+        mateId: row.mate_id,
+        mandate: row.mandate,
         standing: row.standing === 1,
+        status: row.status,
+        continuity: row.continuity_json,
+      }
+}
+
+function rowToTrack(row: typeof TrackRow.Type): Track {
+  return row.summary === null
+    ? {
+        trackId: row.track_id,
+        mateId: row.mate_id,
+        title: row.title,
+        status: row.status,
+      }
+    : {
+        trackId: row.track_id,
+        mateId: row.mate_id,
+        title: row.title,
         status: row.status,
         summary: row.summary,
       }
@@ -90,7 +118,7 @@ function rowToTrack(row: typeof TrackRow.Type): Track {
 
 function rowToAssignment(row: typeof AssignmentRow.Type): Assignment {
   return {
-    trackId: row.track_id,
+    mateId: row.mate_id,
     generation: row.generation,
     state: row.state_json,
     updatedAt: row.updated_at,
@@ -100,10 +128,15 @@ function rowToAssignment(row: typeof AssignmentRow.Type): Assignment {
 function rowToDecision(row: typeof DecisionRow.Type): Decision {
   return {
     decisionId: row.decision_id,
-    trackId: row.track_id,
     quote: row.quote,
     heavy: row.heavy === 1,
     at: row.at,
+    ...(row.track_id !== null
+      ? { trackId: row.track_id }
+      : {}),
+    ...(row.mate_id !== null
+      ? { mateId: row.mate_id }
+      : {}),
     ...(row.note !== null
       ? { note: row.note }
       : {}),
@@ -140,19 +173,84 @@ function assignmentSessionKey(state: AssignmentState): SessionKey | null {
 export function makeGovernanceAccess(base: StorageBase) {
   const { sql, nowMillis } = base
   const encodeAssignmentState = Schema.encodeEffect(AssignmentStateJson)
+  const encodeContinuity = Schema.encodeEffect(MateContinuityJson)
+  const decodeMateOpt = decodeOneOptionStrict(MateRow, 'Failed to decode mate row')
+  const decodeMates = decodeRowsStrict(MateRow, 'Failed to decode mate rows')
   const decodeTrackOpt = decodeOneOptionStrict(TrackRow, 'Failed to decode track row')
   const decodeTracks = decodeRowsStrict(TrackRow, 'Failed to decode track rows')
   const decodeAssignmentOpt = decodeOneOptionStrict(AssignmentRow, 'Failed to decode assignment row')
   const decodeAssignments = decodeRowsStrict(AssignmentRow, 'Failed to decode assignment rows')
   const decodeDecisions = decodeRowsStrict(DecisionRow, 'Failed to decode decision rows')
-  const decodePendings = decodeRowsStrict(PendingRow, 'Failed to decode pending rows')
   const decodeNoticeOpt = decodeOneOptionStrict(NoticeRow, 'Failed to decode notice row')
   const decodeNotices = decodeRowsStrict(NoticeRow, 'Failed to decode notice rows')
+
+  const getMate = Effect.fn('storage/governance/getMate')(function* (mateId: MateId) {
+    const rows = yield* sql`SELECT * FROM mates WHERE mate_id = ${mateId}`.pipe(
+      Effect.mapError(mapStorageError('Failed to query mate')),
+    )
+    const row = yield* decodeMateOpt(rows)
+    return Option.map(row, rowToMate)
+  })
+
+  const listMates = Effect.fn('storage/governance/listMates')(function* () {
+    const rows = yield* sql`SELECT * FROM mates ORDER BY created_at ASC, mate_id ASC`.pipe(
+      Effect.mapError(mapStorageError('Failed to list mates')),
+    )
+    const decoded = yield* decodeMates(rows)
+    return Array.map(decoded, rowToMate)
+  })
+
+  const insertMate = Effect.fn('storage/governance/insertMate')(function* (mate: Mate) {
+    const at = yield* nowMillis
+    const continuityJson = mate.continuity !== undefined
+      ? yield* encodeContinuity(mate.continuity).pipe(
+        Effect.mapError(mapStorageError('Failed to encode mate continuity')),
+      )
+      : null
+    yield* sql`
+      INSERT INTO mates (mate_id, mandate, standing, status, continuity_json, created_at, updated_at)
+      VALUES (
+        ${mate.mateId},
+        ${mate.mandate},
+        ${mate.standing ? 1 : 0},
+        ${mate.status},
+        ${continuityJson},
+        ${at},
+        ${at}
+      )
+    `.pipe(Effect.mapError(mapStorageError('Failed to insert mate')))
+  })
+
+  const updateMate = Effect.fn('storage/governance/updateMate')(function* (mate: Mate) {
+    const at = yield* nowMillis
+    const continuityJson = mate.continuity !== undefined
+      ? yield* encodeContinuity(mate.continuity).pipe(
+        Effect.mapError(mapStorageError('Failed to encode mate continuity')),
+      )
+      : null
+    yield* sql`
+      UPDATE mates
+      SET mandate = ${mate.mandate},
+          standing = ${mate.standing ? 1 : 0},
+          status = ${mate.status},
+          continuity_json = ${continuityJson},
+          updated_at = ${at}
+      WHERE mate_id = ${mate.mateId}
+    `.pipe(Effect.mapError(mapStorageError('Failed to update mate')))
+  })
 
   const getTrack = Effect.fn('storage/governance/getTrack')(function* (trackId: TrackId) {
     const rows = yield* sql`SELECT * FROM tracks WHERE track_id = ${trackId}`.pipe(
       Effect.mapError(mapStorageError('Failed to query track')),
     )
+    const row = yield* decodeTrackOpt(rows)
+    return Option.map(row, rowToTrack)
+  })
+
+  const getActiveTrackByMate = Effect.fn('storage/governance/getActiveTrackByMate')(function* (mateId: MateId) {
+    const rows = yield* sql`
+      SELECT * FROM tracks WHERE mate_id = ${mateId} AND status = 'active' LIMIT 1
+    `.pipe(Effect.mapError(mapStorageError('Failed to query active track for mate')))
     const row = yield* decodeTrackOpt(rows)
     return Option.map(row, rowToTrack)
   })
@@ -165,14 +263,22 @@ export function makeGovernanceAccess(base: StorageBase) {
     return Array.map(decoded, rowToTrack)
   })
 
+  const listTracksByMate = Effect.fn('storage/governance/listTracksByMate')(function* (mateId: MateId) {
+    const rows = yield* sql`
+      SELECT * FROM tracks WHERE mate_id = ${mateId} ORDER BY created_at ASC, track_id ASC
+    `.pipe(Effect.mapError(mapStorageError('Failed to list mate tracks')))
+    const decoded = yield* decodeTracks(rows)
+    return Array.map(decoded, rowToTrack)
+  })
+
   const insertTrack = Effect.fn('storage/governance/insertTrack')(function* (track: Track) {
     const at = yield* nowMillis
     yield* sql`
-      INSERT INTO tracks (track_id, title, standing, status, summary, created_at, updated_at)
+      INSERT INTO tracks (track_id, mate_id, title, status, summary, created_at, updated_at)
       VALUES (
         ${track.trackId},
+        ${track.mateId},
         ${track.title},
-        ${track.standing ? 1 : 0},
         ${track.status},
         ${track.summary ?? null},
         ${at},
@@ -193,8 +299,8 @@ export function makeGovernanceAccess(base: StorageBase) {
     `.pipe(Effect.mapError(mapStorageError('Failed to update track summary')))
   })
 
-  const getAssignment = Effect.fn('storage/governance/getAssignment')(function* (trackId: TrackId) {
-    const rows = yield* sql`SELECT * FROM assignments WHERE track_id = ${trackId}`.pipe(
+  const getAssignment = Effect.fn('storage/governance/getAssignment')(function* (mateId: MateId) {
+    const rows = yield* sql`SELECT * FROM assignments WHERE mate_id = ${mateId}`.pipe(
       Effect.mapError(mapStorageError('Failed to query assignment')),
     )
     const row = yield* decodeAssignmentOpt(rows)
@@ -202,7 +308,7 @@ export function makeGovernanceAccess(base: StorageBase) {
   })
 
   const listAssignments = Effect.fn('storage/governance/listAssignments')(function* () {
-    const rows = yield* sql`SELECT * FROM assignments ORDER BY track_id ASC`.pipe(
+    const rows = yield* sql`SELECT * FROM assignments ORDER BY mate_id ASC`.pipe(
       Effect.mapError(mapStorageError('Failed to list assignments')),
     )
     const decoded = yield* decodeAssignments(rows)
@@ -215,9 +321,9 @@ export function makeGovernanceAccess(base: StorageBase) {
     const rows = yield* sql`
       SELECT a.*
       FROM assignments a
-      JOIN tracks t ON t.track_id = a.track_id
+      JOIN mates m ON m.mate_id = a.mate_id
       WHERE a.session_key = ${sessionKey}
-        AND t.status != 'retired'
+        AND m.status = 'active'
       LIMIT 1
     `.pipe(Effect.mapError(mapStorageError('Failed to query active assignment by host session')))
     const row = yield* decodeAssignmentOpt(rows)
@@ -230,9 +336,9 @@ export function makeGovernanceAccess(base: StorageBase) {
     )
     const sessionKey = assignmentSessionKey(assignment.state)
     yield* sql`
-      INSERT INTO assignments (track_id, generation, state_json, session_key, updated_at)
-      VALUES (${assignment.trackId}, ${assignment.generation}, ${stateJson}, ${sessionKey}, ${assignment.updatedAt})
-      ON CONFLICT(track_id) DO UPDATE SET
+      INSERT INTO assignments (mate_id, generation, state_json, session_key, updated_at)
+      VALUES (${assignment.mateId}, ${assignment.generation}, ${stateJson}, ${sessionKey}, ${assignment.updatedAt})
+      ON CONFLICT(mate_id) DO UPDATE SET
         generation = excluded.generation,
         state_json = excluded.state_json,
         session_key = excluded.session_key,
@@ -240,20 +346,35 @@ export function makeGovernanceAccess(base: StorageBase) {
     `.pipe(Effect.mapError(mapStorageError('Failed to upsert assignment')))
   })
 
-  const listDecisions = Effect.fn('storage/governance/listDecisions')(function* (trackId: TrackId) {
-    const rows = yield* sql`
-      SELECT * FROM decisions WHERE track_id = ${trackId} ORDER BY at ASC, decision_id ASC
-    `.pipe(Effect.mapError(mapStorageError('Failed to list decisions')))
+  const listDecisionsForContext = Effect.fn('storage/governance/listDecisionsForContext')(function* (
+    mateId: MateId,
+    trackId?: TrackId | undefined,
+  ) {
+    const rows = trackId !== undefined
+      ? yield* sql`
+          SELECT * FROM decisions
+          WHERE track_id = ${trackId}
+             OR (track_id IS NULL AND mate_id = ${mateId})
+             OR (track_id IS NULL AND mate_id IS NULL)
+          ORDER BY at ASC, decision_id ASC
+        `.pipe(Effect.mapError(mapStorageError('Failed to list context decisions')))
+      : yield* sql`
+          SELECT * FROM decisions
+          WHERE (track_id IS NULL AND mate_id = ${mateId})
+             OR (track_id IS NULL AND mate_id IS NULL)
+          ORDER BY at ASC, decision_id ASC
+        `.pipe(Effect.mapError(mapStorageError('Failed to list context decisions')))
     const decoded = yield* decodeDecisions(rows)
     return Array.map(decoded, rowToDecision)
   })
 
   const insertDecision = Effect.fn('storage/governance/insertDecision')(function* (decision: Decision) {
     yield* sql`
-      INSERT INTO decisions (decision_id, track_id, quote, note, heavy, supersedes, at)
+      INSERT INTO decisions (decision_id, track_id, mate_id, quote, note, heavy, supersedes, at)
       VALUES (
         ${decision.decisionId},
-        ${decision.trackId},
+        ${decision.trackId ?? null},
+        ${decision.mateId ?? null},
         ${decision.quote},
         ${decision.note ?? null},
         ${decision.heavy ? 1 : 0},
@@ -261,14 +382,6 @@ export function makeGovernanceAccess(base: StorageBase) {
         ${decision.at}
       )
     `.pipe(Effect.mapError(mapStorageError('Failed to insert decision')))
-  })
-
-  const listPendings = Effect.fn('storage/governance/listPendings')(function* (trackId: TrackId) {
-    const rows = yield* sql`
-      SELECT payload_json FROM pendings WHERE track_id = ${trackId} ORDER BY at ASC, pending_id ASC
-    `.pipe(Effect.mapError(mapStorageError('Failed to list pendings')))
-    const decoded = yield* decodePendings(rows)
-    return Array.map(decoded, row => row.payload_json)
   })
 
   const insertNoticeIdempotent = Effect.fn('storage/governance/insertNoticeIdempotent')(function* (
@@ -311,17 +424,22 @@ export function makeGovernanceAccess(base: StorageBase) {
   })
 
   return {
+    getMate,
+    listMates,
+    insertMate,
+    updateMate,
     getTrack,
+    getActiveTrackByMate,
     listTracks,
+    listTracksByMate,
     insertTrack,
     updateTrackSummary,
     getAssignment,
     listAssignments,
     findActiveAssignmentBySession,
     upsertAssignment,
-    listDecisions,
+    listDecisionsForContext,
     insertDecision,
-    listPendings,
     insertNoticeIdempotent,
     listNotices,
   } as const

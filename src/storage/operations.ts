@@ -1,5 +1,5 @@
 import type { StorageBase } from './internal'
-import type { Caller, OpId, TrackId } from '@/wire'
+import type { Caller, MateId, OpId, TrackId } from '@/wire'
 import { Effect, Option, Schema } from 'effect'
 import {
   AuditSeq,
@@ -42,6 +42,7 @@ const CountRow = Schema.Struct({
 
 interface AuditEntryInput {
   readonly verb: string
+  readonly mateId?: MateId | undefined
   readonly trackId?: TrackId | undefined
   readonly caller: Option.Option<Caller>
   readonly payload: unknown
@@ -85,8 +86,8 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
       Effect.mapError(mapStorageError('Failed to encode audit payload')),
     )
     const rows = yield* sql`
-      INSERT INTO audit (verb, track_id, caller_json, payload_json, at)
-      VALUES (${input.verb}, ${input.trackId ?? null}, ${callerJson}, ${payloadJson}, ${at})
+      INSERT INTO audit (verb, mate_id, track_id, caller_json, payload_json, at)
+      VALUES (${input.verb}, ${input.mateId ?? null}, ${input.trackId ?? null}, ${callerJson}, ${payloadJson}, ${at})
       RETURNING seq
     `.pipe(Effect.mapError(mapStorageError('Failed to append audit record')))
     const decoded = yield* decodeSeq(rows)

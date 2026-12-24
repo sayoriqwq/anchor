@@ -1,6 +1,6 @@
 import type { Option } from 'effect'
 import type { StationKey } from '@/core/keys'
-import type { Fault, Generation, Text, TrackId, WakeJob } from '@/wire'
+import type { Fault, Generation, MateId, Text, WakeJob } from '@/wire'
 import { Effect, RcMap, Semaphore } from 'effect'
 
 export type StationLockMap = RcMap.RcMap<StationKey, Semaphore.Semaphore>
@@ -28,7 +28,7 @@ export function withStationLock<A, E, R>(
 export interface ClaimWakeOptions {
   readonly expectedGeneration?: Generation | undefined
   readonly requireActivePiBinding?: {
-    readonly trackId: TrackId
+    readonly mateId: MateId
     readonly generation: Generation
     readonly sessionFile: Text
   } | undefined

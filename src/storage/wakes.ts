@@ -4,6 +4,7 @@ import type { WakeWithHandoverNotes } from '@/core/transitions'
 import type {
   Assignment,
   Generation,
+  MateId,
   Text,
   TrackId,
   WakeId,
@@ -16,6 +17,7 @@ import { stationKey } from '@/core/keys'
 import {
   Fault,
   Generation as GenerationSchema,
+  MateId as MateIdSchema,
   Nat,
   Text as TextSchema,
   TrackId as TrackIdSchema,
@@ -34,6 +36,7 @@ const HandoverNotesJson = Schema.Array(TextSchema).pipe(Schema.fromJsonString)
 const WakeRow = Schema.Struct({
   wake_id: WakeIdSchema,
   station_key: Schema.String,
+  mate_id: Schema.NullOr(MateIdSchema),
   track_id: Schema.NullOr(TrackIdSchema),
   target_generation: GenerationSchema,
   target_json: WakeTargetJson,
@@ -71,21 +74,21 @@ function decodeConsistentWakeRow(row: typeof WakeRow.Type): Effect.Effect<WakeWi
     )
   }
   if (row.target_json._tag === 'Mate') {
-    if (row.track_id !== row.target_json.trackId || row.target_generation !== row.target_json.generation) {
+    if (row.mate_id !== row.target_json.mateId || row.target_generation !== row.target_json.generation) {
       return Effect.fail(
         Fault.make({
           code: 'INTERNAL',
-          message: `Corrupt wake row ${row.wake_id}: track/generation columns disagree with Mate target_json.`,
+          message: `Corrupt wake row ${row.wake_id}: mate/generation columns disagree with Mate target_json.`,
         }),
       )
     }
   }
   else {
-    if (row.track_id !== null || row.target_generation !== row.target_json.leaseGen) {
+    if (row.mate_id !== null || row.target_generation !== row.target_json.leaseGen) {
       return Effect.fail(
         Fault.make({
           code: 'INTERNAL',
-          message: `Corrupt wake row ${row.wake_id}: track/generation columns disagree with Firstmate target_json.`,
+          message: `Corrupt wake row ${row.wake_id}: mate/generation columns disagree with Firstmate target_json.`,
         }),
       )
     }
@@ -105,7 +108,7 @@ function decodeConsistentWakeRow(row: typeof WakeRow.Type): Effect.Effect<WakeWi
 
 export function makeWakesAccess(
   base: StorageBase,
-  getAssignment: (trackId: TrackId) => Effect.Effect<Option.Option<Assignment>, Fault>,
+  getAssignment: (mateId: MateId) => Effect.Effect<Option.Option<Assignment>, Fault>,
 ) {
   const { sql, nowMillis, withWriteTx, afterCommit, invalidate } = base
   const encodeWakeTarget = Schema.encodeEffect(WakeTargetJson)
@@ -126,28 +129,32 @@ export function makeWakesAccess(
     return Option.some(checked.wake)
   })
 
-  const listWakesWithNotesByTrack = Effect.fn('storage/wakes/listWakesWithNotesByTrack')(function* (trackId: TrackId) {
+  const listWakesWithNotesByMate = Effect.fn('storage/wakes/listWakesWithNotesByMate')(function* (mateId: MateId) {
     const rows = yield* sql`
-      SELECT * FROM wakes WHERE track_id = ${trackId} ORDER BY created_at ASC, wake_id ASC
-    `.pipe(Effect.mapError(mapStorageError('Failed to list track wakes')))
+      SELECT * FROM wakes WHERE mate_id = ${mateId} ORDER BY created_at ASC, wake_id ASC
+    `.pipe(Effect.mapError(mapStorageError('Failed to list mate wakes')))
     const decoded = yield* decodeWakes(rows)
     return yield* Effect.forEach(decoded, decodeConsistentWakeRow)
   })
 
-  const listWakesByTrack = Effect.fn('storage/wakes/listWakesByTrack')(function* (trackId: TrackId) {
-    const withNotes = yield* listWakesWithNotesByTrack(trackId)
+  const listWakesByMate = Effect.fn('storage/wakes/listWakesByMate')(function* (mateId: MateId) {
+    const withNotes = yield* listWakesWithNotesByMate(mateId)
     return Array.map(withNotes, entry => entry.wake)
   })
 
   const insertWake = Effect.fn('storage/wakes/insertWake')(function* (
     job: WakeJob,
-    handoverNotes: ReadonlyArray<Text> = [],
+    options?: {
+      readonly trackId?: TrackId | undefined
+      readonly handoverNotes?: ReadonlyArray<Text> | undefined
+    } | undefined,
   ) {
     const at = yield* nowMillis
     const key = stationKey(job.target)
-    const trackId = job.target._tag === 'Mate'
-      ? job.target.trackId
+    const mateId = job.target._tag === 'Mate'
+      ? job.target.mateId
       : null
+    const trackId = options?.trackId ?? null
     const targetGen = job.target._tag === 'Mate'
       ? job.target.generation
       : job.target.leaseGen
@@ -160,13 +167,14 @@ export function makeWakesAccess(
     const statusJson = yield* encodeWakeStatus(job.status).pipe(
       Effect.mapError(mapStorageError('Failed to encode wake status')),
     )
-    const handoverNotesJson = yield* encodeHandoverNotes(handoverNotes).pipe(
+    const handoverNotesJson = yield* encodeHandoverNotes(options?.handoverNotes ?? []).pipe(
       Effect.mapError(mapStorageError('Failed to encode wake handover notes')),
     )
     yield* sql`
       INSERT INTO wakes (
         wake_id,
         station_key,
+        mate_id,
         track_id,
         target_generation,
         target_json,
@@ -181,6 +189,7 @@ export function makeWakesAccess(
       ) VALUES (
         ${job.wakeId},
         ${key},
+        ${mateId},
         ${trackId},
         ${targetGen},
         ${targetJson},
@@ -201,7 +210,7 @@ export function makeWakesAccess(
     options?: {
       readonly expectedGeneration?: Generation | undefined
       readonly requireActivePiBinding?: {
-        readonly trackId: TrackId
+        readonly mateId: MateId
         readonly generation: Generation
         readonly sessionFile: Text
       } | undefined
@@ -212,7 +221,7 @@ export function makeWakesAccess(
       Effect.gen(function* () {
         if (options?.requireActivePiBinding !== undefined) {
           const req = options.requireActivePiBinding
-          const assignmentOpt = yield* getAssignment(req.trackId)
+          const assignmentOpt = yield* getAssignment(req.mateId)
           if (
             Option.isNone(assignmentOpt)
             || assignmentOpt.value.state._tag === 'Unbound'
@@ -339,13 +348,13 @@ export function makeWakesAccess(
     return deleted.length > 0
   })
 
-  const deleteWakesByTrackAndGen = Effect.fn('storage/wakes/deleteWakesByTrackAndGen')(function* (
-    trackId: TrackId,
+  const deleteWakesByMateAndGen = Effect.fn('storage/wakes/deleteWakesByMateAndGen')(function* (
+    mateId: MateId,
     generation: Generation,
   ) {
     const deleted = yield* sql`
       DELETE FROM wakes
-      WHERE track_id = ${trackId} AND target_generation = ${generation}
+      WHERE mate_id = ${mateId} AND target_generation = ${generation}
       RETURNING wake_id
     `.pipe(Effect.mapError(mapStorageError('Failed to clear obsolete generation wakes')))
     return deleted.length
@@ -353,13 +362,13 @@ export function makeWakesAccess(
 
   return {
     getWake,
-    listWakesWithNotesByTrack,
-    listWakesByTrack,
+    listWakesWithNotesByMate,
+    listWakesByMate,
     insertWake,
     claimNextQueuedWake,
     markSendingWakeIdsUnknown,
     recoverSendingWakes,
     deleteWake,
-    deleteWakesByTrackAndGen,
+    deleteWakesByMateAndGen,
   } as const
 }

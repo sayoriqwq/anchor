@@ -1,5 +1,5 @@
 import type { DeliveryPort, ManagedLifecyclePort } from '@/wake/ports'
-import type { Assignment, Caller, Decision, HostBinding, Track, WakeJob } from '@/wire'
+import type { Assignment, Caller, Decision, HostBinding, Mate, Track, WakeJob } from '@/wire'
 import { describe, expect, it } from '@effect/vitest'
 import { Deferred, Effect, Fiber, Option, Result, Schema, String } from 'effect'
 import { HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http'
@@ -7,6 +7,7 @@ import { TestClock } from 'effect/testing'
 import {
   authorizeControlWrite,
   authorizeEventSubscription,
+  authorizeMateUpdate,
   authorizeNoticeEmit,
   authorizeTrackSummaryWrite,
   authorizeWakeDone,
@@ -20,8 +21,10 @@ import { claimNextWakeSerialized, makeStationLockMap, withStationLock } from '@/
 import { deliverWithBoundedRetry } from '@/wake/ports'
 import {
   AuditSeq,
+  ContinuitySummary,
   DecisionId,
   Generation,
+  MateId,
   MAX_TEXT_UTF8_BYTES,
   Nat,
   RetryableDeliveryError,
@@ -33,26 +36,28 @@ import {
 } from '@/wire'
 
 const decodeWs = Schema.decodeEffect(WorkspaceId)
+const decodeMateId = Schema.decodeEffect(MateId)
 const decodeTrackId = Schema.decodeEffect(TrackId)
 const decodeDecisionId = Schema.decodeEffect(DecisionId)
 const decodeText = Schema.decodeEffect(Text)
+const decodeContinuity = Schema.decodeEffect(ContinuitySummary)
 const decodeGen = Schema.decodeEffect(Generation)
 const decodeAuditSeq = Schema.decodeEffect(AuditSeq)
 const decodeWakeId = Schema.decodeEffect(WakeId)
 const decodeNat = Schema.decodeEffect(Nat)
 
 describe('core protocol kernel and wake dispatcher', () => {
-  it.effect('enforces anonymous read-only, NoticeOnly restriction, Firstmate leaseGen, SSE auth, and stale generation fencing', () =>
+  it.effect('enforces anonymous read-only, Mate continuity-only self update, Firstmate leaseGen, SSE auth, and stale generation fencing', () =>
     Effect.gen(function* () {
-      const t1 = yield* decodeTrackId('track-1')
-      const t2 = yield* decodeTrackId('track-2')
+      const m1 = yield* decodeMateId('mate-1')
+      const m2 = yield* decodeMateId('mate-2')
       const g1 = yield* decodeGen(1)
       const g2 = yield* decodeGen(2)
       const g9 = yield* decodeGen(9)
       const at = yield* decodeNat(10)
       const sessionFile = yield* decodeText('/tmp/pi-1.jsonl')
       const activeAssignment: Assignment = {
-        trackId: t1,
+        mateId: m1,
         generation: g2,
         state: {
           _tag: 'Managed',
@@ -89,39 +94,67 @@ describe('core protocol kernel and wake dispatcher', () => {
         Option.some(g9),
       )
 
+      yield* authorizeMateUpdate(
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
+        m1,
+        false,
+        Option.some(activeAssignment),
+        Option.none(),
+      )
+
+      const selfDelegationExit = yield* authorizeMateUpdate(
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
+        m1,
+        true,
+        Option.some(activeAssignment),
+        Option.none(),
+      ).pipe(Effect.result)
+      expect(Result.isFailure(selfDelegationExit)).toBe(true)
+      if (Result.isFailure(selfDelegationExit))
+        expect(selfDelegationExit.failure.code).toBe('FORBIDDEN')
+
+      const crossMateUpdateExit = yield* authorizeMateUpdate(
+        Option.some<Caller>({ _tag: 'Mate', mateId: m2, generation: g2 }),
+        m1,
+        false,
+        Option.some(activeAssignment),
+        Option.none(),
+      ).pipe(Effect.exit)
+      expect(crossMateUpdateExit._tag).toBe('Failure')
+
       const staleSummary = yield* authorizeTrackSummaryWrite(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g1 }),
-        t1,
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g1 }),
+        m1,
         Option.some(activeAssignment),
         Option.none(),
       ).pipe(Effect.exit)
       expect(staleSummary._tag).toBe('Failure')
 
-      const crossTrackSummary = yield* authorizeTrackSummaryWrite(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t2, generation: g2 }),
-        t1,
+      const crossMateSummary = yield* authorizeTrackSummaryWrite(
+        Option.some<Caller>({ _tag: 'Mate', mateId: m2, generation: g2 }),
+        m1,
         Option.some(activeAssignment),
         Option.none(),
       ).pipe(Effect.exit)
-      expect(crossTrackSummary._tag).toBe('Failure')
+      expect(crossMateSummary._tag).toBe('Failure')
 
       yield* authorizeTrackSummaryWrite(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g2 }),
-        t1,
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
+        m1,
         Option.some(activeAssignment),
         Option.none(),
       )
 
       const queuedWake: WakeJob = {
         wakeId: yield* decodeWakeId('wake-q'),
-        target: { _tag: 'Mate', trackId: t1, generation: g2 },
+        target: { _tag: 'Mate', mateId: m1, generation: g2 },
         cause: { _tag: 'Boot', auditSeq: yield* decodeAuditSeq(2) },
         message: yield* decodeText('still queued'),
         urgent: false,
         status: { _tag: 'Queued' },
       }
       const queuedDoneExit = yield* authorizeWakeDone(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g2 }),
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
         queuedWake,
         Option.some(activeAssignment),
         Option.none(),
@@ -167,22 +200,22 @@ describe('core protocol kernel and wake dispatcher', () => {
 
       const anonMateSse = yield* authorizeEventSubscription(
         Option.none(),
-        { role: 'mate', trackId: t1, generation: g2 },
+        { role: 'mate', mateId: m1, generation: g2 },
         Option.some(activeAssignment),
         Option.none(),
       ).pipe(Effect.exit)
       expect(anonMateSse._tag).toBe('Failure')
 
       const staleMateSse = yield* authorizeEventSubscription(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g1 }),
-        { role: 'mate', trackId: t1, generation: g1 },
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g1 }),
+        { role: 'mate', mateId: m1, generation: g1 },
         Option.some(activeAssignment),
         Option.none(),
       ).pipe(Effect.exit)
       expect(staleMateSse._tag).toBe('Failure')
 
       const codexAssignment: Assignment = {
-        trackId: t1,
+        mateId: m1,
         generation: g2,
         state: {
           _tag: 'Companion',
@@ -195,8 +228,8 @@ describe('core protocol kernel and wake dispatcher', () => {
         updatedAt: at,
       }
       const codexMateSse = yield* authorizeEventSubscription(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g2 }),
-        { role: 'mate', trackId: t1, generation: g2 },
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
+        { role: 'mate', mateId: m1, generation: g2 },
         Option.some(codexAssignment),
         Option.none(),
       ).pipe(Effect.result)
@@ -205,8 +238,8 @@ describe('core protocol kernel and wake dispatcher', () => {
         expect(codexMateSse.failure.code).toBe('FORBIDDEN')
 
       const missingSessionSse = yield* authorizeEventSubscription(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g2 }),
-        { role: 'mate', trackId: t1, generation: g2 },
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
+        { role: 'mate', mateId: m1, generation: g2 },
         Option.some(activeAssignment),
         Option.none(),
       ).pipe(Effect.result)
@@ -215,10 +248,10 @@ describe('core protocol kernel and wake dispatcher', () => {
         expect(missingSessionSse.failure.code).toBe('FORBIDDEN')
 
       const wrongSessionSse = yield* authorizeEventSubscription(
-        Option.some<Caller>({ _tag: 'Mate', trackId: t1, generation: g2 }),
+        Option.some<Caller>({ _tag: 'Mate', mateId: m1, generation: g2 }),
         {
           role: 'mate',
-          trackId: t1,
+          mateId: m1,
           generation: g2,
           sessionFile: yield* decodeText('/tmp/other.jsonl'),
         },
@@ -258,23 +291,49 @@ describe('core protocol kernel and wake dispatcher', () => {
       expect(mapPiClientError('sse')(syntaxDecodeErr).code).toBe('INVALID_STATE')
     }))
 
-  it.effect('enforces UTF-8 byte budget and callback hint first line in buildContextPack', () =>
+  it.effect('builds ContextPack for both 0-Track standing Mate and active-Track Mate within UTF-8 budget', () =>
     Effect.gen(function* () {
       const wsId = yield* decodeWs('ws-pack')
+      const mateId = yield* decodeMateId('energy-tutor')
       const trackId = yield* decodeTrackId('track-budget')
       const g3 = yield* decodeGen(3)
       const at = yield* decodeNat(50)
+      const mate: Mate = {
+        mateId,
+        mandate: yield* decodeText('Teach energy domain concepts'),
+        standing: true,
+        status: 'active',
+        continuity: {
+          summary: yield* decodeContinuity('Aligned MW vs MWh; next A03 storage'),
+          refs: [yield* decodeText('study/energy/PROGRESS.md')],
+        },
+      }
       const track: Track = {
         trackId,
+        mateId,
         title: yield* decodeText('Budget Track'),
-        standing: false,
         status: 'active',
         summary: yield* decodeText('Initial progress'),
       }
+      const instruction = yield* decodeText('Implement vertical path')
+
+      const zeroTrackBuilt = yield* buildContextPack({
+        workspaceId: wsId,
+        mate,
+        generation: g3,
+        instruction,
+        decisions: [],
+      })
+      expect(String.startsWith(`-w ${wsId} --mate ${mateId} --gen ${g3}\n`)(zeroTrackBuilt.message)).toBe(true)
+      expect(zeroTrackBuilt.message).not.toContain('Track:')
+      expect(zeroTrackBuilt.message).toContain('Aligned MW vs MWh')
+      expect(zeroTrackBuilt.message).toContain('study/energy/PROGRESS.md')
+
       const longQuote = yield* decodeText(String.repeat(300)('汉'))
       const d1: Decision = {
         decisionId: yield* decodeDecisionId('d-1'),
         trackId,
+        mateId,
         quote: longQuote,
         heavy: true,
         at,
@@ -282,44 +341,49 @@ describe('core protocol kernel and wake dispatcher', () => {
       const d2: Decision = {
         decisionId: yield* decodeDecisionId('d-2'),
         trackId,
+        mateId,
         quote: yield* decodeText('Active heavy constraint'),
         heavy: true,
         at,
       }
-      const instruction = yield* decodeText('Implement vertical path')
 
       const built = yield* buildContextPack({
         workspaceId: wsId,
+        mate,
         track,
         generation: g3,
         instruction,
         decisions: [d1, d2],
-        pendings: [],
         utf8BudgetBytes: 512,
       })
 
-      expect(String.startsWith(`-w ${wsId} ${trackId} --gen ${g3}\n`)(built.message)).toBe(true)
+      expect(String.startsWith(`-w ${wsId} --mate ${mateId} --gen ${g3} --track ${trackId}\n`)(built.message)).toBe(true)
       expect(utf8ByteLength(built.message)).toBeLessThanOrEqual(512)
       expect(built.contextPack.truncated).toBe(true)
       expect(built.message).toContain(instruction)
 
       const maxTitle = yield* decodeText(String.repeat(MAX_TEXT_UTF8_BYTES)('T'))
       const maxSummary = yield* decodeText(String.repeat(MAX_TEXT_UTF8_BYTES)('S'))
+      const maxMandate = yield* decodeText(String.repeat(MAX_TEXT_UTF8_BYTES)('M'))
       const handoverNote = yield* decodeText('Previous generation g1 left unconfirmed wake wake-1 [UnknownCheck]; verify.')
+      const hugeMate: Mate = {
+        ...mate,
+        mandate: maxMandate,
+      }
       const hugeTrack: Track = {
         trackId,
+        mateId,
         title: maxTitle,
-        standing: false,
         status: 'active',
         summary: maxSummary,
       }
       const preserved = yield* buildContextPack({
         workspaceId: wsId,
+        mate: hugeMate,
         track: hugeTrack,
         generation: g3,
         instruction,
         decisions: [d1],
-        pendings: [],
         handoverNotes: [handoverNote],
       })
       expect(utf8ByteLength(preserved.message)).toBeLessThanOrEqual(MAX_TEXT_UTF8_BYTES)
@@ -329,11 +393,11 @@ describe('core protocol kernel and wake dispatcher', () => {
 
       const impossibleBudget = yield* buildContextPack({
         workspaceId: wsId,
+        mate,
         track,
         generation: g3,
         instruction,
         decisions: [],
-        pendings: [],
         utf8BudgetBytes: 1,
       }).pipe(Effect.result)
       expect(Result.isFailure(impossibleBudget)).toBe(true)
@@ -345,7 +409,7 @@ describe('core protocol kernel and wake dispatcher', () => {
       const seq3 = yield* decodeAuditSeq(3)
       const g1Wake: WakeJob = {
         wakeId: yield* decodeWakeId('wake-1'),
-        target: { _tag: 'Mate', trackId, generation: g1 },
+        target: { _tag: 'Mate', mateId, generation: g1 },
         cause: { _tag: 'Boot', auditSeq: yield* decodeAuditSeq(1) },
         message: yield* decodeText('g1 work'),
         urgent: false,
@@ -353,7 +417,8 @@ describe('core protocol kernel and wake dispatcher', () => {
       }
       const handoverToG2 = yield* buildHandoverTransition({
         workspaceId: wsId,
-        track,
+        mate,
+        activeTrack: track,
         previousGeneration: g1,
         previousWakes: [
           { wake: g1Wake, handoverNotes: [] },
@@ -366,13 +431,13 @@ describe('core protocol kernel and wake dispatcher', () => {
           binding: { _tag: 'Pi', sessionFile: yield* decodeText('/tmp/g2.jsonl') },
         },
         decisions: [],
-        pendings: [],
       })
       expect(handoverToG2.handoverNotes.length).toBe(1)
 
       const handoverToG3 = yield* buildHandoverTransition({
         workspaceId: wsId,
-        track,
+        mate,
+        activeTrack: track,
         previousGeneration: handoverToG2.assignment.generation,
         previousWakes: [
           { wake: handoverToG2.wake, handoverNotes: handoverToG2.handoverNotes },
@@ -385,7 +450,6 @@ describe('core protocol kernel and wake dispatcher', () => {
           binding: { _tag: 'Pi', sessionFile: yield* decodeText('/tmp/g3.jsonl') },
         },
         decisions: [],
-        pendings: [],
       })
       expect(handoverToG3.wake.message).toContain('wake-1')
       expect(handoverToG3.wake.message).toContain('UnknownCheck')
@@ -396,7 +460,7 @@ describe('core protocol kernel and wake dispatcher', () => {
       const binding: HostBinding = { _tag: 'Pi', sessionFile: yield* decodeText('/tmp/s.jsonl') }
       const job: WakeJob = {
         wakeId: yield* decodeWakeId('wake-retry'),
-        target: { _tag: 'Mate', trackId: yield* decodeTrackId('t-r'), generation: yield* decodeGen(1) },
+        target: { _tag: 'Mate', mateId: yield* decodeMateId('m-r'), generation: yield* decodeGen(1) },
         cause: { _tag: 'Boot', auditSeq: yield* decodeAuditSeq(1) },
         message: yield* decodeText('hello'),
         urgent: false,
@@ -443,8 +507,8 @@ describe('core protocol kernel and wake dispatcher', () => {
         const enteredFirst = yield* Deferred.make<void>()
         const releaseFirst = yield* Deferred.make<void>()
         const events: Array<string> = []
-        const track1 = yield* decodeTrackId('track-1')
-        const key = mateStationKey(track1)
+        const mate1 = yield* decodeMateId('mate-1')
+        const key = mateStationKey(mate1)
 
         const f1 = yield* Effect.forkChild(
           withStationLock(

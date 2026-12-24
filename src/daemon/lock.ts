@@ -1,10 +1,8 @@
 import type { AnchorRuntimePaths } from '@/wire'
-import { pid } from 'node:process'
-import { Effect, FileSystem, Path, Schema } from 'effect'
+import { Effect, FileSystem, Path } from 'effect'
 import { acquireExclusiveSqliteLock } from '@/storage/store'
-import { Fault, Nat } from '@/wire'
+import { Fault } from '@/wire'
 
-const decodeNat = Schema.decodeEffect(Nat)
 const activeDaemonLocks = new Set<string>()
 
 export const acquireDaemonLock = Effect.fn('daemon/lock/acquireDaemonLock')(function* (paths: AnchorRuntimePaths) {
@@ -34,10 +32,7 @@ export const acquireDaemonLock = Effect.fn('daemon/lock/acquireDaemonLock')(func
       }),
   )
 
-  const currentPid = yield* decodeNat(pid).pipe(
-    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
-  )
-  yield* acquireExclusiveSqliteLock(paths.lockPath, currentPid)
+  yield* acquireExclusiveSqliteLock(paths.lockPath)
   yield* fs.chmod(paths.lockPath, 0o600).pipe(
     Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: `Failed to chmod daemon lock 0600: ${err.message}` })),
   )

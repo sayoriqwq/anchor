@@ -7,20 +7,38 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
     const sql = yield* SqlClient.SqlClient
 
     yield* sql`
-      CREATE TABLE tracks (
-        track_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
+      CREATE TABLE mates (
+        mate_id TEXT PRIMARY KEY,
+        mandate TEXT NOT NULL,
         standing INTEGER NOT NULL CHECK (standing IN (0, 1)),
-        status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'retired')),
-        summary TEXT,
+        status TEXT NOT NULL CHECK (status IN ('active', 'ended')),
+        continuity_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )
     `
 
     yield* sql`
+      CREATE TABLE tracks (
+        track_id TEXT PRIMARY KEY,
+        mate_id TEXT NOT NULL REFERENCES mates(mate_id),
+        title TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'retired')),
+        summary TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `
+    yield* sql`
+      CREATE UNIQUE INDEX idx_tracks_one_active_per_mate
+      ON tracks(mate_id)
+      WHERE status = 'active'
+    `
+    yield* sql`CREATE INDEX idx_tracks_mate ON tracks(mate_id, created_at)`
+
+    yield* sql`
       CREATE TABLE assignments (
-        track_id TEXT PRIMARY KEY REFERENCES tracks(track_id),
+        mate_id TEXT PRIMARY KEY REFERENCES mates(mate_id),
         generation INTEGER NOT NULL CHECK (generation >= 1),
         state_json TEXT NOT NULL,
         session_key TEXT,
@@ -32,52 +50,32 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
     yield* sql`
       CREATE TABLE decisions (
         decision_id TEXT PRIMARY KEY,
-        track_id TEXT NOT NULL REFERENCES tracks(track_id),
+        track_id TEXT REFERENCES tracks(track_id),
+        mate_id TEXT REFERENCES mates(mate_id),
         quote TEXT NOT NULL,
         note TEXT,
         heavy INTEGER NOT NULL CHECK (heavy IN (0, 1)),
-        supersedes TEXT,
+        supersedes TEXT REFERENCES decisions(decision_id),
         at INTEGER NOT NULL,
         UNIQUE (track_id, decision_id),
         FOREIGN KEY (track_id, supersedes) REFERENCES decisions(track_id, decision_id)
       )
     `
     yield* sql`CREATE INDEX idx_decisions_track ON decisions(track_id, at)`
-
-    yield* sql`
-      CREATE TABLE pendings (
-        pending_id TEXT PRIMARY KEY,
-        track_id TEXT NOT NULL REFERENCES tracks(track_id),
-        kind TEXT NOT NULL CHECK (kind IN ('Ask', 'Deliver')),
-        target TEXT NOT NULL CHECK (target IN ('user', 'firstmate')),
-        rework_of TEXT REFERENCES pendings(pending_id),
-        payload_json TEXT NOT NULL,
-        state_tag TEXT NOT NULL,
-        at INTEGER NOT NULL
-      )
-    `
-    yield* sql`CREATE INDEX idx_pendings_track ON pendings(track_id, at)`
-
-    yield* sql`
-      CREATE TABLE drifts (
-        drift_id TEXT PRIMARY KEY,
-        track_id TEXT NOT NULL REFERENCES tracks(track_id),
-        payload_json TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('open', 'verified', 'recurred', 'retired')),
-        at INTEGER NOT NULL
-      )
-    `
+    yield* sql`CREATE INDEX idx_decisions_mate ON decisions(mate_id, at)`
 
     yield* sql`
       CREATE TABLE audit (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         verb TEXT NOT NULL,
+        mate_id TEXT,
         track_id TEXT,
         caller_json TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         at INTEGER NOT NULL
       )
     `
+    yield* sql`CREATE INDEX idx_audit_mate_seq ON audit(mate_id, seq)`
     yield* sql`CREATE INDEX idx_audit_track_seq ON audit(track_id, seq)`
 
     yield* sql`
@@ -108,7 +106,8 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
       CREATE TABLE wakes (
         wake_id TEXT PRIMARY KEY,
         station_key TEXT NOT NULL,
-        track_id TEXT,
+        mate_id TEXT REFERENCES mates(mate_id),
+        track_id TEXT REFERENCES tracks(track_id),
         target_generation INTEGER NOT NULL CHECK (target_generation >= 1),
         target_json TEXT NOT NULL,
         cause_json TEXT NOT NULL,
@@ -122,7 +121,7 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
       )
     `
     yield* sql`CREATE INDEX idx_wakes_station_status ON wakes(station_key, status_tag, created_at)`
-    yield* sql`CREATE INDEX idx_wakes_track ON wakes(track_id)`
+    yield* sql`CREATE INDEX idx_wakes_mate ON wakes(mate_id)`
 
     yield* sql`
       CREATE TABLE notices (

@@ -4,10 +4,10 @@ import { Config, Effect, Fiber, FileSystem, Layer, ManagedRuntime, Option, Path,
 import {
   AnchorPathsEnvLayer,
   GenerationFromString,
+  MateId,
   resolveAnchorPaths,
   STRICT_PARSE_OPTIONS,
   Text,
-  TrackId,
   WorkspaceConfig,
   WorkspaceId,
 } from '@/wire'
@@ -19,18 +19,18 @@ const decodeTextOption = Schema.decodeUnknownOption(Text)
 
 const readMateBindingConfig = Effect.gen(function* () {
   const wsOpt = yield* Config.option(Config.String('ANCHOR_WORKSPACE'))
-  const trackOpt = yield* Config.option(Config.String('ANCHOR_TRACK'))
+  const mateOpt = yield* Config.option(Config.String('ANCHOR_MATE'))
   const genOpt = yield* Config.option(Config.String('ANCHOR_GENERATION'))
-  if (Option.isNone(wsOpt) || Option.isNone(trackOpt) || Option.isNone(genOpt))
+  if (Option.isNone(wsOpt) || Option.isNone(mateOpt) || Option.isNone(genOpt))
     return Option.none()
 
   const workspaceId = yield* Schema.decodeEffect(WorkspaceId)(wsOpt.value)
-  const trackId = yield* Schema.decodeEffect(TrackId)(trackOpt.value)
+  const mateId = yield* Schema.decodeEffect(MateId)(mateOpt.value)
   const generation = yield* Schema.decodeEffect(GenerationFromString)(genOpt.value)
   const expectedSessionFileOpt = yield* Config.option(Config.String('ANCHOR_SESSION_FILE'))
   return Option.some({
     workspaceId,
-    trackId,
+    mateId,
     generation,
     expectedSessionFile: Option.getOrUndefined(expectedSessionFileOpt),
   })
@@ -113,7 +113,7 @@ export default function anchorPiExtension(pi: ExtensionAPI): void {
             socketPath: paths.socketPath,
             workspaceId: binding.workspaceId,
             workspaceRoot: Option.getOrUndefined(matchedRoot),
-            trackId: binding.trackId,
+            mateId: binding.mateId,
             generation: binding.generation,
             sessionFile: verifiedSessionFileOpt.value,
             autoReconnect: true,

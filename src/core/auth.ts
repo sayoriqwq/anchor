@@ -1,4 +1,4 @@
-import type { Assignment, Caller, EventsQueryRole, Generation, Text, TrackId, WakeJob } from '@/wire'
+import type { Assignment, Caller, EventsQueryRole, Generation, MateId, Text, WakeJob } from '@/wire'
 import { Effect, Option } from 'effect'
 import { Fault } from '@/wire'
 
@@ -26,7 +26,7 @@ function requireActiveFirstmateLease(
 }
 
 function requireActiveMateGeneration(
-  trackId: TrackId,
+  mateId: MateId,
   expectedGen: Generation,
   currentAssignment: Option.Option<Assignment>,
 ): Effect.Effect<void, Fault> {
@@ -38,7 +38,7 @@ function requireActiveMateGeneration(
     return Effect.fail(
       Fault.make({
         code: 'STALE_GENERATION',
-        message: `Stale generation ${expectedGen} for track ${trackId}.`,
+        message: `Stale generation ${expectedGen} for mate ${mateId}.`,
       }),
     )
   }
@@ -84,9 +84,58 @@ export function authorizeControlWrite(
   }
 }
 
+export function authorizeMateUpdate(
+  caller: Option.Option<Caller>,
+  mateId: MateId,
+  mutatesDelegation: boolean,
+  currentAssignment: Option.Option<Assignment>,
+  activeLeaseGen: Option.Option<Generation>,
+): Effect.Effect<void, Fault> {
+  if (Option.isNone(caller)) {
+    return Effect.fail(
+      Fault.make({
+        code: 'FORBIDDEN',
+        message: 'mate.update requires explicit caller identity.',
+      }),
+    )
+  }
+  switch (caller.value._tag) {
+    case 'Board':
+      return Effect.void
+    case 'Firstmate':
+      return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen)
+    case 'NoticeOnly':
+      return Effect.fail(
+        Fault.make({
+          code: 'FORBIDDEN',
+          message: 'NoticeOnly caller cannot write core collaboration facts.',
+        }),
+      )
+    case 'Mate': {
+      if (caller.value.mateId !== mateId) {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: `Cross-mate update rejected: caller belongs to ${caller.value.mateId}, not ${mateId}.`,
+          }),
+        )
+      }
+      if (mutatesDelegation) {
+        return Effect.fail(
+          Fault.make({
+            code: 'FORBIDDEN',
+            message: 'Mate caller may only update its own continuity memory, not mandate or standing.',
+          }),
+        )
+      }
+      return requireActiveMateGeneration(mateId, caller.value.generation, currentAssignment)
+    }
+  }
+}
+
 export function authorizeTrackSummaryWrite(
   caller: Option.Option<Caller>,
-  trackId: TrackId,
+  ownerMateId: MateId,
   currentAssignment: Option.Option<Assignment>,
   activeLeaseGen: Option.Option<Generation>,
 ): Effect.Effect<void, Fault> {
@@ -111,15 +160,15 @@ export function authorizeTrackSummaryWrite(
         }),
       )
     case 'Mate': {
-      if (caller.value.trackId !== trackId) {
+      if (caller.value.mateId !== ownerMateId) {
         return Effect.fail(
           Fault.make({
             code: 'FORBIDDEN',
-            message: `Cross-track write rejected: caller belongs to ${caller.value.trackId}, not ${trackId}.`,
+            message: `Cross-mate write rejected: caller belongs to ${caller.value.mateId}, track belongs to ${ownerMateId}.`,
           }),
         )
       }
-      return requireActiveMateGeneration(trackId, caller.value.generation, currentAssignment)
+      return requireActiveMateGeneration(ownerMateId, caller.value.generation, currentAssignment)
     }
   }
 }
@@ -168,14 +217,14 @@ export function authorizeWakeDone(
 
   switch (wake.target._tag) {
     case 'Mate': {
-      const targetTrackId = wake.target.trackId
+      const targetMateId = wake.target.mateId
       const targetGen = wake.target.generation
       if (caller.value._tag === 'Mate') {
-        if (caller.value.trackId !== targetTrackId) {
+        if (caller.value.mateId !== targetMateId) {
           return Effect.fail(
             Fault.make({
               code: 'FORBIDDEN',
-              message: `Cross-track wake.done rejected: caller is ${caller.value.trackId}, wake belongs to ${targetTrackId}.`,
+              message: `Cross-mate wake.done rejected: caller is ${caller.value.mateId}, wake belongs to ${targetMateId}.`,
             }),
           )
         }
@@ -187,17 +236,17 @@ export function authorizeWakeDone(
             }),
           )
         }
-        return requireActiveMateGeneration(targetTrackId, targetGen, currentAssignment).pipe(
+        return requireActiveMateGeneration(targetMateId, targetGen, currentAssignment).pipe(
           Effect.andThen(ensureSettleableStatus(true)),
         )
       }
       if (caller.value._tag === 'Firstmate') {
         return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen).pipe(
-          Effect.andThen(requireActiveMateGeneration(targetTrackId, targetGen, currentAssignment)),
+          Effect.andThen(requireActiveMateGeneration(targetMateId, targetGen, currentAssignment)),
           Effect.andThen(ensureSettleableStatus(false)),
         )
       }
-      return requireActiveMateGeneration(targetTrackId, targetGen, currentAssignment).pipe(
+      return requireActiveMateGeneration(targetMateId, targetGen, currentAssignment).pipe(
         Effect.andThen(ensureSettleableStatus(false)),
       )
     }
@@ -249,7 +298,7 @@ export function authorizeWakeDoneAbsent(
     case 'Firstmate':
       return requireActiveFirstmateLease(caller.value.leaseGen, activeLeaseGen)
     case 'Mate':
-      return requireActiveMateGeneration(caller.value.trackId, caller.value.generation, currentAssignment)
+      return requireActiveMateGeneration(caller.value.mateId, caller.value.generation, currentAssignment)
     case 'NoticeOnly':
       return Effect.fail(
         Fault.make({
@@ -264,7 +313,7 @@ export function authorizeEventSubscription(
   caller: Option.Option<Caller>,
   query: {
     readonly role?: EventsQueryRole | undefined
-    readonly trackId?: TrackId | undefined
+    readonly mateId?: MateId | undefined
     readonly generation?: Generation | undefined
     readonly sessionFile?: Text | undefined
   },
@@ -272,7 +321,7 @@ export function authorizeEventSubscription(
   activeLeaseGen: Option.Option<Generation>,
 ): Effect.Effect<
   Option.Option<{
-    readonly trackId: TrackId
+    readonly mateId: MateId
     readonly generation: Generation
     readonly sessionFile: Text
   }>,
@@ -282,11 +331,11 @@ export function authorizeEventSubscription(
     return Effect.succeedNone
 
   if (query.role === 'mate') {
-    if (query.trackId === undefined || query.generation === undefined) {
+    if (query.mateId === undefined || query.generation === undefined) {
       return Effect.fail(
         Fault.make({
           code: 'INVALID_STATE',
-          message: 'Mate SSE subscription requires trackId and generation query parameters.',
+          message: 'Mate SSE subscription requires mateId and generation query parameters.',
         }),
       )
     }
@@ -298,11 +347,11 @@ export function authorizeEventSubscription(
         }),
       )
     }
-    if (caller.value.trackId !== query.trackId) {
+    if (caller.value.mateId !== query.mateId) {
       return Effect.fail(
         Fault.make({
           code: 'FORBIDDEN',
-          message: `Cross-track SSE subscription rejected: caller is ${caller.value.trackId}, requested ${query.trackId}.`,
+          message: `Cross-mate SSE subscription rejected: caller is ${caller.value.mateId}, requested ${query.mateId}.`,
         }),
       )
     }
@@ -314,20 +363,20 @@ export function authorizeEventSubscription(
         }),
       )
     }
-    const targetTrackId = query.trackId
+    const targetMateId = query.mateId
     const targetGen = query.generation
     const requestedSessionFile = query.sessionFile
-    return requireActiveMateGeneration(targetTrackId, targetGen, currentAssignment).pipe(
+    return requireActiveMateGeneration(targetMateId, targetGen, currentAssignment).pipe(
       Effect.andThen(
         Effect.suspend(() => {
           if (Option.isNone(currentAssignment))
-            return Effect.fail(Fault.make({ code: 'STALE_GENERATION', message: `No active assignment for ${targetTrackId}.` }))
+            return Effect.fail(Fault.make({ code: 'STALE_GENERATION', message: `No active assignment for ${targetMateId}.` }))
           const piSessionOpt = extractPiSessionFile(currentAssignment.value)
           if (Option.isNone(piSessionOpt)) {
             return Effect.fail(
               Fault.make({
                 code: 'FORBIDDEN',
-                message: `Mate SSE wake subscription requires an active Pi binding on track ${targetTrackId}.`,
+                message: `Mate SSE wake subscription requires an active Pi binding on mate ${targetMateId}.`,
               }),
             )
           }
@@ -335,12 +384,12 @@ export function authorizeEventSubscription(
             return Effect.fail(
               Fault.make({
                 code: 'FORBIDDEN',
-                message: `Mate SSE wake subscription requires matching Pi sessionFile for track ${targetTrackId} generation ${targetGen}.`,
+                message: `Mate SSE wake subscription requires matching Pi sessionFile for mate ${targetMateId} generation ${targetGen}.`,
               }),
             )
           }
           return Effect.succeedSome({
-            trackId: targetTrackId,
+            mateId: targetMateId,
             generation: targetGen,
             sessionFile: requestedSessionFile,
           })

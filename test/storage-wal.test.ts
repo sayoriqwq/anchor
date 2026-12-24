@@ -9,6 +9,7 @@ import {
   DecisionId,
   Fault,
   Generation,
+  MateId,
   Nat,
   OpId,
   Text,
@@ -20,6 +21,7 @@ import {
 const StorageTestLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer, Reactivity.layer)
 
 const decodeWs = Schema.decodeEffect(WorkspaceId)
+const decodeMateId = Schema.decodeEffect(MateId)
 const decodeTrackId = Schema.decodeEffect(TrackId)
 const decodeDecisionId = Schema.decodeEffect(DecisionId)
 const decodeText = Schema.decodeEffect(Text)
@@ -30,8 +32,8 @@ const decodeAuditSeq = Schema.decodeEffect(AuditSeq)
 const decodeNat = Schema.decodeEffect(Nat)
 
 describe('single-file WAL storage and reactivity guardrails', () => {
-  it.layer(StorageTestLayer)('sqlite WAL, foreign keys, audit immutability, strict decoding, and tx reactivity', (it) => {
-    it.effect('opens WAL DB with foreign_keys=ON, enforces decisions composite FK and immutable audit', () =>
+  it.layer(StorageTestLayer)('sqlite WAL, one-active-track-per-mate index, decisions FK, immutable audit, and tx reactivity', (it) => {
+    it.effect('enforces WAL, foreign_keys=ON, one-active-track-per-mate, decisions composite FK, and immutable audit', () =>
       Effect.scoped(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem
@@ -53,50 +55,99 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           const recursiveRows = yield* store.sql<{ readonly recursive_triggers: number }>`PRAGMA recursive_triggers`
           expect(recursiveRows[0]?.recursive_triggers).toBe(1)
 
+          const m1 = yield* decodeMateId('mate-1')
+          const m2 = yield* decodeMateId('mate-2')
           const t1 = yield* decodeTrackId('track-1')
+          const t1Second = yield* decodeTrackId('track-1-second')
           const t2 = yield* decodeTrackId('track-2')
+          const mandate = yield* decodeText('Clean energy datasets')
           const title1 = yield* decodeText('Track One')
           const title2 = yield* decodeText('Track Two')
 
           yield* store.withWriteTx(
             Effect.gen(function* () {
-              yield* store.insertTrack({
-                trackId: t1,
-                title: title1,
+              yield* store.insertMate({
+                mateId: m1,
+                mandate,
+                standing: true,
+                status: 'active',
+              })
+              yield* store.insertMate({
+                mateId: m2,
+                mandate,
                 standing: false,
                 status: 'active',
               })
               yield* store.insertTrack({
-                trackId: t2,
-                title: title2,
-                standing: true,
+                trackId: t1,
+                mateId: m1,
+                title: title1,
                 status: 'active',
               })
+              yield* store.insertTrack({
+                trackId: t2,
+                mateId: m2,
+                title: title2,
+                status: 'active',
+              })
+            }),
+          )
+
+          const secondActiveOnSameMate = yield* Effect.exit(
+            store.withWriteTx(
+              store.insertTrack({
+                trackId: t1Second,
+                mateId: m1,
+                title: title2,
+                status: 'active',
+              }),
+            ),
+          )
+          expect(secondActiveOnSameMate._tag).toBe('Failure')
+
+          yield* store.sql`UPDATE tracks SET status = 'retired' WHERE track_id = ${t1}`
+          yield* store.withWriteTx(
+            store.insertTrack({
+              trackId: t1Second,
+              mateId: m1,
+              title: title2,
+              status: 'active',
             }),
           )
 
           const d1 = yield* decodeDecisionId('dec-1')
           const d2 = yield* decodeDecisionId('dec-2')
           const dCross = yield* decodeDecisionId('dec-cross')
+          const dMateOnly = yield* decodeDecisionId('dec-mate-only')
           const q1 = yield* decodeText('Keep single WAL sqlite')
           const q2 = yield* decodeText('Supersede within same track')
+          const qMate = yield* decodeText('Always keep MW and MWh distinct')
           const at = yield* decodeNat(100)
 
           yield* store.withWriteTx(
             Effect.gen(function* () {
               yield* store.insertDecision({
                 decisionId: d1,
-                trackId: t1,
+                trackId: t1Second,
+                mateId: m1,
                 quote: q1,
                 heavy: true,
                 at,
               })
               yield* store.insertDecision({
                 decisionId: d2,
-                trackId: t1,
+                trackId: t1Second,
+                mateId: m1,
                 quote: q2,
                 heavy: true,
                 supersedes: d1,
+                at,
+              })
+              yield* store.insertDecision({
+                decisionId: dMateOnly,
+                mateId: m1,
+                quote: qMate,
+                heavy: true,
                 at,
               })
             }),
@@ -107,6 +158,7 @@ describe('single-file WAL storage and reactivity guardrails', () => {
               store.insertDecision({
                 decisionId: dCross,
                 trackId: t2,
+                mateId: m2,
                 quote: q2,
                 heavy: true,
                 supersedes: d1,
@@ -119,9 +171,10 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           const seq1 = yield* store.withWriteTx(
             store.appendAudit({
               verb: 'track.open',
-              trackId: t1,
+              mateId: m1,
+              trackId: t1Second,
               caller: Option.none(),
-              payload: { trackId: t1 },
+              payload: { trackId: t1Second },
             }),
           )
           expect(seq1).toBe(1)
@@ -136,14 +189,14 @@ describe('single-file WAL storage and reactivity guardrails', () => {
 
           const replaceAuditExit = yield* Effect.exit(
             store.sql`
-              INSERT OR REPLACE INTO audit (seq, verb, track_id, caller_json, payload_json, at)
-              VALUES (${seq1}, 'tampered', ${t1}, 'null', '{}', 999)
+              INSERT OR REPLACE INTO audit (seq, verb, mate_id, track_id, caller_json, payload_json, at)
+              VALUES (${seq1}, 'tampered', ${m1}, ${t1Second}, 'null', '{}', 999)
             `,
           )
           expect(replaceAuditExit._tag).toBe('Failure')
 
-          const decisions = yield* store.listDecisions(t1)
-          expect(decisions.length).toBe(2)
+          const decisions = yield* store.listDecisionsForContext(m1, t1Second)
+          expect(decisions.length).toBe(3)
         }),
       ))
 
@@ -160,26 +213,26 @@ describe('single-file WAL storage and reactivity guardrails', () => {
 
           let invalidationCount = 0
           let afterCommitCount = 0
-          const key = reactivityKey(wsId, 'tracks')
+          const key = reactivityKey(wsId, 'mates')
           const unregister = reactivity.registerUnsafe([key], () => {
             invalidationCount += 1
           })
           yield* Effect.addFinalizer(() => Effect.sync(unregister))
 
-          const tFail = yield* decodeTrackId('track-rollback')
-          const tOk = yield* decodeTrackId('track-commit')
-          const title = yield* decodeText('Transaction test')
+          const mFail = yield* decodeMateId('mate-rollback')
+          const mOk = yield* decodeMateId('mate-commit')
+          const mandate = yield* decodeText('Transaction test')
 
           const rollbackExit = yield* Effect.exit(
             store.withWriteTx(
               Effect.gen(function* () {
-                yield* store.insertTrack({
-                  trackId: tFail,
-                  title,
+                yield* store.insertMate({
+                  mateId: mFail,
+                  mandate,
                   standing: false,
                   status: 'active',
                 })
-                yield* store.invalidate(['tracks'])
+                yield* store.invalidate(['mates'])
                 yield* store.afterCommit(
                   Effect.sync(() => {
                     afterCommitCount += 1
@@ -192,18 +245,18 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           expect(rollbackExit._tag).toBe('Failure')
           expect(invalidationCount).toBe(0)
           expect(afterCommitCount).toBe(0)
-          const failTrack = yield* store.getTrack(tFail)
-          expect(Option.isNone(failTrack)).toBe(true)
+          const failMate = yield* store.getMate(mFail)
+          expect(Option.isNone(failMate)).toBe(true)
 
           yield* store.withWriteTx(
             Effect.gen(function* () {
-              yield* store.insertTrack({
-                trackId: tOk,
-                title,
+              yield* store.insertMate({
+                mateId: mOk,
+                mandate,
                 standing: false,
                 status: 'active',
               })
-              yield* store.invalidate(['tracks'])
+              yield* store.invalidate(['mates'])
               yield* store.afterCommit(
                 Effect.sync(() => {
                   afterCommitCount += 1
@@ -213,8 +266,8 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           )
           expect(invalidationCount).toBe(1)
           expect(afterCommitCount).toBe(1)
-          const okTrack = yield* store.getTrack(tOk)
-          expect(Option.isSome(okTrack)).toBe(true)
+          const okMate = yield* store.getMate(mOk)
+          expect(Option.isSome(okMate)).toBe(true)
           expect(ALL_REACTIVITY_TOPICS.length).toBe(7)
         }),
       ))
@@ -238,8 +291,8 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           const first = yield* store.withWriteTx(
             store.runIdempotent({
               opId: op1,
-              verb: 'track.open',
-              fingerprint: { trackId: 't1' },
+              verb: 'mate.create',
+              fingerprint: { mateId: 'm1' },
               responseSchema: Schema.Struct({ ok: Schema.Boolean }),
               execute: Effect.sync(() => {
                 executions += 1
@@ -253,8 +306,8 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           const replay = yield* store.withWriteTx(
             store.runIdempotent({
               opId: op1,
-              verb: 'track.open',
-              fingerprint: { trackId: 't1' },
+              verb: 'mate.create',
+              fingerprint: { mateId: 'm1' },
               responseSchema: Schema.Struct({ ok: Schema.Boolean }),
               execute: Effect.sync(() => {
                 executions += 1
@@ -269,8 +322,8 @@ describe('single-file WAL storage and reactivity guardrails', () => {
             store.withWriteTx(
               store.runIdempotent({
                 opId: op1,
-                verb: 'track.open',
-                fingerprint: { trackId: 't2-different' },
+                verb: 'mate.create',
+                fingerprint: { mateId: 'm2-different' },
                 responseSchema: Schema.Struct({ ok: Schema.Boolean }),
                 execute: Effect.succeed({ ok: true }),
               }),
@@ -293,24 +346,32 @@ describe('single-file WAL storage and reactivity guardrails', () => {
           const opCount = yield* store.countOperations()
           expect(opCount).toBe(3)
 
-          const t1 = yield* decodeTrackId('t-wake')
+          const m1 = yield* decodeMateId('m-wake')
           const g1 = yield* decodeGen(1)
           const w1 = yield* decodeWakeId('wake-1')
           const seq1 = yield* decodeAuditSeq(1)
           const msg = yield* decodeText('Boot instruction')
 
           yield* store.withWriteTx(
-            store.insertWake({
-              wakeId: w1,
-              target: { _tag: 'Mate', trackId: t1, generation: g1 },
-              cause: { _tag: 'Boot', auditSeq: seq1 },
-              message: msg,
-              urgent: false,
-              status: { _tag: 'Queued' },
+            Effect.gen(function* () {
+              yield* store.insertMate({
+                mateId: m1,
+                mandate: msg,
+                standing: true,
+                status: 'active',
+              })
+              yield* store.insertWake({
+                wakeId: w1,
+                target: { _tag: 'Mate', mateId: m1, generation: g1 },
+                cause: { _tag: 'Boot', auditSeq: seq1 },
+                message: msg,
+                urgent: false,
+                status: { _tag: 'Queued' },
+              })
             }),
           )
 
-          const key = mateStationKey(t1)
+          const key = mateStationKey(m1)
           const committedWakeIds: Array<WakeId> = []
           const claim1 = yield* store.claimNextQueuedWake(key, {
             expectedGeneration: g1,

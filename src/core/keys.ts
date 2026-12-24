@@ -1,4 +1,4 @@
-import type { HostBinding, Station, TrackId, WakeTarget } from '@/wire'
+import type { HostBinding, MateId, Station, WakeTarget } from '@/wire'
 import { Brand } from 'effect'
 
 export type StationKey = string & Brand.Brand<'StationKey'>
@@ -12,12 +12,12 @@ export function stationKey(target: Station | WakeTarget): StationKey {
     case 'Firstmate':
       return StationKeyBrand('firstmate')
     case 'Mate':
-      return StationKeyBrand(`mate:${target.trackId}`)
+      return StationKeyBrand(`mate:${target.mateId}`)
   }
 }
 
-export function mateStationKey(trackId: TrackId): StationKey {
-  return StationKeyBrand(`mate:${trackId}`)
+export function mateStationKey(mateId: MateId): StationKey {
+  return StationKeyBrand(`mate:${mateId}`)
 }
 
 export function hostSessionKey(binding: HostBinding): SessionKey {

@@ -35,9 +35,11 @@ import { openWorkspaceStore } from '@/storage/store'
 import {
   AnchorPathsEnvLayer,
   AuditSeq,
+  ContinuitySummary,
   Fault,
   Generation,
   makeScopedAnchorUdsClient,
+  MateId,
   MAX_TEXT_UTF8_BYTES,
   Nat,
   OpId,
@@ -48,9 +50,11 @@ import {
 } from '@/wire'
 
 const decodeWs = Schema.decodeEffect(WorkspaceId)
+const decodeMateId = Schema.decodeEffect(MateId)
 const decodeTrackId = Schema.decodeEffect(TrackId)
 const decodeOpId = Schema.decodeEffect(OpId)
 const decodeText = Schema.decodeEffect(Text)
+const decodeContinuity = Schema.decodeEffect(ContinuitySummary)
 const decodeWakeId = Schema.decodeEffect(WakeId)
 const decodeGen = Schema.decodeEffect(Generation)
 const decodeAuditSeq = Schema.decodeEffect(AuditSeq)
@@ -116,9 +120,9 @@ function createStubLifecyclePort(sessionFiles: ReadonlyArray<string>) {
 
 const E2eEnvLayer = Layer.mergeAll(NodeServices.layer, AnchorPathsEnvLayer, Reactivity.layer)
 
-describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => {
-  it.layer(E2eEnvLayer)('end-to-end UDS daemon, Pi wake deduplication, handover fencing, and CLI guardrails', (it) => {
-    it.effect('verifies Track -> Dispatch Pi -> First Wake -> Disconnect/Reconnect 0-dup -> Consecutive Handover -> Stale Rejected -> New Gen Sees Unhanded Facts', () =>
+describe('step 1 minimal Mate vertical path and fault acceptance over real UDS + WAL', () => {
+  it.layer(E2eEnvLayer)('end-to-end UDS daemon, 0-Track Mate continuity handover, one-step temp Mate+Track, Pi dedup, and CLI guardrails', (it) => {
+    it.effect('verifies 0-Track standing Mate continuity across handover AND one-step temp Mate+Track fault acceptance', () =>
       Effect.scoped(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem
@@ -144,11 +148,15 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
             `{"workspaceId":"${wsId}"}`,
           )
 
+          const tutorG1Session = path.join(sandbox, 'pi-tutor-g1.jsonl')
+          const tutorG2Session = path.join(sandbox, 'pi-tutor-g2.jsonl')
           const g1SessionPath = path.join(sandbox, 'pi-g1.jsonl')
           const abortedSessionPath = path.join(sandbox, 'pi-aborted.jsonl')
           const g2SessionPath = path.join(sandbox, 'pi-g2.jsonl')
           const g3SessionPath = path.join(sandbox, 'pi-g3.jsonl')
           const lifecycle = createStubLifecyclePort([
+            tutorG1Session,
+            tutorG2Session,
             g1SessionPath,
             g1SessionPath,
             abortedSessionPath,
@@ -176,7 +184,6 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
             socketPath: paths.socketPath,
             caller: { _tag: 'Board' },
           })
-
           const anonClient = yield* makeScopedAnchorUdsClient({
             socketPath: paths.socketPath,
           })
@@ -204,18 +211,124 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           })
           expect(openedWs.workspaceId).toBe(wsId)
 
+          // Part A: 0-Track standing Mate (dispatch -> update own continuity -> handover preserves continuity)
+          const tutorMateId = yield* decodeMateId('energy-tutor')
+          const createdTutor = yield* boardClient.rest.mateCreate({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: yield* decodeOpId('op-tutor-create'),
+              mateId: tutorMateId,
+              mandate: yield* decodeText('Teach energy power domain concepts'),
+              standing: true,
+              continuity: {
+                summary: yield* decodeContinuity('Lesson 1 completed: gppd_idnr and plant capacity'),
+                refs: [yield* decodeText('study/energy/PROGRESS.md')],
+              },
+            },
+          })
+          expect(createdTutor.mate.standing).toBe(true)
+
+          const tutorDispatched = yield* boardClient.rest.assignmentDispatch({
+            params: { workspaceId: wsId, mateId: tutorMateId },
+            payload: {
+              opId: yield* decodeOpId('op-tutor-dispatch'),
+              instruction: yield* decodeText('Continue Lesson 2 from MW/MWh to A03 storage'),
+            },
+          })
+          const tutorGen1 = tutorDispatched.assignment.generation
+          expect(tutorDispatched.contextPack.track).toBeUndefined()
+          expect(tutorDispatched.wake.message).toContain('Lesson 1 completed')
+          expect(tutorDispatched.wake.message).toContain('study/energy/PROGRESS.md')
+          expect(
+            String.startsWith(`-w ${wsId} --mate ${tutorMateId} --gen ${tutorGen1}\n`)(
+              tutorDispatched.wake.message,
+            ),
+          ).toBe(true)
+
+          const tutorClient1 = yield* makeScopedAnchorUdsClient({
+            socketPath: paths.socketPath,
+            caller: { _tag: 'Mate', mateId: tutorMateId, generation: tutorGen1 },
+          })
+
+          // Mate can update its own continuity memory...
+          const updatedTutor = yield* tutorClient1.rest.mateUpdate({
+            params: { workspaceId: wsId, mateId: tutorMateId },
+            payload: {
+              opId: yield* decodeOpId('op-tutor-cont-1'),
+              continuity: {
+                summary: yield* decodeContinuity('Lesson 2 aligned MW vs MWh; ready for A03'),
+                refs: [yield* decodeText('study/energy/PROGRESS.md')],
+              },
+            },
+          })
+          expect(updatedTutor.mate.continuity?.summary).toContain('Lesson 2 aligned MW vs MWh')
+
+          // ...but Mate cannot rewrite its own mandate or standing delegation
+          const forbiddenSelfMandate = yield* tutorClient1.rest
+            .mateUpdate({
+              params: { workspaceId: wsId, mateId: tutorMateId },
+              payload: {
+                opId: yield* decodeOpId('op-tutor-forbidden-mandate'),
+                mandate: yield* decodeText('Self-expanded mandate'),
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(forbiddenSelfMandate)).toBe(true)
+          if (Result.isFailure(forbiddenSelfMandate) && forbiddenSelfMandate.failure._tag === 'Fault')
+            expect(forbiddenSelfMandate.failure.code).toBe('FORBIDDEN')
+
+          // Handover 0-Track standing Mate to new harness/session carries updated continuity
+          const tutorHandedOver = yield* boardClient.rest.assignmentHandover({
+            params: { workspaceId: wsId, mateId: tutorMateId },
+            payload: {
+              opId: yield* decodeOpId('op-tutor-handover'),
+              expectedGeneration: tutorGen1,
+              instruction: yield* decodeText('Resume Lesson 2 on new model/harness'),
+              target: { _tag: 'Managed' },
+            },
+          })
+          expect(tutorHandedOver.wake.message).toContain('Lesson 2 aligned MW vs MWh')
+
+          const tutorShown = yield* anonClient.rest.mateShow({
+            params: { workspaceId: wsId, mateId: tutorMateId },
+          })
+          expect(tutorShown.activeTrack).toBeUndefined()
+          expect(tutorShown.mate.continuity?.summary).toContain('Lesson 2 aligned MW vs MWh')
+          expect(tutorShown.assignment?.generation).toBe(tutorHandedOver.assignment.generation)
+
+          // Part B: One-step temp Mate+Track + one-active-track enforcement + Pi fault acceptance
           const trackId = yield* decodeTrackId('track-v2')
+          const mateId = yield* decodeMateId('track-v2')
           const track2Id = yield* decodeTrackId('track-dup-session')
+          const mate2Id = yield* decodeMateId('track-dup-session')
+
           const openedTrack = yield* boardClient.rest.trackOpen({
             params: { workspaceId: wsId },
             payload: {
               opId: yield* decodeOpId('op-open-1'),
               trackId,
               title: yield* decodeText('Anchor v2 Step 1'),
-              standing: false,
             },
           })
           expect(openedTrack.track.trackId).toBe(trackId)
+          expect(openedTrack.mate.mateId).toBe(mateId)
+          expect(openedTrack.mate.standing).toBe(false)
+
+          // Enforces at most 1 active Track per Mate
+          const secondActiveOnSameMate = yield* boardClient.rest
+            .trackOpen({
+              params: { workspaceId: wsId },
+              payload: {
+                opId: yield* decodeOpId('op-open-second-same-mate'),
+                trackId: yield* decodeTrackId('track-v2-extra'),
+                mateId,
+                title: yield* decodeText('Should fail: mate already has active track'),
+              },
+            })
+            .pipe(Effect.result)
+          expect(Result.isFailure(secondActiveOnSameMate)).toBe(true)
+          if (Result.isFailure(secondActiveOnSameMate) && secondActiveOnSameMate.failure._tag === 'Fault')
+            expect(secondActiveOnSameMate.failure.code).toBe('CONFLICT')
 
           yield* boardClient.rest.trackOpen({
             params: { workspaceId: wsId },
@@ -223,12 +336,11 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
               opId: yield* decodeOpId('op-open-2'),
               trackId: track2Id,
               title: yield* decodeText('Conflicting Session Track'),
-              standing: false,
             },
           })
 
           const dispatched = yield* boardClient.rest.assignmentDispatch({
-            params: { workspaceId: wsId, trackId },
+            params: { workspaceId: wsId, mateId },
             payload: {
               opId: yield* decodeOpId('op-dispatch-1'),
               instruction: yield* decodeText('Build vertical path and report progress'),
@@ -237,23 +349,29 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const gen1 = dispatched.assignment.generation
           const wake1Id = dispatched.wake.wakeId
           expect(dispatched.wake.status._tag).toBe('Queued')
-          expect(String.startsWith(`-w ${wsId} ${trackId} --gen ${gen1}\n`)(dispatched.wake.message)).toBe(true)
+          expect(
+            String.startsWith(`-w ${wsId} --mate ${mateId} --gen ${gen1} --track ${trackId}\n`)(
+              dispatched.wake.message,
+            ),
+          ).toBe(true)
 
+          // Cross-mate duplicate session fails WITHOUT releasing live handle of mate1
           const dupSessionDispatchExit = yield* boardClient.rest
             .assignmentDispatch({
-              params: { workspaceId: wsId, trackId: track2Id },
+              params: { workspaceId: wsId, mateId: mate2Id },
               payload: {
                 opId: yield* decodeOpId('op-dispatch-dup-session'),
-                instruction: yield* decodeText('Should fail without releasing track1 live handle'),
+                instruction: yield* decodeText('Should fail without releasing mate1 live handle'),
               },
             })
             .pipe(Effect.exit)
           expect(dupSessionDispatchExit._tag).toBe('Failure')
           expect(lifecycle.released.length).toBe(0)
 
+          // Over-budget dispatch releases its own newly prepared handle
           const overBudgetDispatchExit = yield* boardClient.rest
             .assignmentDispatch({
-              params: { workspaceId: wsId, trackId: track2Id },
+              params: { workspaceId: wsId, mateId: mate2Id },
               payload: {
                 opId: yield* decodeOpId('op-dispatch-overbudget'),
                 instruction: yield* decodeText(String.repeat(MAX_TEXT_UTF8_BYTES)('X')),
@@ -263,9 +381,10 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           expect(overBudgetDispatchExit._tag).toBe('Failure')
           expect(lifecycle.released.length).toBe(1)
 
-          const sameTrackRollbackHandoverExit = yield* boardClient.rest
+          // Same-mate rolled-back handover reusing live session does NOT release active handle
+          const sameMateRollbackHandoverExit = yield* boardClient.rest
             .assignmentHandover({
-              params: { workspaceId: wsId, trackId },
+              params: { workspaceId: wsId, mateId },
               payload: {
                 opId: yield* decodeOpId('op-handover-reuse-rollback'),
                 expectedGeneration: gen1,
@@ -274,13 +393,13 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
               },
             })
             .pipe(Effect.exit)
-          expect(sameTrackRollbackHandoverExit._tag).toBe('Failure')
+          expect(sameMateRollbackHandoverExit._tag).toBe('Failure')
           expect(lifecycle.released.length).toBe(1)
 
           const unauthorizedMateSseExit = yield* anonClient.events
             .subscribe({
               params: { workspaceId: wsId },
-              query: { role: 'mate', trackId, generation: gen1 },
+              query: { role: 'mate', mateId, generation: gen1 },
             })
             .pipe(
               Effect.flatMap(stream => Stream.runDrain(stream)),
@@ -290,12 +409,12 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
 
           const mate1NoSessionClient = yield* makeScopedAnchorUdsClient({
             socketPath: paths.socketPath,
-            caller: { _tag: 'Mate', trackId, generation: gen1 },
+            caller: { _tag: 'Mate', mateId, generation: gen1 },
           })
           const missingSessionMateSseExit = yield* mate1NoSessionClient.events
             .subscribe({
               params: { workspaceId: wsId },
-              query: { role: 'mate', trackId, generation: gen1 },
+              query: { role: 'mate', mateId, generation: gen1 },
             })
             .pipe(
               Effect.flatMap(stream => Stream.runDrain(stream)),
@@ -310,7 +429,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const piFiber1 = yield* runPiWakeSubscription({
             socketPath: paths.socketPath,
             workspaceId: wsId,
-            trackId,
+            mateId,
             generation: gen1,
             sessionFile: yield* decodeText(g1SessionPath),
             host: piHost1,
@@ -345,11 +464,11 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const viewAfterDrop = yield* anonClient.rest.view({
             params: { workspaceId: wsId },
           })
-          const track1AfterDrop = Array.findFirst(viewAfterDrop.tracks, t => t.track.trackId === trackId)
-          const firstTrackWakes = Option.isSome(track1AfterDrop)
-            ? track1AfterDrop.value.wakes
+          const mate1AfterDrop = Array.findFirst(viewAfterDrop.mates, m => m.mate.mateId === mateId)
+          const firstMateWakes = Option.isSome(mate1AfterDrop)
+            ? mate1AfterDrop.value.wakes
             : []
-          const wake1AfterDrop = Array.findFirst(firstTrackWakes, w => w.wakeId === wake1Id)
+          const wake1AfterDrop = Array.findFirst(firstMateWakes, w => w.wakeId === wake1Id)
           expect(Option.isSome(wake1AfterDrop)).toBe(true)
           if (Option.isSome(wake1AfterDrop))
             expect(wake1AfterDrop.value.status._tag).toBe('UnknownCheck')
@@ -359,7 +478,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const piReconnectFiber = yield* runPiWakeSubscription({
             socketPath: paths.socketPath,
             workspaceId: wsId,
-            trackId,
+            mateId,
             generation: gen1,
             sessionFile: yield* decodeText(g1SessionPath),
             host: piHost1Reloaded,
@@ -375,7 +494,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
             host: piHost1Reloaded,
             seen: reloadedSeen,
             workspaceId: wsId,
-            trackId,
+            mateId,
             generation: gen1,
             job: dispatched.wake,
             ackWakeDone: () =>
@@ -392,7 +511,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
             host: piHost1Reloaded,
             seen: reloadedSeen,
             workspaceId: wsBetaId,
-            trackId,
+            mateId,
             generation: gen1,
             job: dispatched.wake,
             ackWakeDone: () =>
@@ -406,7 +525,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
 
           const mate1Client = yield* makeScopedAnchorUdsClient({
             socketPath: paths.socketPath,
-            caller: { _tag: 'Mate', trackId, generation: gen1 },
+            caller: { _tag: 'Mate', mateId, generation: gen1 },
           })
 
           const summaryOp1 = yield* decodeOpId('op-summary-g1')
@@ -445,7 +564,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
               })
               const crashedWake: WakeJob = {
                 wakeId: crashedWakeId,
-                target: { _tag: 'Mate', trackId: track2Id, generation: yield* decodeGen(1) },
+                target: { _tag: 'Mate', mateId: mate2Id, generation: yield* decodeGen(1) },
                 cause: { _tag: 'Boot', auditSeq: yield* decodeAuditSeq(1) },
                 message: yield* decodeText('in-flight before SIGKILL'),
                 urgent: false,
@@ -470,10 +589,10 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const viewAfterRestart = yield* boardClient2.rest.view({
             params: { workspaceId: wsId },
           })
-          const track2View = Array.findFirst(viewAfterRestart.tracks, t => t.track.trackId === track2Id)
-          expect(Option.isSome(track2View)).toBe(true)
-          if (Option.isSome(track2View)) {
-            const crashedRow = Array.findFirst(track2View.value.wakes, w => w.wakeId === crashedWakeId)
+          const mate2View = Array.findFirst(viewAfterRestart.mates, m => m.mate.mateId === mate2Id)
+          expect(Option.isSome(mate2View)).toBe(true)
+          if (Option.isSome(mate2View)) {
+            const crashedRow = Array.findFirst(mate2View.value.wakes, w => w.wakeId === crashedWakeId)
             expect(Option.isSome(crashedRow)).toBe(true)
             if (Option.isSome(crashedRow)) {
               expect(crashedRow.value.status._tag).toBe('UnknownCheck')
@@ -486,7 +605,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const g1LiveSseFiber = yield* runPiWakeSubscription({
             socketPath: paths.socketPath,
             workspaceId: wsId,
-            trackId,
+            mateId,
             generation: gen1,
             sessionFile: yield* decodeText(g1SessionPath),
             host: createFakePiHost([...piHost1.entries]),
@@ -496,11 +615,11 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
 
           const mate1ClientAfterRestart = yield* makeScopedAnchorUdsClient({
             socketPath: paths.socketPath,
-            caller: { _tag: 'Mate', trackId, generation: gen1 },
+            caller: { _tag: 'Mate', mateId, generation: gen1 },
           })
 
           const handedOverToG2 = yield* boardClient2.rest.assignmentHandover({
-            params: { workspaceId: wsId, trackId },
+            params: { workspaceId: wsId, mateId },
             payload: {
               opId: yield* decodeOpId('op-handover-g2'),
               expectedGeneration: gen1,
@@ -517,7 +636,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
             expect(g1SseEnd.failure.code).toBe('STALE_GENERATION')
 
           const handedOverToG3 = yield* boardClient2.rest.assignmentHandover({
-            params: { workspaceId: wsId, trackId },
+            params: { workspaceId: wsId, mateId },
             payload: {
               opId: yield* decodeOpId('op-handover-g3'),
               expectedGeneration: gen2,
@@ -562,7 +681,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
 
           const mate3Client = yield* makeScopedAnchorUdsClient({
             socketPath: paths.socketPath,
-            caller: { _tag: 'Mate', trackId, generation: gen3 },
+            caller: { _tag: 'Mate', mateId, generation: gen3 },
           })
           const crossCallerIdempResult = yield* mate3Client.rest
             .trackSummary({
@@ -602,7 +721,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const piFiber3 = yield* runPiWakeSubscription({
             socketPath: paths.socketPath,
             workspaceId: wsId,
-            trackId,
+            mateId,
             generation: gen3,
             sessionFile: yield* decodeText(g3SessionPath),
             host: piHost3,
@@ -612,7 +731,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           yield* Deferred.await(injected3)
           expect(piHost3.sentMessages.length).toBe(1)
           const g3Content = piHost3.sentMessages[0]?.message.content ?? ''
-          expect(String.startsWith(`-w ${wsId} ${trackId} --gen ${gen3}\n`)(g3Content)).toBe(true)
+          expect(String.startsWith(`-w ${wsId} --mate ${mateId} --gen ${gen3} --track ${trackId}\n`)(g3Content)).toBe(true)
           expect(g3Content).toContain('g1 completed WAL verification')
           expect(g3Content).toContain(wake1Id)
           expect(g3Content).toContain('UnknownCheck')
@@ -638,6 +757,17 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
               wsId,
               '--workspace-root',
               wsRoot,
+            ],
+            { isTty: false },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, cliEnvProvider))
+
+          yield* runAnchorCliWith(
+            [
+              'mate',
+              'show',
+              tutorMateId,
+              '-w',
+              wsId,
             ],
             { isTty: false },
           ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, cliEnvProvider))
@@ -702,6 +832,25 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
               wsId,
               trackId,
               'g3 confirmed via CLI',
+              '--mate',
+              mateId,
+              '--gen',
+              `${gen3}`,
+            ],
+            { isTty: false },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, cliEnvProvider))
+
+          yield* runAnchorCliWith(
+            [
+              'mate',
+              'update',
+              mateId,
+              '-w',
+              wsId,
+              '--continuity',
+              'Step 1 base refactored to Mate anchor',
+              '--ref',
+              'task/anchor-v2/spec.md',
               '--gen',
               `${gen3}`,
             ],
@@ -711,12 +860,13 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const finalView = yield* boardClient2.rest.view({
             params: { workspaceId: wsId },
           })
-          const finalTrackOpt = Array.findFirst(finalView.tracks, t => t.track.trackId === trackId)
-          expect(Option.isSome(finalTrackOpt)).toBe(true)
-          if (Option.isSome(finalTrackOpt)) {
-            expect(finalTrackOpt.value.track.summary).toBe('g3 confirmed via CLI')
-            expect(finalTrackOpt.value.assignment?.generation).toBe(gen3)
-            expect(finalTrackOpt.value.wakes.length).toBe(0)
+          const finalMateOpt = Array.findFirst(finalView.mates, m => m.mate.mateId === mateId)
+          expect(Option.isSome(finalMateOpt)).toBe(true)
+          if (Option.isSome(finalMateOpt)) {
+            expect(finalMateOpt.value.activeTrack?.summary).toBe('g3 confirmed via CLI')
+            expect(finalMateOpt.value.mate.continuity?.summary).toBe('Step 1 base refactored to Mate anchor')
+            expect(finalMateOpt.value.assignment?.generation).toBe(gen3)
+            expect(finalMateOpt.value.wakes.length).toBe(0)
           }
           expect(finalView.notices.length).toBe(1)
 
@@ -735,7 +885,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const sandbox = yield* fs.makeTempDirectoryScoped({ prefix: 'anchor-sse-reset-' })
           const sockPath = path.join(sandbox, 'reset.sock')
           const wsId = yield* decodeWs('ws-reset')
-          const trackId = yield* decodeTrackId('track-reset')
+          const mateId = yield* decodeMateId('mate-reset')
           const gen1 = yield* decodeGen(1)
           const sessionFile = yield* decodeText(path.join(sandbox, 'pi-reset.jsonl'))
 
@@ -772,7 +922,7 @@ describe('step 1 vertical path and fault acceptance over real UDS + WAL', () => 
           const subFiber = yield* runPiWakeSubscription({
             socketPath: sockPath,
             workspaceId: wsId,
-            trackId,
+            mateId,
             generation: gen1,
             sessionFile,
             autoReconnect: true,

@@ -8,6 +8,7 @@ export function utf8ByteLength(value: string): number {
 }
 
 export const MAX_TEXT_UTF8_BYTES = 32_768
+export const MAX_CONTINUITY_SUMMARY_BYTES = 4_096
 
 export const STRICT_PARSE_OPTIONS = {
   onExcessProperty: 'error',
@@ -25,6 +26,9 @@ export function Utf8Text(maxBytes: number) {
 export const Text = Utf8Text(MAX_TEXT_UTF8_BYTES)
 export type Text = typeof Text.Type
 
+export const ContinuitySummary = Utf8Text(MAX_CONTINUITY_SUMMARY_BYTES)
+export type ContinuitySummary = typeof ContinuitySummary.Type
+
 export const Id = Schema.String.check(Schema.isPattern(/^[a-z0-9][\w.:-]{0,127}$/i))
 export type Id = typeof Id.Type
 
@@ -34,19 +38,17 @@ export type Nat = typeof Nat.Type
 export const WorkspaceId = Id.pipe(Schema.brand('WorkspaceId'))
 export type WorkspaceId = typeof WorkspaceId.Type
 
+export const MateId = Id.pipe(Schema.brand('MateId'))
+export type MateId = typeof MateId.Type
+
 export const TrackId = Id.pipe(Schema.brand('TrackId'))
 export type TrackId = typeof TrackId.Type
 
 export const DecisionId = Id.pipe(Schema.brand('DecisionId'))
 export type DecisionId = typeof DecisionId.Type
 
-export const PendingId = Id.pipe(Schema.brand('PendingId'))
-export type PendingId = typeof PendingId.Type
-
 export const WakeId = Id.pipe(Schema.brand('WakeId'))
 export type WakeId = typeof WakeId.Type
-
-const DriftId = Id.pipe(Schema.brand('DriftId'))
 
 export const OpId = Id.pipe(Schema.brand('OpId'))
 export type OpId = typeof OpId.Type
@@ -59,20 +61,16 @@ export type Generation = typeof Generation.Type
 
 export const GenerationFromString = Schema.FiniteFromString.pipe(Schema.decodeTo(Generation))
 
-const Target = Schema.Literals(['user', 'firstmate'])
-const JudgedBy = Schema.Literals(['user', 'firstmate'])
-const SettleVia = Schema.Literals(['board', 'firstmate', 'mate-chat'])
-
 export const Station = Schema.Union([
   Schema.TaggedStruct('Firstmate', {}),
-  Schema.TaggedStruct('Mate', { trackId: TrackId }),
+  Schema.TaggedStruct('Mate', { mateId: MateId }),
 ])
 export type Station = typeof Station.Type
 
 export const Caller = Schema.Union([
   Schema.TaggedStruct('Board', {}),
   Schema.TaggedStruct('Firstmate', { leaseGen: Generation }),
-  Schema.TaggedStruct('Mate', { trackId: TrackId, generation: Generation }),
+  Schema.TaggedStruct('Mate', { mateId: MateId, generation: Generation }),
   Schema.TaggedStruct('NoticeOnly', {}),
 ])
 export type Caller = typeof Caller.Type
@@ -108,30 +106,42 @@ export class RetryableDeliveryError extends Schema.TaggedError<
   },
 ) {}
 
-export const TrackStatus = Schema.Literals(['active', 'paused', 'retired'])
+export const MateStatus = Schema.Literals(['active', 'ended'])
+export type MateStatus = typeof MateStatus.Type
+
+export const MateContinuity = Schema.Struct({
+  summary: ContinuitySummary,
+  refs: Schema.Array(Text),
+})
+export type MateContinuity = typeof MateContinuity.Type
+
+export const Mate = Schema.Struct({
+  mateId: MateId,
+  mandate: Text,
+  standing: Schema.Boolean,
+  status: MateStatus,
+  continuity: opt(MateContinuity),
+})
+export type Mate = typeof Mate.Type
+
+export const TrackStatus = Schema.Literals(['active', 'retired'])
 export type TrackStatus = typeof TrackStatus.Type
 
 export const Track = Schema.Struct({
   trackId: TrackId,
+  mateId: MateId,
   title: Text,
-  standing: Schema.Boolean,
   status: TrackStatus,
   summary: opt(Text),
 })
 export type Track = typeof Track.Type
 
 export const DispatchInput = Schema.Struct({
-  trackId: TrackId,
+  mateId: MateId,
   instruction: Text,
   preset: opt(Id),
 })
 export type DispatchInput = typeof DispatchInput.Type
-
-export const RetireTrackCmd = Schema.TaggedStruct('track.retire', {
-  trackId: TrackId,
-  expectedRevision: AuditSeq,
-})
-export type RetireTrackCmd = typeof RetireTrackCmd.Type
 
 const CliHostBinding = Schema.Union([
   Schema.TaggedStruct('Pi', {
@@ -185,144 +195,24 @@ export const AssignmentState = Schema.Union([
 export type AssignmentState = typeof AssignmentState.Type
 
 export const Assignment = Schema.Struct({
-  trackId: TrackId,
+  mateId: MateId,
   generation: Generation,
   state: AssignmentState,
   updatedAt: Nat,
 })
 export type Assignment = typeof Assignment.Type
 
-const DecisionInput = Schema.Struct({
+export const Decision = Schema.Struct({
+  decisionId: DecisionId,
+  trackId: opt(TrackId),
+  mateId: opt(MateId),
   quote: Text,
   note: opt(Text),
   heavy: Schema.Boolean,
   supersedes: opt(DecisionId),
-})
-
-export const Decision = Schema.Struct({
-  decisionId: DecisionId,
-  trackId: TrackId,
-  ...DecisionInput.fields,
   at: Nat,
 })
 export type Decision = typeof Decision.Type
-
-export const RecordDecisionsCmd = Schema.TaggedStruct('decision.record', {
-  trackId: TrackId,
-  decisions: Schema.NonEmptyArray(DecisionInput),
-  wakeMessage: opt(Text),
-})
-export type RecordDecisionsCmd = typeof RecordDecisionsCmd.Type
-
-const ReworkDisposition = Schema.Struct({
-  waivedBy: Schema.Literal('user'),
-  via: SettleVia,
-  reason: Text,
-  at: Nat,
-})
-
-const AskOpenState = Schema.TaggedStruct('Open', {})
-const AskCancelledState = Schema.TaggedStruct('Cancelled', {
-  reason: Text,
-  replacedBy: opt(PendingId),
-})
-const AskAnsweredState = Schema.TaggedStruct('Answered', { via: SettleVia, judgedBy: JudgedBy, reply: Text })
-const AskState = Schema.Union([AskOpenState, AskCancelledState, AskAnsweredState])
-
-const DeliverOpenState = Schema.TaggedStruct('Open', {})
-const DeliverCancelledState = Schema.TaggedStruct('Cancelled', {
-  reason: Text,
-  replacedBy: opt(PendingId),
-})
-const DeliverAcceptedState = Schema.TaggedStruct('Accepted', {
-  via: SettleVia,
-  judgedBy: Schema.Literal('user'),
-  reply: Text,
-})
-const DeliverRejectedState = Schema.TaggedStruct('Rejected', {
-  via: SettleVia,
-  judgedBy: JudgedBy,
-  reason: Text,
-  disposition: opt(ReworkDisposition),
-})
-const DeliverState = Schema.Union([
-  DeliverOpenState,
-  DeliverCancelledState,
-  DeliverAcceptedState,
-  DeliverRejectedState,
-])
-
-export const AskPending = Schema.TaggedStruct('Ask', {
-  pendingId: PendingId,
-  trackId: TrackId,
-  to: Target,
-  body: Text,
-  choices: Schema.Array(Text).pipe(opt),
-  state: AskState,
-  at: Nat,
-})
-export type AskPending = typeof AskPending.Type
-
-export const DeliverPending = Schema.TaggedStruct('Deliver', {
-  pendingId: PendingId,
-  trackId: TrackId,
-  to: Target,
-  body: Text,
-  assumptions: Schema.Array(Text),
-  reworkOf: opt(PendingId),
-  state: DeliverState,
-  at: Nat,
-})
-export type DeliverPending = typeof DeliverPending.Type
-
-export const Pending = Schema.Union([AskPending, DeliverPending])
-export type Pending = typeof Pending.Type
-
-const SettleResolution = Schema.Union([
-  Schema.TaggedStruct('Answer', { judgedBy: JudgedBy, reply: Text }),
-  Schema.TaggedStruct('Accept', {
-    judgedBy: Schema.Literal('user'),
-    reply: Text,
-  }),
-  Schema.TaggedStruct('Reject', { judgedBy: JudgedBy, reason: Text }),
-])
-
-export const SettlePendingCmd = Schema.TaggedStruct('pending.settle', {
-  trackId: TrackId,
-  pendingId: PendingId,
-  expectedRevision: AuditSeq,
-  resolution: SettleResolution,
-  decisions: Schema.Array(DecisionInput).pipe(opt),
-})
-export type SettlePendingCmd = typeof SettlePendingCmd.Type
-
-export const CancelPendingCmd = Schema.TaggedStruct('pending.cancel', {
-  trackId: TrackId,
-  pendingId: PendingId,
-  expectedRevision: AuditSeq,
-  intent: Schema.Literals(['withdraw_open', 'waive_rework']),
-  reason: Text,
-})
-export type CancelPendingCmd = typeof CancelPendingCmd.Type
-
-export const OpenPending = Schema.Union([
-  Schema.TaggedStruct('Ask', { ...AskPending.fields, state: AskOpenState }),
-  Schema.TaggedStruct('Deliver', { ...DeliverPending.fields, state: DeliverOpenState }),
-])
-export type OpenPending = typeof OpenPending.Type
-
-export const ActiveRejectedDeliver = Schema.TaggedStruct('Deliver', {
-  ...DeliverPending.fields,
-  state: Schema.TaggedStruct('Rejected', { via: SettleVia, judgedBy: JudgedBy, reason: Text }),
-})
-export type ActiveRejectedDeliver = typeof ActiveRejectedDeliver.Type
-
-export const AnsweredAskRef = Schema.Struct({
-  pendingId: PendingId,
-  reply: Text,
-  deliveryUncertain: Schema.Boolean,
-})
-export type AnsweredAskRef = typeof AnsweredAskRef.Type
 
 export const DecisionContextItem = Schema.Union([
   Schema.TaggedStruct('Full', { decision: Decision }),
@@ -331,7 +221,8 @@ export const DecisionContextItem = Schema.Union([
 export type DecisionContextItem = typeof DecisionContextItem.Type
 
 export const ContextPack = Schema.Struct({
-  track: Track,
+  mate: Mate,
+  track: opt(Track),
   callbackHint: Text,
   instruction: Text,
   heavyDecisions: Schema.Array(DecisionContextItem),
@@ -340,22 +231,17 @@ export const ContextPack = Schema.Struct({
     Schema.isGreaterThanOrEqualTo(1),
     Schema.isLessThanOrEqualTo(MAX_TEXT_UTF8_BYTES),
   ),
-  openPendings: Schema.Array(OpenPending),
-  pendingReworks: Schema.Array(ActiveRejectedDeliver),
-  unhandedAnswers: Schema.Array(AnsweredAskRef),
 })
 export type ContextPack = typeof ContextPack.Type
 
 export const WakeTarget = Schema.Union([
   Schema.TaggedStruct('Firstmate', { leaseGen: Generation }),
-  Schema.TaggedStruct('Mate', { trackId: TrackId, generation: Generation }),
+  Schema.TaggedStruct('Mate', { mateId: MateId, generation: Generation }),
 ])
 export type WakeTarget = typeof WakeTarget.Type
 
 export const WakeCause = Schema.Union([
   Schema.TaggedStruct('Boot', { auditSeq: AuditSeq }),
-  Schema.TaggedStruct('PendingOpened', { pendingId: PendingId, auditSeq: AuditSeq }),
-  Schema.TaggedStruct('PendingSettled', { pendingId: PendingId, auditSeq: AuditSeq }),
   Schema.TaggedStruct('ExplicitWake', { opId: OpId, auditSeq: AuditSeq }),
 ])
 export type WakeCause = typeof WakeCause.Type
@@ -391,36 +277,6 @@ export const Notice = Schema.Struct({
 })
 export type Notice = typeof Notice.Type
 
-export const Drift = Schema.Struct({
-  driftId: DriftId,
-  trackId: TrackId,
-  expected: Text,
-  actual: Text,
-  evidence: Text,
-  epistemic: Schema.Literals(['Fact', 'Inference']),
-  layer: opt(Schema.Literals([
-    'L0',
-    'L1',
-    'L2',
-    'L3',
-    'local',
-  ])),
-  product: Schema.Literals([
-    'North',
-    'Anchor',
-    'Flow',
-    'Kit',
-    'consumer',
-  ]).pipe(opt),
-  status: Schema.Literals([
-    'open',
-    'verified',
-    'recurred',
-    'retired',
-  ]),
-})
-export type Drift = typeof Drift.Type
-
 export const WorkspaceConfig = Schema.Struct({
   workspaceId: WorkspaceId,
 })
@@ -444,16 +300,66 @@ export const DaemonStatus = Schema.Struct({
   socketPath: Schema.String,
 })
 
+export const MateCreatePayload = Schema.Struct({
+  opId: OpId,
+  mateId: MateId,
+  mandate: Text,
+  standing: Schema.Boolean,
+  continuity: opt(MateContinuity),
+})
+export type MateCreatePayload = typeof MateCreatePayload.Type
+
+export const MateCreateResponse = Schema.Struct({
+  mate: Mate,
+  revision: AuditSeq,
+})
+export type MateCreateResponse = typeof MateCreateResponse.Type
+
+export const MateUpdatePayload = Schema.Struct({
+  opId: OpId,
+  mandate: opt(Text),
+  standing: opt(Schema.Boolean),
+  continuity: opt(MateContinuity),
+})
+export type MateUpdatePayload = typeof MateUpdatePayload.Type
+
+export const MateUpdateResponse = Schema.Struct({
+  mate: Mate,
+  revision: AuditSeq,
+})
+export type MateUpdateResponse = typeof MateUpdateResponse.Type
+
+export const WorkspaceMateView = Schema.Struct({
+  mate: Mate,
+  activeTrack: opt(Track),
+  retiredTracks: Schema.Array(Track),
+  assignment: opt(Assignment),
+  wakes: Schema.Array(WakeJob),
+})
+export type WorkspaceMateView = typeof WorkspaceMateView.Type
+
+export const MateShowResponse = Schema.Struct({
+  workspaceId: WorkspaceId,
+  revision: Nat,
+  mate: Mate,
+  activeTrack: opt(Track),
+  retiredTracks: Schema.Array(Track),
+  assignment: opt(Assignment),
+  wakes: Schema.Array(WakeJob),
+})
+export type MateShowResponse = typeof MateShowResponse.Type
+
 export const TrackOpenPayload = Schema.Struct({
   opId: OpId,
   trackId: TrackId,
   title: Text,
-  standing: Schema.Boolean,
+  mateId: opt(MateId),
   summary: opt(Text),
 })
 export type TrackOpenPayload = typeof TrackOpenPayload.Type
 
 export const TrackOpenResponse = Schema.Struct({
+  mate: Mate,
   track: Track,
   revision: AuditSeq,
 })
@@ -526,19 +432,10 @@ export const NoticeEmitResponse = Schema.Struct({
   duplicate: Schema.Boolean,
 })
 
-export const WorkspaceTrackView = Schema.Struct({
-  track: Track,
-  assignment: opt(Assignment),
-  openPendings: Schema.Array(OpenPending),
-  pendingReworks: Schema.Array(ActiveRejectedDeliver),
-  wakes: Schema.Array(WakeJob),
-})
-export type WorkspaceTrackView = typeof WorkspaceTrackView.Type
-
 export const WorkspaceView = Schema.Struct({
   workspaceId: WorkspaceId,
   revision: Nat,
-  tracks: Schema.Array(WorkspaceTrackView),
+  mates: Schema.Array(WorkspaceMateView),
   notices: Schema.Array(Notice),
 })
 

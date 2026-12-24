@@ -19,6 +19,12 @@ import {
   EventsQueryRole,
   Fault,
   GenerationFromString,
+  MateCreatePayload,
+  MateCreateResponse,
+  MateId,
+  MateShowResponse,
+  MateUpdatePayload,
+  MateUpdateResponse,
   NoticeEmitPayload,
   NoticeEmitResponse,
   STRICT_PARSE_OPTIONS,
@@ -70,6 +76,31 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       success: WorkspaceView,
       error: Fault,
     }),
+    HttpApiEndpoint.post('mateCreate', '/v1/workspaces/:workspaceId/mates', {
+      params: {
+        workspaceId: WorkspaceId,
+      },
+      payload: MateCreatePayload,
+      success: MateCreateResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.get('mateShow', '/v1/workspaces/:workspaceId/mates/:mateId', {
+      params: {
+        workspaceId: WorkspaceId,
+        mateId: MateId,
+      },
+      success: MateShowResponse,
+      error: Fault,
+    }),
+    HttpApiEndpoint.patch('mateUpdate', '/v1/workspaces/:workspaceId/mates/:mateId', {
+      params: {
+        workspaceId: WorkspaceId,
+        mateId: MateId,
+      },
+      payload: MateUpdatePayload,
+      success: MateUpdateResponse,
+      error: Fault,
+    }),
     HttpApiEndpoint.post('trackOpen', '/v1/workspaces/:workspaceId/tracks', {
       params: {
         workspaceId: WorkspaceId,
@@ -87,19 +118,19 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
       success: TrackSummaryResponse,
       error: Fault,
     }),
-    HttpApiEndpoint.post('assignmentDispatch', '/v1/workspaces/:workspaceId/tracks/:trackId/dispatch', {
+    HttpApiEndpoint.post('assignmentDispatch', '/v1/workspaces/:workspaceId/mates/:mateId/dispatch', {
       params: {
         workspaceId: WorkspaceId,
-        trackId: TrackId,
+        mateId: MateId,
       },
       payload: AssignmentDispatchPayload,
       success: AssignmentDispatchResponse,
       error: Fault,
     }),
-    HttpApiEndpoint.post('assignmentHandover', '/v1/workspaces/:workspaceId/tracks/:trackId/handover', {
+    HttpApiEndpoint.post('assignmentHandover', '/v1/workspaces/:workspaceId/mates/:mateId/handover', {
       params: {
         workspaceId: WorkspaceId,
-        trackId: TrackId,
+        mateId: MateId,
       },
       payload: AssignmentHandoverPayload,
       success: AssignmentHandoverResponse,
@@ -138,7 +169,7 @@ class AnchorEventsApiGroup extends HttpApiGroup.make('events')
       },
       query: {
         role: Schema.optional(EventsQueryRole),
-        trackId: Schema.optional(TrackId),
+        mateId: Schema.optional(MateId),
         generation: Schema.optional(GenerationFromString),
         sessionFile: Schema.optional(Text),
       },

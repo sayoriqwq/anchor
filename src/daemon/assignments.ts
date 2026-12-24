@@ -8,7 +8,7 @@ import type {
   Caller,
   DispatchInput,
   ManagedCliHandle,
-  TrackId,
+  MateId,
   WorkspaceId,
 } from '@/wire'
 import { Effect, Option } from 'effect'
@@ -75,18 +75,18 @@ const acquireManagedHandle = Effect.fn('daemon/assignments/acquireManagedHandle'
 export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssignmentDispatch')(function* (input: {
   readonly ws: WorkspaceRuntime
   readonly workspaceId: WorkspaceId
-  readonly trackId: TrackId
+  readonly mateId: MateId
   readonly caller: Option.Option<Caller>
   readonly payload: AssignmentDispatchPayload
   readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
 }) {
-  const { ws, workspaceId, trackId, caller, payload, lifecycleOpt } = input
+  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt } = input
   const activeLease = yield* ws.store.getActiveLease()
   yield* authorizeControlWrite(caller, activeLease)
 
   const fingerprint = {
     caller: Option.getOrNull(caller),
-    trackId,
+    mateId,
     instruction: payload.instruction,
     preset: payload.preset ?? null,
   }
@@ -99,12 +99,12 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
   if (Option.isSome(cached))
     return cached.value
 
-  const preTrack = yield* ws.store.getTrack(trackId)
-  const preAssignment = yield* ws.store.getAssignment(trackId)
+  const preMate = yield* ws.store.getMate(mateId)
+  const preAssignment = yield* ws.store.getAssignment(mateId)
   const preExit = yield* Effect.exit(
     validateDispatchPreconditions({
-      track: preTrack,
-      trackId,
+      mate: preMate,
+      mateId,
       existingAssignment: preAssignment,
       conflictingSessionOwner: Option.none(),
     }),
@@ -129,8 +129,8 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
   }
   const lifecycle = lifecycleOpt.value
   const dispatchInput: DispatchInput = payload.preset !== undefined
-    ? { trackId, instruction: payload.instruction, preset: payload.preset }
-    : { trackId, instruction: payload.instruction }
+    ? { mateId, instruction: payload.instruction, preset: payload.preset }
+    : { mateId, instruction: payload.instruction }
   const prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
   const sessionKey = hostSessionKey(prepared.handle.binding)
 
@@ -144,21 +144,23 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
         fingerprint,
         responseSchema: AssignmentDispatchResponse,
         execute: Effect.gen(function* () {
-          const trackOpt = yield* ws.store.getTrack(trackId)
-          const existingAssignment = yield* ws.store.getAssignment(trackId)
+          const mateOpt = yield* ws.store.getMate(mateId)
+          const existingAssignment = yield* ws.store.getAssignment(mateId)
           const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
-          const track = yield* validateDispatchPreconditions({
-            track: trackOpt,
-            trackId,
+          const mate = yield* validateDispatchPreconditions({
+            mate: mateOpt,
+            mateId,
             existingAssignment,
             conflictingSessionOwner: conflictingOwner,
           })
-          const decisions = yield* ws.store.listDecisions(trackId)
-          const pendings = yield* ws.store.listPendings(trackId)
+          const activeTrackOpt = yield* ws.store.getActiveTrackByMate(mateId)
+          const activeTrack = Option.getOrUndefined(activeTrackOpt)
+          const decisions = yield* ws.store.listDecisionsForContext(mateId, activeTrack?.trackId)
           const updatedAt = yield* ws.store.nowMillis
           const revision = yield* ws.store.appendAudit({
             verb: 'assignment.dispatch',
-            trackId,
+            mateId,
+            trackId: activeTrack?.trackId,
             caller,
             payload: {
               instruction: payload.instruction,
@@ -168,17 +170,17 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
           })
           const built = yield* buildDispatchTransition({
             workspaceId,
-            track,
+            mate,
+            activeTrack,
             auditSeq: revision,
             updatedAt,
             instruction: payload.instruction,
             handle: prepared.handle,
             preset: payload.preset,
             decisions,
-            pendings,
           })
           yield* ws.store.upsertAssignment(built.assignment)
-          yield* ws.store.insertWake(built.wake)
+          yield* ws.store.insertWake(built.wake, { trackId: activeTrack?.trackId })
           yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
           yield* ws.store.afterCommit(
             Effect.sync(() => {
@@ -200,18 +202,18 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
 export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssignmentHandover')(function* (input: {
   readonly ws: WorkspaceRuntime
   readonly workspaceId: WorkspaceId
-  readonly trackId: TrackId
+  readonly mateId: MateId
   readonly caller: Option.Option<Caller>
   readonly payload: AssignmentHandoverPayload
   readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
 }) {
-  const { ws, workspaceId, trackId, caller, payload, lifecycleOpt } = input
+  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt } = input
   const activeLease = yield* ws.store.getActiveLease()
   yield* authorizeControlWrite(caller, activeLease)
 
   const fingerprint = {
     caller: Option.getOrNull(caller),
-    trackId,
+    mateId,
     expectedGeneration: payload.expectedGeneration,
     instruction: payload.instruction,
     target: payload.target,
@@ -225,12 +227,12 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
   if (Option.isSome(cached))
     return cached.value
 
-  const preTrack = yield* ws.store.getTrack(trackId)
-  const preAssignment = yield* ws.store.getAssignment(trackId)
+  const preMate = yield* ws.store.getMate(mateId)
+  const preAssignment = yield* ws.store.getAssignment(mateId)
   const preExit = yield* Effect.exit(
     validateHandoverPreconditions({
-      track: preTrack,
-      trackId,
+      mate: preMate,
+      mateId,
       expectedGeneration: payload.expectedGeneration,
       existingAssignment: preAssignment,
       conflictingSessionOwner: Option.none(),
@@ -259,8 +261,8 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
     }
     const lifecycle = lifecycleOpt.value
     const dispatchInput: DispatchInput = payload.target.preset !== undefined
-      ? { trackId, instruction: payload.instruction, preset: payload.target.preset }
-      : { trackId, instruction: payload.instruction }
+      ? { mateId, instruction: payload.instruction, preset: payload.target.preset }
+      : { mateId, instruction: payload.instruction }
     prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
     resolvedTarget = payload.target.preset !== undefined
       ? { _tag: 'Managed', handle: prepared.handle, preset: payload.target.preset }
@@ -277,7 +279,7 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
 
   return yield* withStationLock(
     ws.stationLocks,
-    mateStationKey(trackId),
+    mateStationKey(mateId),
     ws.store.withWriteTx(
       Effect.gen(function* () {
         const txLease = yield* ws.store.getActiveLease()
@@ -288,23 +290,25 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
           fingerprint,
           responseSchema: AssignmentHandoverResponse,
           execute: Effect.gen(function* () {
-            const trackOpt = yield* ws.store.getTrack(trackId)
-            const existingAssignment = yield* ws.store.getAssignment(trackId)
+            const mateOpt = yield* ws.store.getMate(mateId)
+            const existingAssignment = yield* ws.store.getAssignment(mateId)
             const conflictingOwner = yield* ws.store.findActiveAssignmentBySession(sessionKey)
-            const { track, previousAssignment } = yield* validateHandoverPreconditions({
-              track: trackOpt,
-              trackId,
+            const { mate, previousAssignment } = yield* validateHandoverPreconditions({
+              mate: mateOpt,
+              mateId,
               expectedGeneration: payload.expectedGeneration,
               existingAssignment,
               conflictingSessionOwner: conflictingOwner,
             })
-            const previousWakes = yield* ws.store.listWakesWithNotesByTrack(trackId)
-            const decisions = yield* ws.store.listDecisions(trackId)
-            const pendings = yield* ws.store.listPendings(trackId)
+            const activeTrackOpt = yield* ws.store.getActiveTrackByMate(mateId)
+            const activeTrack = Option.getOrUndefined(activeTrackOpt)
+            const previousWakes = yield* ws.store.listWakesWithNotesByMate(mateId)
+            const decisions = yield* ws.store.listDecisionsForContext(mateId, activeTrack?.trackId)
             const updatedAt = yield* ws.store.nowMillis
             const revision = yield* ws.store.appendAudit({
               verb: 'assignment.handover',
-              trackId,
+              mateId,
+              trackId: activeTrack?.trackId,
               caller,
               payload: {
                 previousGeneration: previousAssignment.generation,
@@ -314,7 +318,8 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
             })
             const built = yield* buildHandoverTransition({
               workspaceId,
-              track,
+              mate,
+              activeTrack,
               previousGeneration: previousAssignment.generation,
               previousWakes,
               auditSeq: revision,
@@ -322,11 +327,13 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
               instruction: payload.instruction,
               target: resolvedTarget,
               decisions,
-              pendings,
             })
-            yield* ws.store.deleteWakesByTrackAndGen(trackId, previousAssignment.generation)
+            yield* ws.store.deleteWakesByMateAndGen(mateId, previousAssignment.generation)
             yield* ws.store.upsertAssignment(built.assignment)
-            yield* ws.store.insertWake(built.wake, built.handoverNotes)
+            yield* ws.store.insertWake(built.wake, {
+              trackId: activeTrack?.trackId,
+              handoverNotes: built.handoverNotes,
+            })
             yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
             if (prepared !== undefined) {
               const owned = prepared

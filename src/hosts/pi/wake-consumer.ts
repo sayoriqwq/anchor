@@ -1,8 +1,8 @@
 import type {
   AnchorSseEvent,
   Generation,
+  MateId,
   Text,
-  TrackId,
   WakeId,
   WakeJob,
   WorkspaceId,
@@ -13,9 +13,9 @@ import {
   Fault,
   Generation as GenerationSchema,
   makeScopedAnchorUdsClient,
+  MateId as MateIdSchema,
   OpId,
   Text as TextSchema,
-  TrackId as TrackIdSchema,
   WakeId as WakeIdSchema,
   WorkspaceId as WorkspaceIdSchema,
 } from '@/wire'
@@ -45,7 +45,7 @@ const PersistedWakeEntrySchema = Schema.Struct({
   customType: Schema.Literal(ANCHOR_WAKE_CUSTOM_TYPE),
   data: Schema.Struct({
     workspaceId: WorkspaceIdSchema,
-    trackId: TrackIdSchema,
+    mateId: MateIdSchema,
     generation: GenerationSchema,
     wakeId: WakeIdSchema,
   }),
@@ -57,11 +57,11 @@ const decodeText = Schema.decodeEffect(TextSchema)
 
 function wakeDedupKey(
   workspaceId: WorkspaceId,
-  trackId: TrackId,
+  mateId: MateId,
   generation: Generation,
   wakeId: WakeId,
 ): string {
-  return `${workspaceId}:${trackId}:${generation}:${wakeId}`
+  return `${workspaceId}:${mateId}:${generation}:${wakeId}`
 }
 
 const STREAM_DISCONNECT_CODES = new Set([
@@ -135,8 +135,8 @@ export function hydrateSeenWakeKeys(entries: ReadonlyArray<unknown>): Set<string
   for (const entry of entries) {
     const parsed = decodePersistedWakeEntry(entry)
     if (Option.isSome(parsed)) {
-      const { workspaceId, trackId, generation, wakeId } = parsed.value.data
-      seen.add(wakeDedupKey(workspaceId, trackId, generation, wakeId))
+      const { workspaceId, mateId, generation, wakeId } = parsed.value.data
+      seen.add(wakeDedupKey(workspaceId, mateId, generation, wakeId))
     }
   }
   return seen
@@ -146,7 +146,7 @@ export interface PiWakeConsumerOptions {
   readonly socketPath: string
   readonly workspaceId: WorkspaceId
   readonly workspaceRoot?: string | undefined
-  readonly trackId: TrackId
+  readonly mateId: MateId
   readonly generation: Generation
   readonly sessionFile: Text
   readonly host: PiWakeHost
@@ -160,7 +160,7 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
   readonly host: PiWakeHost
   readonly seen: Set<string>
   readonly workspaceId: WorkspaceId
-  readonly trackId: TrackId
+  readonly mateId: MateId
   readonly generation: Generation
   readonly job: WakeJob
   readonly ackWakeDone: (wakeId: WakeId) => Effect.Effect<void, Fault>
@@ -169,16 +169,16 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
 }) {
   if (
     input.job.target._tag !== 'Mate'
-    || input.job.target.trackId !== input.trackId
+    || input.job.target.mateId !== input.mateId
     || input.job.target.generation !== input.generation
   ) {
     return yield* Fault.make({
       code: 'STALE_GENERATION',
-      message: `Wake ${input.job.wakeId} target does not match ${input.trackId} generation ${input.generation}.`,
+      message: `Wake ${input.job.wakeId} target does not match mate ${input.mateId} generation ${input.generation}.`,
     })
   }
 
-  const key = wakeDedupKey(input.workspaceId, input.trackId, input.generation, input.job.wakeId)
+  const key = wakeDedupKey(input.workspaceId, input.mateId, input.generation, input.job.wakeId)
   if (input.seen.has(key)) {
     if (input.beforeAck !== undefined)
       yield* input.beforeAck(input.job)
@@ -191,7 +191,7 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
       input.host.appendEntry(ANCHOR_WAKE_CUSTOM_TYPE, {
         workspaceId: input.workspaceId,
         wakeId: input.job.wakeId,
-        trackId: input.trackId,
+        mateId: input.mateId,
         generation: input.generation,
       }),
     catch: err => Fault.make({ code: 'INTERNAL', message: `pi.appendEntry failed: ${String(err)}` }),
@@ -208,7 +208,7 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
           details: {
             workspaceId: input.workspaceId,
             wakeId: input.job.wakeId,
-            trackId: input.trackId,
+            mateId: input.mateId,
             generation: input.generation,
             urgent: input.job.urgent,
           },
@@ -244,7 +244,7 @@ export const runPiWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiWake
         socketPath: options.socketPath,
         caller: {
           _tag: 'Mate',
-          trackId: options.trackId,
+          mateId: options.mateId,
           generation: options.generation,
         },
       })
@@ -293,7 +293,7 @@ export const runPiWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiWake
               host: options.host,
               seen,
               workspaceId: options.workspaceId,
-              trackId: options.trackId,
+              mateId: options.mateId,
               generation: options.generation,
               job: event.job,
               ackWakeDone,
@@ -308,7 +308,7 @@ export const runPiWakeSubscription = Effect.fn('hosts/pi/wake-consumer/runPiWake
           params: { workspaceId: options.workspaceId },
           query: {
             role: 'mate' as const,
-            trackId: options.trackId,
+            mateId: options.mateId,
             generation: options.generation,
             sessionFile: options.sessionFile,
           },

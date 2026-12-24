@@ -1,12 +1,14 @@
-import type { Caller, Generation, OpId, TrackId, WorkspaceId as WorkspaceIdType } from '@/wire'
+import type { Caller, Generation, MateId, OpId, WorkspaceId as WorkspaceIdType } from '@/wire'
 import { pid } from 'node:process'
 import { Clock, Console, Context, Effect, Option, Path, Random, Schema } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
 import {
+  ContinuitySummary,
   Fault,
   GenerationFromString,
   Id,
   makeScopedAnchorUdsClient,
+  MateId as MateIdSchema,
   OpId as OpIdSchema,
   resolveAnchorPaths,
   Text,
@@ -26,12 +28,17 @@ interface ResolveCliCallerInput {
   readonly verb: string
   readonly isTty: boolean
   readonly asBoard: boolean
-  readonly trackId?: TrackId | undefined
+  readonly mateId?: MateId | undefined
   readonly generation?: Generation | undefined
   readonly leaseGen?: Generation | undefined
 }
 
-const ANONYMOUS_ALLOWED_VERBS = new Set(['status', 'view', 'notice.emit'])
+const ANONYMOUS_ALLOWED_VERBS = new Set([
+  'status',
+  'view',
+  'mate.show',
+  'notice.emit',
+])
 
 const resolveCliCaller = Effect.fn('hosts/cli/commands/resolveCliCaller')(function* (
   input: ResolveCliCallerInput,
@@ -64,15 +71,15 @@ const resolveCliCaller = Effect.fn('hosts/cli/commands/resolveCliCaller')(functi
     return Option.some<Caller>({ _tag: 'Firstmate', leaseGen: input.leaseGen })
 
   if (input.generation !== undefined) {
-    if (input.trackId === undefined) {
+    if (input.mateId === undefined) {
       return yield* Fault.make({
         code: 'INVALID_STATE',
-        message: '--gen requires a trackId.',
+        message: '--gen requires a mateId (--mate <mateId>).',
       })
     }
     return Option.some<Caller>({
       _tag: 'Mate',
-      trackId: input.trackId,
+      mateId: input.mateId,
       generation: input.generation,
     })
   }
@@ -80,7 +87,7 @@ const resolveCliCaller = Effect.fn('hosts/cli/commands/resolveCliCaller')(functi
   if (!ANONYMOUS_ALLOWED_VERBS.has(input.verb)) {
     return yield* Fault.make({
       code: 'FORBIDDEN',
-      message: `Write verb "${input.verb}" requires explicit caller identity (--gen <N>, --lease-gen <N>, or interactive --board). CLI never auto-fills --gen.`,
+      message: `Write verb "${input.verb}" requires explicit caller identity (--mate <id> --gen <N>, --lease-gen <N>, or interactive --board). CLI never auto-fills --gen.`,
     })
   }
 
@@ -180,7 +187,7 @@ function runWriteCommand<A, E>(
     readonly workspaceId: WorkspaceIdType
     readonly workspaceRoot: Option.Option<string>
     readonly board: boolean
-    readonly trackId?: TrackId | undefined
+    readonly mateId?: MateId | undefined
     readonly gen?: Option.Option<Generation> | undefined
     readonly leaseGen: Option.Option<Generation>
     readonly opId: Option.Option<OpId>
@@ -193,7 +200,7 @@ function runWriteCommand<A, E>(
       verb: input.verb,
       isTty: tty.isTty,
       asBoard: input.board,
-      trackId: input.trackId,
+      mateId: input.mateId,
       generation: input.gen !== undefined
         ? Option.getOrUndefined(input.gen)
         : undefined,
@@ -245,10 +252,156 @@ const viewCmd = Command.make(
             params: { workspaceId: workspace },
           })
           yield* Console.log(
-            `workspace=${view.workspaceId} rev=${view.revision} tracks=${view.tracks.length} notices=${view.notices.length}`,
+            `workspace=${view.workspaceId} rev=${view.revision} mates=${view.mates.length} notices=${view.notices.length}`,
           )
         }),
     ),
+)
+
+const mateCreateCmd = Command.make(
+  'create',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateIdSchema)),
+    mandate: Flag.String('mandate').pipe(Flag.withSchema(Text)),
+    standing: Flag.Boolean('standing').pipe(Flag.withDefault(false)),
+    continuity: Flag.String('continuity').pipe(Flag.withSchema(ContinuitySummary), Flag.optional),
+    refs: Flag.String('ref').pipe(Flag.withSchema(Text), Flag.between(0, 32)),
+    board: boardFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, mateId, mandate, standing, continuity, refs, board, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'mate.create',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const contVal = Option.getOrUndefined(continuity)
+          const res = yield* client.rest.mateCreate({
+            params: { workspaceId: workspace },
+            payload: contVal !== undefined
+              ? {
+                  opId: resolvedOpId,
+                  mateId,
+                  mandate,
+                  standing,
+                  continuity: { summary: contVal, refs },
+                }
+              : {
+                  opId: resolvedOpId,
+                  mateId,
+                  mandate,
+                  standing,
+                },
+          })
+          yield* Console.log(
+            `created mate=${res.mate.mateId} standing=${res.mate.standing} rev=${res.revision} op=${resolvedOpId}`,
+          )
+        }),
+    ),
+)
+
+const mateShowCmd = Command.make(
+  'show',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateIdSchema)),
+  },
+  ({ workspace, workspaceRoot, mateId }) =>
+    withUdsClient(
+      {
+        caller: Option.none(),
+        workspaceId: workspace,
+        workspaceRoot: Option.getOrUndefined(workspaceRoot),
+      },
+      client =>
+        Effect.gen(function* () {
+          const res = yield* client.rest.mateShow({
+            params: { workspaceId: workspace, mateId },
+          })
+          const trackPart = res.activeTrack !== undefined
+            ? ` track=${res.activeTrack.trackId}`
+            : ''
+          const genPart = res.assignment !== undefined
+            ? ` gen=${res.assignment.generation}`
+            : ''
+          const contPart = res.mate.continuity !== undefined
+            ? ` continuity="${res.mate.continuity.summary}" refs=${res.mate.continuity.refs.length}`
+            : ''
+          yield* Console.log(
+            `mate=${res.mate.mateId} standing=${res.mate.standing} status=${res.mate.status}${trackPart}${genPart}${contPart} rev=${res.revision}`,
+          )
+        }),
+    ),
+)
+
+const mateUpdateCmd = Command.make(
+  'update',
+  {
+    workspace: workspaceFlag,
+    workspaceRoot: workspaceRootFlag,
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateIdSchema)),
+    mandate: Flag.String('mandate').pipe(Flag.withSchema(Text), Flag.optional),
+    standing: Flag.Boolean('standing').pipe(Flag.optional),
+    continuity: Flag.String('continuity').pipe(Flag.withSchema(ContinuitySummary), Flag.optional),
+    refs: Flag.String('ref').pipe(Flag.withSchema(Text), Flag.between(0, 32)),
+    board: boardFlag,
+    gen: genFlag,
+    leaseGen: leaseGenFlag,
+    opId: opIdFlag,
+  },
+  ({ workspace, workspaceRoot, mateId, mandate, standing, continuity, refs, board, gen, leaseGen, opId }) =>
+    runWriteCommand(
+      {
+        verb: 'mate.update',
+        workspaceId: workspace,
+        workspaceRoot,
+        board,
+        mateId,
+        gen,
+        leaseGen,
+        opId,
+      },
+      (client, resolvedOpId) =>
+        Effect.gen(function* () {
+          const mandateVal = Option.getOrUndefined(mandate)
+          const standingVal = Option.getOrUndefined(standing)
+          const contVal = Option.getOrUndefined(continuity)
+          const res = yield* client.rest.mateUpdate({
+            params: { workspaceId: workspace, mateId },
+            payload: {
+              opId: resolvedOpId,
+              ...(mandateVal !== undefined
+                ? { mandate: mandateVal }
+                : {}),
+              ...(standingVal !== undefined
+                ? { standing: standingVal }
+                : {}),
+              ...(contVal !== undefined
+                ? {
+                    continuity: { summary: contVal, refs },
+                  }
+                : {}),
+            },
+          })
+          yield* Console.log(
+            `updated mate=${res.mate.mateId} standing=${res.mate.standing} rev=${res.revision} op=${resolvedOpId}`,
+          )
+        }),
+    ),
+)
+
+const mateCmd = Command.make('mate').pipe(
+  Command.withSubcommands([mateCreateCmd, mateShowCmd, mateUpdateCmd]),
 )
 
 const trackOpenCmd = Command.make(
@@ -258,13 +411,13 @@ const trackOpenCmd = Command.make(
     workspaceRoot: workspaceRootFlag,
     trackId: Argument.String('track').pipe(Argument.withSchema(TrackIdSchema)),
     title: Flag.String('title').pipe(Flag.withSchema(Text)),
-    standing: Flag.Boolean('standing').pipe(Flag.withDefault(false)),
+    mate: Flag.String('mate').pipe(Flag.withSchema(MateIdSchema), Flag.optional),
     summary: Flag.String('summary').pipe(Flag.withSchema(Text), Flag.optional),
     board: boardFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, trackId, title, standing, summary, board, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, trackId, title, mate, summary, board, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'track.open',
@@ -276,25 +429,25 @@ const trackOpenCmd = Command.make(
       },
       (client, resolvedOpId) =>
         Effect.gen(function* () {
+          const mateVal = Option.getOrUndefined(mate)
           const summaryVal = Option.getOrUndefined(summary)
           const res = yield* client.rest.trackOpen({
             params: { workspaceId: workspace },
-            payload: summaryVal !== undefined
-              ? {
-                  opId: resolvedOpId,
-                  trackId,
-                  title,
-                  standing,
-                  summary: summaryVal,
-                }
-              : {
-                  opId: resolvedOpId,
-                  trackId,
-                  title,
-                  standing,
-                },
+            payload: {
+              opId: resolvedOpId,
+              trackId,
+              title,
+              ...(mateVal !== undefined
+                ? { mateId: mateVal }
+                : {}),
+              ...(summaryVal !== undefined
+                ? { summary: summaryVal }
+                : {}),
+            },
           })
-          yield* Console.log(`opened track=${res.track.trackId} rev=${res.revision} op=${resolvedOpId}`)
+          yield* Console.log(
+            `opened track=${res.track.trackId} mate=${res.mate.mateId} rev=${res.revision} op=${resolvedOpId}`,
+          )
         }),
     ),
 )
@@ -306,19 +459,20 @@ const trackSummaryCmd = Command.make(
     workspaceRoot: workspaceRootFlag,
     trackId: Argument.String('track').pipe(Argument.withSchema(TrackIdSchema)),
     summary: Argument.String('summary').pipe(Argument.withSchema(Text)),
+    mate: Flag.String('mate').pipe(Flag.withSchema(MateIdSchema), Flag.optional),
     board: boardFlag,
     gen: genFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, trackId, summary, board, gen, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, trackId, summary, mate, board, gen, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'track.summary',
         workspaceId: workspace,
         workspaceRoot,
         board,
-        trackId,
+        mateId: Option.getOrUndefined(mate),
         gen,
         leaseGen,
         opId,
@@ -341,14 +495,14 @@ const assignmentDispatchCmd = Command.make(
   {
     workspace: workspaceFlag,
     workspaceRoot: workspaceRootFlag,
-    trackId: Argument.String('track').pipe(Argument.withSchema(TrackIdSchema)),
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateIdSchema)),
     instruction: Flag.String('instruction').pipe(Flag.withSchema(Text)),
     preset: Flag.String('preset').pipe(Flag.withSchema(Id), Flag.optional),
     board: boardFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, trackId, instruction, preset, board, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, mateId, instruction, preset, board, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'assignment.dispatch',
@@ -362,13 +516,13 @@ const assignmentDispatchCmd = Command.make(
         Effect.gen(function* () {
           const presetVal = Option.getOrUndefined(preset)
           const res = yield* client.rest.assignmentDispatch({
-            params: { workspaceId: workspace, trackId },
+            params: { workspaceId: workspace, mateId },
             payload: presetVal !== undefined
               ? { opId: resolvedOpId, instruction, preset: presetVal }
               : { opId: resolvedOpId, instruction },
           })
           yield* Console.log(
-            `dispatched track=${res.assignment.trackId} gen=${res.assignment.generation} wake=${res.wake.wakeId} op=${resolvedOpId}`,
+            `dispatched mate=${res.assignment.mateId} gen=${res.assignment.generation} wake=${res.wake.wakeId} op=${resolvedOpId}`,
           )
         }),
     ),
@@ -379,7 +533,7 @@ const assignmentHandoverCmd = Command.make(
   {
     workspace: workspaceFlag,
     workspaceRoot: workspaceRootFlag,
-    trackId: Argument.String('track').pipe(Argument.withSchema(TrackIdSchema)),
+    mateId: Argument.String('mate').pipe(Argument.withSchema(MateIdSchema)),
     expectedGen: Flag.String('expected-gen').pipe(Flag.withSchema(GenerationFromString)),
     instruction: Flag.String('instruction').pipe(Flag.withSchema(Text)),
     companionPi: Flag.String('companion-pi').pipe(Flag.withSchema(Text), Flag.optional),
@@ -388,7 +542,7 @@ const assignmentHandoverCmd = Command.make(
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, trackId, expectedGen, instruction, companionPi, preset, board, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, mateId, expectedGen, instruction, companionPi, preset, board, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'assignment.handover',
@@ -411,7 +565,7 @@ const assignmentHandoverCmd = Command.make(
               ? { _tag: 'Managed' as const, preset: presetVal }
               : { _tag: 'Managed' as const }
           const res = yield* client.rest.assignmentHandover({
-            params: { workspaceId: workspace, trackId },
+            params: { workspaceId: workspace, mateId },
             payload: {
               opId: resolvedOpId,
               expectedGeneration: expectedGen,
@@ -420,7 +574,7 @@ const assignmentHandoverCmd = Command.make(
             },
           })
           yield* Console.log(
-            `handover track=${res.assignment.trackId} gen=${res.assignment.generation} wake=${res.wake.wakeId} op=${resolvedOpId}`,
+            `handover mate=${res.assignment.mateId} gen=${res.assignment.generation} wake=${res.wake.wakeId} op=${resolvedOpId}`,
           )
         }),
     ),
@@ -436,20 +590,20 @@ const wakeDoneCmd = Command.make(
     workspace: workspaceFlag,
     workspaceRoot: workspaceRootFlag,
     wakeId: Argument.String('wakeId').pipe(Argument.withSchema(WakeId)),
-    track: Flag.String('track').pipe(Flag.withSchema(TrackIdSchema), Flag.optional),
+    mate: Flag.String('mate').pipe(Flag.withSchema(MateIdSchema), Flag.optional),
     board: boardFlag,
     gen: genFlag,
     leaseGen: leaseGenFlag,
     opId: opIdFlag,
   },
-  ({ workspace, workspaceRoot, wakeId, track, board, gen, leaseGen, opId }) =>
+  ({ workspace, workspaceRoot, wakeId, mate, board, gen, leaseGen, opId }) =>
     runWriteCommand(
       {
         verb: 'wake.done',
         workspaceId: workspace,
         workspaceRoot,
         board,
-        trackId: Option.getOrUndefined(track),
+        mateId: Option.getOrUndefined(mate),
         gen,
         leaseGen,
         opId,
@@ -513,6 +667,7 @@ export const anchorCliCommand = Command.make('anchor').pipe(
     statusCmd,
     daemonCmd,
     viewCmd,
+    mateCmd,
     trackCmd,
     assignmentCmd,
     wakeCmd,

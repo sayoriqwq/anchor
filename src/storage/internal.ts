@@ -8,19 +8,19 @@ import { SqlError } from 'effect/sql'
 import { Fault, Nat as NatSchema, STRICT_PARSE_OPTIONS } from '@/wire'
 
 export type ReactivityTopic
-  = | 'tracks'
+  = | 'mates'
+    | 'tracks'
     | 'assignments'
     | 'decisions'
-    | 'pendings'
     | 'wakes'
     | 'notices'
     | 'audit'
 
 export const ALL_REACTIVITY_TOPICS: ReadonlyArray<ReactivityTopic> = [
+  'mates',
   'tracks',
   'assignments',
   'decisions',
-  'pendings',
   'wakes',
   'notices',
   'audit',
@@ -167,12 +167,11 @@ export function makeStorageBase(
 
 export const acquireExclusiveSqliteLock = Effect.fn('storage/internal/acquireExclusiveSqliteLock')(function* (
   lockPath: string,
-  ownerPid: Nat,
 ) {
   const lockSql = yield* SqliteClient.make({
     filename: lockPath,
     disableWAL: true,
-    busyTimeout: 0,
+    busyTimeout: '250 millis',
   }).pipe(
     Effect.mapError(err =>
       err.reason._tag === 'LockTimeoutError'
@@ -181,33 +180,15 @@ export const acquireExclusiveSqliteLock = Effect.fn('storage/internal/acquireExc
     ),
   )
 
-  yield* lockSql`PRAGMA locking_mode = EXCLUSIVE`.pipe(
+  yield* lockSql`BEGIN EXCLUSIVE`.pipe(
     Effect.mapError(err =>
       err.reason._tag === 'LockTimeoutError'
-        ? Fault.make({ code: 'CONFLICT', message: `Daemon lock ${lockPath} is held by another process.` })
-        : mapStorageError('Failed to set exclusive locking mode on daemon lock')(err),
+        ? Fault.make({ code: 'CONFLICT', message: `Anchor daemon is already running (lock ${lockPath} busy).` })
+        : mapStorageError('Failed to acquire exclusive daemon lock')(err),
     ),
   )
 
-  yield* lockSql
-    .withTransaction(
-      Effect.gen(function* () {
-        yield* lockSql`
-          CREATE TABLE IF NOT EXISTS daemon_lock (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            pid INTEGER NOT NULL
-          )
-        `
-        yield* lockSql`
-          INSERT OR REPLACE INTO daemon_lock (id, pid) VALUES (1, ${ownerPid})
-        `
-      }),
-    )
-    .pipe(
-      Effect.mapError(err =>
-        err.reason._tag === 'LockTimeoutError'
-          ? Fault.make({ code: 'CONFLICT', message: `Anchor daemon is already running (lock ${lockPath} busy).` })
-          : mapStorageError('Failed to acquire exclusive daemon lock')(err),
-      ),
-    )
+  yield* Effect.addFinalizer(() =>
+    lockSql`ROLLBACK`.pipe(Effect.orElseSucceed(() => undefined)),
+  )
 })

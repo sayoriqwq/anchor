@@ -2,8 +2,8 @@ import type { WorkspaceRuntime } from './workspaces'
 import type {
   AnchorSseEvent,
   Generation,
+  MateId,
   Text,
-  TrackId,
   WakeId,
   WakeJob,
   WorkspaceId,
@@ -23,13 +23,13 @@ const decodeText = Schema.decodeEffect(TextSchema)
 const drainStationWakes = Effect.fn('daemon/events/drainStationWakes')(function* (
   ws: WorkspaceRuntime,
   sub: {
-    readonly trackId: TrackId
+    readonly mateId: MateId
     readonly generation: Generation
     readonly sessionFile: Text
   },
   claimedIds: Set<WakeId>,
 ) {
-  const key = mateStationKey(sub.trackId)
+  const key = mateStationKey(sub.mateId)
   const claimed: Array<WakeJob> = []
   while (true) {
     const next = yield* claimNextWakeSerialized(ws.stationLocks, ws.store, key, {
@@ -64,8 +64,8 @@ export const EventsHandlersLive = HttpApiBuilder.group(
           const stream = Stream.unwrap(
             Effect.gen(function* () {
               const ws = yield* registry.borrowWorkspace(workspaceId)
-              const currentAssignment = query.trackId !== undefined
-                ? yield* ws.store.getAssignment(query.trackId)
+              const currentAssignment = query.mateId !== undefined
+                ? yield* ws.store.getAssignment(query.mateId)
                 : Option.none()
               const activeLease = yield* ws.store.getActiveLease()
               const mateSubscription = yield* authorizeEventSubscription(
@@ -85,7 +85,7 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                 yield* Effect.addFinalizer(() =>
                   withStationLock(
                     ws.stationLocks,
-                    mateStationKey(sub.trackId),
+                    mateStationKey(sub.mateId),
                     ws.store.markSendingWakeIdsUnknown(
                       [...claimedByThisStream],
                       disconnectReason,
@@ -107,7 +107,7 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                 Effect.gen(function* () {
                   if (Option.isSome(mateSubscription)) {
                     const sub = mateSubscription.value
-                    const preAssignment = yield* ws.store.getAssignment(sub.trackId)
+                    const preAssignment = yield* ws.store.getAssignment(sub.mateId)
                     const preLease = yield* ws.store.getActiveLease()
                     yield* authorizeEventSubscription(caller, query, preAssignment, preLease)
                   }
@@ -130,7 +130,7 @@ export const EventsHandlersLive = HttpApiBuilder.group(
                     const sub = mateSubscription.value
                     const claimed = yield* drainStationWakes(ws, sub, claimedByThisStream)
                     if (claimed.length > 0) {
-                      const postAssignment = yield* ws.store.getAssignment(sub.trackId)
+                      const postAssignment = yield* ws.store.getAssignment(sub.mateId)
                       const postLease = yield* ws.store.getActiveLease()
                       yield* authorizeEventSubscription(caller, query, postAssignment, postLease)
                     }
