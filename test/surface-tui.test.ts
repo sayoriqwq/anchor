@@ -79,6 +79,7 @@ interface RecordedSurfaceSpy {
   readonly opened: Array<OpenFirstmateSpec>
   readonly focused: Array<FocusStationTarget>
   readonly reportedLabels: Array<{ readonly paneId: string, readonly displayAgent: string }>
+  readonly clearedLabels: Array<string>
   readonly notifications: Array<{ readonly title: string, readonly body: string, readonly urgent: boolean }>
 }
 
@@ -90,6 +91,7 @@ function makeMemoryTerminalSurface(options?: {
   const opened: Array<OpenFirstmateSpec> = []
   const focused: Array<FocusStationTarget> = []
   const reportedLabels: Array<{ readonly paneId: string, readonly displayAgent: string }> = []
+  const clearedLabels: Array<string> = []
   const notifications: Array<{ readonly title: string, readonly body: string, readonly urgent: boolean }> = []
   const focusSucceeds = options?.focusSucceeds ?? true
 
@@ -120,6 +122,11 @@ function makeMemoryTerminalSurface(options?: {
         reportedLabels.push({ paneId, displayAgent })
         return true
       }),
+    clearAgentLabel: paneId =>
+      Effect.sync(() => {
+        clearedLabels.push(paneId)
+        return true
+      }),
     notify: (title, body, urgent) =>
       Effect.sync(() => {
         notifications.push({ title, body, urgent })
@@ -132,8 +139,14 @@ function makeMemoryTerminalSurface(options?: {
     opened,
     focused,
     reportedLabels,
+    clearedLabels,
     notifications,
   }
+}
+
+interface FakePiModel {
+  readonly provider: string
+  readonly id: string
 }
 
 function makeFakePiHost(options: {
@@ -142,6 +155,7 @@ function makeFakePiHost(options: {
   readonly initialActiveTools?: ReadonlyArray<string>
   readonly customAction?: CrewBoardAction
   readonly deferCustomClose?: boolean
+  readonly models?: ReadonlyArray<FakePiModel>
   readonly onSelect?: ((title: string, choices: ReadonlyArray<string>) => string | undefined) | undefined
   readonly onInput?: ((title: string) => string | undefined) | undefined
 }) {
@@ -153,6 +167,10 @@ function makeFakePiHost(options: {
   ]
   const notifications: Array<{ readonly message: string, readonly level: string }> = []
   const entries: Array<unknown> = []
+  const appliedModelEvents: Array<string> = []
+  const availableModels: ReadonlyArray<FakePiModel> = options.models ?? []
+  let currentModel: FakePiModel | undefined
+  let currentThinkingLevel: string | undefined
   let renderRequests = 0
   let overlayOpenCount = 0
   let currentComponent: { readonly render: (w: number) => ReadonlyArray<string>, readonly handleInput?: (d: string) => void } | undefined
@@ -174,6 +192,16 @@ function makeFakePiHost(options: {
     setActiveTools: (names: Array<string>) => {
       activeTools = [...names]
     },
+    setModel: (model: FakePiModel) => {
+      currentModel = model
+      appliedModelEvents.push(`model:${model.provider}/${model.id}`)
+      return Promise.resolve(true)
+    },
+    getThinkingLevel: () => currentThinkingLevel ?? 'off',
+    setThinkingLevel: (level: string) => {
+      currentThinkingLevel = level
+      appliedModelEvents.push(`thinking:${level}`)
+    },
     appendEntry: (customType: string, data: unknown) => {
       entries.push({ type: 'custom', customType, data })
     },
@@ -183,6 +211,11 @@ function makeFakePiHost(options: {
   const ctx = {
     cwd: options.cwd,
     hasUI: true,
+    modelRegistry: {
+      find: (provider: string, id: string) =>
+        Option.getOrUndefined(Array.findFirst(availableModels, m => m.provider === provider && m.id === id)),
+      getAll: () => [...availableModels],
+    },
     sessionManager: {
       getSessionFile: () => options.sessionFile,
       getEntries: () => [...entries],
@@ -237,6 +270,9 @@ function makeFakePiHost(options: {
     commands,
     registeredToolNames,
     getActiveTools: () => [...activeTools],
+    getCurrentModel: () => currentModel,
+    getCurrentThinkingLevel: () => currentThinkingLevel,
+    getAppliedModelEvents: () => [...appliedModelEvents],
     getRenderRequests: () => renderRequests,
     getOverlayOpenCount: () => overlayOpenCount,
     renderCurrentOverlay: (width: number) => currentComponent?.render(width) ?? [],
@@ -1042,6 +1078,16 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           yield* fs.makeDirectory(outsideDir, { recursive: true })
           const wsId = yield* decodeWs('ws-pi')
           yield* fs.writeFileString(path.join(wsRoot, '.anchor', 'config.json'), `{"workspaceId":"${wsId}"}`)
+          const anchorCfgDir = path.join(configHome, 'anchor')
+          yield* fs.makeDirectory(anchorCfgDir, { recursive: true })
+          yield* fs.writeFileString(
+            path.join(anchorCfgDir, 'presets.json'),
+            `{"presets":{"ds-opencode":{"host":"Pi","provider":"opencode-go","model":"deepseek-v4.1-flash","thinkingLevel":"max"},"gpt-astra":{"host":"Pi","provider":"openai","model":"gpt-6.3-astra","thinkingLevel":"high"}}}`,
+          )
+          yield* fs.writeFileString(
+            path.join(anchorCfgDir, SURFACE_CONFIG_FILENAME),
+            `{"roles":{"firstmate":"ds-opencode"},"workspaces":{}}`,
+          )
 
           const paths: AnchorRuntimePaths = {
             runtimeDir,
@@ -1101,16 +1147,34 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             { paneId: 'pane-fm-1', displayAgent: 'firstmate' },
           ])
 
+          const envLayerWithPane2 = Layer.succeed(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromEnv({
+              env: {
+                ANCHOR_RUNTIME: runtimeDir,
+                XDG_CONFIG_HOME: configHome,
+                HERDR_PANE_ID: 'pane-fm-2',
+              },
+            }),
+          )
+
           let overlayCycles = 0
           const spy2 = makeMemoryTerminalSurface({ enabled: true })
           const host2 = makeFakePiHost({
             cwd: wsRoot,
             sessionFile: path.join(sandbox, 's2.jsonl'),
             deferCustomClose: true,
-            onSelect: (_title, choices) => choices[0],
+            models: [
+              { provider: 'opencode-go', id: 'deepseek-v4.1-flash' },
+              { provider: 'openai', id: 'gpt-6.3-astra' },
+            ],
+            onSelect: (title, choices) =>
+              Str.includes('接管')(title)
+                ? Option.getOrUndefined(Array.findFirst(choices, c => Str.includes('gpt-astra')(c)))
+                : choices[0],
             onInput: () => '通过 SSE 刷新后直接选选项',
           })
-          anchorPiExtension(host2.pi, { surface: spy2.surface, extraLayer: envLayerWithPane })
+          anchorPiExtension(host2.pi, { surface: spy2.surface, extraLayer: envLayerWithPane2 })
           yield* Effect.addFinalizer(() =>
             host2.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
           )
@@ -1223,6 +1287,55 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             yield* Effect.promise(() => crewCmd.handler('', host1.ctx))
           expect(spy1.focused.length).toBe(1)
           expect(spy1.focused[0]?.displayAgent).toBe('firstmate')
+
+          const takeoverCmd2 = host2.commands.takeover
+          const releaseCmd2 = host2.commands.release
+          expect(takeoverCmd2).toBeDefined()
+          expect(releaseCmd2).toBeDefined()
+
+          yield* Effect.promise(() => takeoverCmd2!.handler('', host2.ctx))
+          expect(host2.getActiveTools()).toContain('anchor_wake')
+          expect(host2.getAppliedModelEvents()).toEqual([
+            'model:openai/gpt-6.3-astra',
+            'thinking:high',
+          ])
+
+          for (let i = 0; i < 40; i++) {
+            if (spy1.clearedLabels.length > 0 && spy2.reportedLabels.length > 0)
+              break
+            yield* Effect.sleep('25 millis')
+          }
+          expect(spy1.clearedLabels).toEqual(['pane-fm-1'])
+          expect(host1.getActiveTools()).toEqual(['read', 'bash', 'anchor_view'])
+          expect(spy2.reportedLabels).toEqual([
+            { paneId: 'pane-fm-2', displayAgent: 'firstmate' },
+          ])
+
+          const viewAfterTakeover = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          const genAfterTakeover = viewAfterTakeover.firstmateLease?.leaseGen
+          expect(genAfterTakeover).toBeDefined()
+
+          yield* Effect.promise(() => takeoverCmd2!.handler('ds-opencode medium', host2.ctx))
+          const viewAfterInPlaceSwitch = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          expect(viewAfterInPlaceSwitch.firstmateLease?.leaseGen).toBe(genAfterTakeover)
+          expect(host2.getAppliedModelEvents()).toEqual([
+            'model:openai/gpt-6.3-astra',
+            'thinking:high',
+            'model:opencode-go/deepseek-v4.1-flash',
+            'thinking:medium',
+          ])
+
+          yield* Effect.promise(() => releaseCmd2!.handler('', host2.ctx))
+          expect(host2.getActiveTools()).toEqual(['read', 'bash', 'anchor_view'])
+          expect(spy2.clearedLabels).toEqual(['pane-fm-2'])
+          const viewAfterRelease = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          expect(viewAfterRelease.firstmateLease).toBeUndefined()
         }),
       ))
 
@@ -1230,7 +1343,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
-        const sampleSnapshot = `{"result":{"snapshot":{"focused_pane_id":"p1","workspaces":[{"workspace_id":"w1","label":"firstmate"}],"panes":[{"workspace_id":"w1","tab_id":"tab-fm","pane_id":"p1","cwd":"/ws/alpha","foreground_cwd":"/ws/alpha/src","display_agent":"firstmate"},{"workspace_id":"w1","tab_id":"tab-m1","pane_id":"p2","cwd":"/ws/alpha","display_agent":"m-data"},{"workspace_id":"w1","tab_id":"tab-other","pane_id":"p3","cwd":"/ws/beta","display_agent":"firstmate"}],"agents":[{"workspace_id":"w1","tab_id":"tab-m2","pane_id":"p4","display_agent":"m-pending","launch_pending":true}]}}}`
+        const sampleSnapshot = `{"result":{"snapshot":{"focused_pane_id":"p1","workspaces":[{"workspace_id":"w1","label":"firstmate"}],"panes":[{"workspace_id":"w1","tab_id":"tab-fm","pane_id":"p1","cwd":"/ws/alpha","foreground_cwd":"/ws/alpha/src","agent":"pi","display_agent":"firstmate"},{"workspace_id":"w1","tab_id":"tab-m1","pane_id":"p2","cwd":"/ws/alpha","agent":"pi","display_agent":"m-data"},{"workspace_id":"w1","tab_id":"tab-other","pane_id":"p3","cwd":"/ws/beta","agent":"pi","display_agent":"firstmate"}],"agents":[{"workspace_id":"w1","tab_id":"tab-m2","pane_id":"p4","display_agent":"m-pending","launch_pending":true}]}}}`
         const parsed = parseHerdrSnapshotJson(sampleSnapshot)
         expect(Option.isSome(parsed)).toBe(true)
         if (Option.isSome(parsed)) {
@@ -1256,6 +1369,28 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           ).toEqual(Option.none())
         }
         expect(parseHerdrSnapshotJson('not-json')).toEqual(Option.none())
+
+        const exitedShellWithStaleLabelSnap = parseHerdrSnapshotJson(`{"result":{"snapshot":{"workspaces":[{"workspace_id":"wK","label":"firstmate"}],"panes":[{"workspace_id":"wK","tab_id":"wK:t4","pane_id":"wK:p4","cwd":"/ws/alpha","display_agent":"firstmate"}],"agents":[]}}}`)
+        expect(Option.isSome(exitedShellWithStaleLabelSnap)).toBe(true)
+        if (Option.isSome(exitedShellWithStaleLabelSnap)) {
+          expect(
+            matchStationTabInSnapshot(exitedShellWithStaleLabelSnap.value, {
+              workspaceRoot: '/ws/alpha',
+              displayAgent: 'firstmate',
+            }),
+          ).toEqual(Option.none())
+          expect(
+            findClaimableIdlePaneInSnapshot(exitedShellWithStaleLabelSnap.value, {
+              workspaceRoot: '/ws/alpha',
+              workspaceLabel: 'firstmate',
+            }),
+          ).toEqual(Option.some({
+            kind: 'existing_ws',
+            workspaceId: 'wK',
+            tabId: 'wK:t4',
+            paneId: 'wK:p4',
+          }))
+        }
 
         const parsedCtx = parseHerdrPluginContextJson(`{"focused_pane_id":"p1","focused_pane_cwd":"/ws/alpha/sub","workspace_cwd":"/ws/alpha"}`)
         expect(Option.isSome(parsedCtx)).toBe(true)

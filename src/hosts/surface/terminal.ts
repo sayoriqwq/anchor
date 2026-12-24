@@ -37,6 +37,7 @@ export interface TerminalSurfaceShape {
   readonly openOrFocusFirstmate: (spec: OpenFirstmateSpec) => Effect.Effect<OpenFirstmateOutcome, Fault>
   readonly focusStation: (target: FocusStationTarget) => Effect.Effect<boolean>
   readonly reportAgentLabel: (paneId: string, displayAgent: string) => Effect.Effect<boolean>
+  readonly clearAgentLabel: (paneId: string) => Effect.Effect<boolean>
   readonly notify: (title: string, body: string, urgent: boolean) => Effect.Effect<boolean>
 }
 
@@ -212,18 +213,14 @@ export function findClaimableIdlePaneInSnapshot(
   },
 ): Option.Option<ClaimableIdlePane> {
   const isEmptyUnassignedSinglePane = (pane: typeof HerdrPaneRow.Type) => {
-    if (
-      (pane.agent !== undefined && pane.agent !== null)
-      || (pane.display_agent !== undefined && pane.display_agent !== null)
-    ) {
+    if (pane.agent !== undefined && pane.agent !== null)
       return false
-    }
     if (!paneMatchesRoot(pane, options.workspaceRoot))
       return false
     const tabPanes = Array.filter(snap.panes, p => p.tab_id === pane.tab_id)
     if (tabPanes.length !== 1)
       return false
-    if (Array.some(snap.agents, a => a.pane_id === pane.pane_id))
+    if (Array.some(snap.agents, a => a.pane_id === pane.pane_id && a.agent_status !== 'exited'))
       return false
     return true
   }
@@ -327,8 +324,16 @@ export function matchStationTabInSnapshot(
     if (Option.isSome(byTab))
       return Option.some(byTab.value.tab_id)
   }
+  const hasLiveAgentOnPane = (pane: typeof HerdrPaneRow.Type) =>
+    (Predicate.isString(pane.agent) && pane.agent.length > 0)
+    || Array.some(
+      snap.agents,
+      a => a.pane_id === pane.pane_id && a.launch_pending !== true && a.agent_status !== 'exited',
+    )
   const byDisplay = Array.filter(snap.panes, (p) => {
     if (p.display_agent !== target.displayAgent)
+      return false
+    if (!hasLiveAgentOnPane(p))
       return false
     return paneMatchesRoot(p, target.workspaceRoot)
   })
@@ -336,7 +341,7 @@ export function matchStationTabInSnapshot(
     return Option.some(byDisplay[0].tab_id)
 
   const byAgent = Array.filter(snap.agents, (a) => {
-    if (a.display_agent !== target.displayAgent || a.launch_pending === true)
+    if (a.display_agent !== target.displayAgent || a.launch_pending === true || a.agent_status === 'exited')
       return false
     const pane = Array.findFirst(snap.panes, p => p.pane_id === a.pane_id)
     return Option.isSome(pane) && paneMatchesRoot(pane.value, target.workspaceRoot)
@@ -393,6 +398,7 @@ export function makeNullTerminalSurface(
           ),
     focusStation: () => Effect.succeed(false),
     reportAgentLabel: () => Effect.succeed(false),
+    clearAgentLabel: () => Effect.succeed(false),
     notify: () => Effect.succeed(false),
   })
 }
@@ -608,6 +614,19 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
       'anchor',
       '--display-agent',
       displayAgent,
+    ]).pipe(
+      Effect.map(res => res.exitCode === 0),
+      Effect.orElseSucceed(() => false),
+    )
+
+  const clearAgentLabel = (paneId: string): Effect.Effect<boolean> =>
+    runHerdr([
+      'pane',
+      'report-metadata',
+      paneId,
+      '--source',
+      'anchor',
+      '--clear-display-agent',
     ]).pipe(
       Effect.map(res => res.exitCode === 0),
       Effect.orElseSucceed(() => false),
@@ -957,6 +976,7 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
     openOrFocusFirstmate,
     focusStation,
     reportAgentLabel,
+    clearAgentLabel,
     notify,
   })
 })
