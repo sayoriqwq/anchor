@@ -28,7 +28,7 @@ import { makeAnchorDaemonLayer } from '@/daemon/server'
 import { CliSurfacePrompt, CliTty, runAnchorCliWith } from '@/hosts/cli/commands'
 import { formatPlainCrewText, runOpenWorkspace } from '@/hosts/cli/surface-commands'
 import anchorPiExtension from '@/hosts/pi/index'
-import { loadSurfaceConfig, SURFACE_CONFIG_FILENAME } from '@/hosts/surface/config'
+import { loadSurfaceConfig, suggestWorkspaceIdFromDir, SURFACE_CONFIG_FILENAME } from '@/hosts/surface/config'
 import {
   findClaimableIdlePaneInSnapshot,
   isIdleShellProcessInfo,
@@ -466,6 +466,46 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           expect(promptSeen.length).toBe(1)
           expect(spy.opened.length).toBe(4)
           expect(spy.opened[3]?.workspaceId).toBe('beta')
+
+          expect(suggestWorkspaceIdFromDir('/Users/example/sais-workspace')).toBe('sais')
+          expect(suggestWorkspaceIdFromDir('/Users/example/my-app/')).toBe('my-app')
+
+          const newProjectDir = path.join(sandbox, 'gamma-workspace')
+          yield* fs.makeDirectory(newProjectDir, { recursive: true })
+          yield* runOpenWorkspace({
+            workspaceArg: Option.none(),
+            presetArg: Option.none(),
+            dryRun: false,
+            noAttach: true,
+            cwd: newProjectDir,
+          }).pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, envProvider),
+            Effect.provideService(CliTty, { isTty: true }),
+            Effect.provideService(TerminalSurface, spy.surface),
+            Effect.provideService(CliSurfacePrompt, {
+              select: (_message, choices) => {
+                const initChoice = Array.findFirst(choices, c => Str.startsWith('+ 初始化')(c.title))
+                return Effect.succeed(Option.map(initChoice, c => c.value))
+              },
+              text: (_message, defVal) => Effect.succeedSome(defVal ?? ''),
+            }),
+          )
+          expect(spy.opened.length).toBe(5)
+          expect(spy.opened[4]?.workspaceId).toBe('gamma')
+          expect(spy.opened[4]?.herdrSession).toBe('gamma')
+          const surfaceAfterOnboard = yield* loadSurfaceConfig(anchorConfigDir)
+          const gammaWsId = yield* decodeWs('gamma')
+          expect(Record.get(surfaceAfterOnboard.workspaces, gammaWsId).pipe(Option.map(w => w.herdrSession))).toEqual(Option.some('gamma'))
+
+          const autoInitDir = path.join(sandbox, 'delta-workspace')
+          yield* fs.makeDirectory(autoInitDir, { recursive: true })
+          yield* runAnchorCliWith(
+            ['init', '--dir', autoInitDir],
+            { isTty: false, surface: spy.surface },
+          ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envProvider))
+          const surfaceAfterAutoInit = yield* loadSurfaceConfig(anchorConfigDir)
+          const deltaWsId = yield* decodeWs('delta')
+          expect(Record.get(surfaceAfterAutoInit.workspaces, deltaWsId).pipe(Option.map(w => w.herdrSession))).toEqual(Option.some('delta'))
 
           yield* runAnchorCliWith(
             ['home', '--from-herdr-active'],

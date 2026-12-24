@@ -1,6 +1,6 @@
-import type { Id, PresetModelSnapshot, WorkspaceId } from '@/wire'
+import type { Id, NudgePreference, PresetModelSnapshot, WorkspaceId } from '@/wire'
 import { pid } from 'node:process'
-import { Clock, Effect, FileSystem, Option, Path, Random, Record, Schema } from 'effect'
+import { Clock, Effect, FileSystem, Option, Path, Random, Record, Schema, String as Str } from 'effect'
 import {
   Fault,
   Id as IdSchema,
@@ -43,6 +43,8 @@ const encodePrettySurfaceConfig = Schema.encodeEffect(PrettySurfaceConfigJson)
 
 const WorkspaceConfigJson = Schema.fromJsonString(WorkspaceConfig)
 const decodeWorkspaceConfig = Schema.decodeUnknownEffect(WorkspaceConfigJson, STRICT_PARSE_OPTIONS)
+const encodeWorkspaceConfig = Schema.encodeEffect(WorkspaceConfigJson)
+const decodeText = Schema.decodeEffect(Text)
 
 const PresetConfigFileJson = Schema.fromJsonString(
   Schema.Struct({
@@ -209,3 +211,113 @@ export function resolvePresetOption(
     ? Record.get(presets, presetId)
     : Option.none()
 }
+
+export function suggestWorkspaceIdFromDir(dirPath: string): string {
+  const normalized = Str.replace(/\/+$/gu, '')(dirPath)
+  const parts = Str.split('/')(normalized)
+  const base = parts[parts.length - 1] ?? ''
+  const stripped = Str.replace(/[-_]?workspace$/iu, '')(base)
+  const raw = stripped.length > 0
+    ? stripped
+    : base
+  const cleaned = Str.replace(/[^\w.:-]+/gu, '-')(raw)
+  const trimmed = Str.replace(/^-+|-+$/gu, '')(cleaned)
+  return trimmed.length > 0
+    ? Str.slice(0, 64)(trimmed)
+    : 'workspace'
+}
+
+export interface InitializeWorkspaceOptions {
+  readonly workspaceId: WorkspaceId
+  readonly targetDir: string
+  readonly configDir: string
+  readonly nudgePreference: NudgePreference
+  readonly herdrSession?: string | undefined
+  readonly noHerdr?: boolean | undefined
+  readonly force?: boolean | undefined
+}
+
+export const initializeWorkspace = Effect.fn('hosts/surface/config/initializeWorkspace')(function* (
+  options: InitializeWorkspaceOptions,
+) {
+  if (options.noHerdr === true && options.herdrSession !== undefined) {
+    return yield* Fault.make({
+      code: 'INVALID_STATE',
+      message: 'Cannot pass both --no-herdr and --herdr-session.',
+    })
+  }
+
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const targetRoot = path.resolve(options.targetDir)
+  const anchorDir = path.join(targetRoot, '.anchor')
+  const configPath = path.join(anchorDir, 'config.json')
+  const exists = yield* fs.exists(configPath).pipe(Effect.orElseSucceed(() => false))
+  if (exists && options.force !== true) {
+    return yield* Fault.make({
+      code: 'CONFLICT',
+      message: `${configPath} already exists (pass --force to overwrite).`,
+    })
+  }
+
+  const currentSurface = yield* loadSurfaceConfig(options.configDir)
+  const encoded = yield* encodeWorkspaceConfig({
+    workspaceId: options.workspaceId,
+    nudgePreference: options.nudgePreference,
+  }).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+  )
+
+  yield* fs.makeDirectory(anchorDir, { recursive: true, mode: 0o700 }).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+  )
+  yield* fs.writeFileString(configPath, `${encoded}\n`).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+  )
+  yield* fs.chmod(configPath, 0o600).pipe(Effect.orElseSucceed(() => undefined))
+
+  const realRoot = yield* fs.realPath(targetRoot).pipe(Effect.orElseSucceed(() => targetRoot))
+  const rootText = yield* decodeText(realRoot).pipe(
+    Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+  )
+  const effectiveSessionRaw = options.noHerdr === true
+    ? undefined
+    : (options.herdrSession ?? (currentSurface.herdr?.enabled === true
+        ? options.workspaceId
+        : undefined))
+  const effectiveSession = effectiveSessionRaw !== undefined
+    ? yield* decodeText(effectiveSessionRaw).pipe(
+      Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+    )
+    : undefined
+
+  const nextWorkspaces = Record.set(currentSurface.workspaces, options.workspaceId, {
+    rootPath: rootText,
+    ...(effectiveSession !== undefined
+      ? { herdrSession: effectiveSession }
+      : {}),
+  })
+  const nextHerdr = options.noHerdr === true
+    ? {
+        enabled: false,
+        ...(currentSurface.herdr?.session !== undefined
+          ? { session: currentSurface.herdr.session }
+          : {}),
+      }
+    : currentSurface.herdr
+  yield* saveSurfaceConfig(options.configDir, {
+    ...(nextHerdr !== undefined
+      ? { herdr: nextHerdr }
+      : {}),
+    ...(currentSurface.roles !== undefined
+      ? { roles: currentSurface.roles }
+      : {}),
+    workspaces: nextWorkspaces,
+  })
+  return {
+    workspaceId: options.workspaceId,
+    rootPath: realRoot,
+    configPath,
+    herdrSession: effectiveSession,
+  }
+})

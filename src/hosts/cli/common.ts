@@ -1,7 +1,7 @@
 import type { Caller, Generation, MateId, OpId, WorkspaceId as WorkspaceIdType } from '@/wire'
 import { pid } from 'node:process'
-import { Clock, Context, Effect, Option, Path, Random, Schema } from 'effect'
-import { Flag } from 'effect/cli'
+import { Array, Clock, Context, Effect, FileSystem, Option, Path, Random, Schema, Terminal } from 'effect'
+import { Flag, Prompt } from 'effect/cli'
 import {
   Fault,
   GenerationFromString,
@@ -15,6 +15,65 @@ import {
 export class CliTty extends Context.Service<CliTty, { readonly isTty: boolean }>()(
   'anchor/hosts/cli/common/CliTty',
 ) {}
+
+export interface SurfaceSelectChoice<A> {
+  readonly title: string
+  readonly value: A
+  readonly description?: string | undefined
+}
+
+export interface CliSurfacePromptShape {
+  readonly select: <A>(
+    message: string,
+    choices: ReadonlyArray<SurfaceSelectChoice<A>>,
+  ) => Effect.Effect<Option.Option<A>>
+  readonly text?: (
+    message: string,
+    defaultValue?: string | undefined,
+  ) => Effect.Effect<Option.Option<string>>
+}
+
+export class CliSurfacePrompt extends Context.Service<CliSurfacePrompt, CliSurfacePromptShape>()(
+  'anchor/hosts/cli/common/CliSurfacePrompt',
+) {}
+
+export const makeDefaultCliSurfacePrompt = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const term = yield* Terminal.Terminal
+  return CliSurfacePrompt.of({
+    select: (message, choices) =>
+      Prompt.Select({
+        message,
+        choices: Array.map(choices, c => ({
+          title: c.title,
+          value: c.value,
+          ...(c.description !== undefined
+            ? { description: c.description }
+            : {}),
+        })),
+      }).pipe(
+        Prompt.run,
+        Effect.option,
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(Terminal.Terminal, term),
+      ),
+    text: (message, defaultValue) =>
+      Prompt.String({
+        message,
+        ...(defaultValue !== undefined
+          ? { default: defaultValue }
+          : {}),
+      }).pipe(
+        Prompt.run,
+        Effect.option,
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(Terminal.Terminal, term),
+      ),
+  })
+})
 
 const decodeOpId = Schema.decodeEffect(OpIdSchema)
 const decodeText = Schema.decodeEffect(Text)

@@ -1,69 +1,32 @@
 import type { SurfaceConfig } from '../surface/config'
+import type { SurfaceSelectChoice } from './common'
 import type { Id, WorkspaceId, WorkspaceView } from '@/wire'
+import { homedir, tmpdir } from 'node:os'
 import { cwd as processCwd } from 'node:process'
-import { Array, Console, Context, Effect, FileSystem, Option, Path, Record, Schema, String as Str, Terminal } from 'effect'
-import { Argument, Command, Flag, Prompt } from 'effect/cli'
+import { Array, Console, Effect, FileSystem, Option, Path, Record, Schema, String as Str } from 'effect'
+import { Argument, Command, Flag } from 'effect/cli'
 import { Fault, Id as IdSchema, resolveAnchorPaths, Text, WorkspaceId as WorkspaceIdSchema } from '@/wire'
 import {
   buildPiArgsForPreset,
   discoverWorkspaceConfig,
   filterPiPresets,
+  initializeWorkspace,
   loadConfiguredPresets,
   loadSurfaceConfig,
   resolveEffectiveHerdrSession,
   resolvePresetOption,
   saveSurfaceConfig,
+  suggestWorkspaceIdFromDir,
   SurfaceConfig as SurfaceConfigSchema,
 } from '../surface/config'
 import { TerminalSurface } from '../surface/terminal'
-import { CliTty, withUdsClient } from './common'
+import { CliSurfacePrompt, CliTty, withUdsClient } from './common'
 import { ensureDaemonRunning } from './daemon-commands'
 
 const decodeText = Schema.decodeEffect(Text)
+const decodeWorkspaceId = Schema.decodeEffect(WorkspaceIdSchema)
 const decodeWorkspaceIdOption = Schema.decodeUnknownOption(WorkspaceIdSchema)
 const encodeSurfacePretty = Schema.encodeEffect(Schema.fromJsonString(SurfaceConfigSchema, { space: 2 }))
-
-interface SurfaceSelectChoice<A> {
-  readonly title: string
-  readonly value: A
-  readonly description?: string | undefined
-}
-
-export interface CliSurfacePromptShape {
-  readonly select: <A>(
-    message: string,
-    choices: ReadonlyArray<SurfaceSelectChoice<A>>,
-  ) => Effect.Effect<Option.Option<A>>
-}
-
-export class CliSurfacePrompt extends Context.Service<CliSurfacePrompt, CliSurfacePromptShape>()(
-  'anchor/hosts/cli/surface-commands/CliSurfacePrompt',
-) {}
-
-export const makeDefaultCliSurfacePrompt = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem
-  const path = yield* Path.Path
-  const term = yield* Terminal.Terminal
-  return CliSurfacePrompt.of({
-    select: (message, choices) =>
-      Prompt.Select({
-        message,
-        choices: Array.map(choices, c => ({
-          title: c.title,
-          value: c.value,
-          ...(c.description !== undefined
-            ? { description: c.description }
-            : {}),
-        })),
-      }).pipe(
-        Prompt.run,
-        Effect.option,
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-        Effect.provideService(Terminal.Terminal, term),
-      ),
-  })
-})
 
 interface ResolvedSurfaceWorkspace {
   readonly workspaceId: WorkspaceId
@@ -138,11 +101,14 @@ export function formatPlainCrewText(view: WorkspaceView): string {
 
 const resolveHumanWorkspace = Effect.fn('hosts/cli/surface/resolveHumanWorkspace')(function* (options: {
   readonly surfaceConfig: SurfaceConfig
+  readonly configDir?: string | undefined
   readonly explicitWorkspace?: string | undefined
   readonly fromHerdrActive?: boolean | undefined
   readonly allowPrompt: boolean
+  readonly allowInitCwd?: boolean | undefined
   readonly cwd?: string | undefined
 }) {
+  const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const tty = yield* CliTty
   const terminalSurface = yield* TerminalSurface
@@ -192,7 +158,8 @@ const resolveHumanWorkspace = Effect.fn('hosts/cli/surface/resolveHumanWorkspace
     }
   }
 
-  const fromCwd = yield* discoverWorkspaceConfig(options.cwd ?? processCwd())
+  const effectiveCwd = path.resolve(options.cwd ?? processCwd())
+  const fromCwd = yield* discoverWorkspaceConfig(effectiveCwd)
   if (Option.isSome(fromCwd)) {
     return Option.some(
       attachRegisteredSession(surfaceConfig, fromCwd.value.workspaceId, fromCwd.value.rootPath),
@@ -200,10 +167,87 @@ const resolveHumanWorkspace = Effect.fn('hosts/cli/surface/resolveHumanWorkspace
   }
 
   const entries = Record.toEntries(surfaceConfig.workspaces)
+  const realCwd = yield* fs.realPath(effectiveCwd).pipe(Effect.orElseSucceed(() => effectiveCwd))
+  const realHome = yield* fs.realPath(homedir()).pipe(Effect.orElseSucceed(() => homedir()))
+  const realTmp = yield* fs.realPath(tmpdir()).pipe(Effect.orElseSucceed(() => tmpdir()))
+  const canOfferInitCwd = options.allowInitCwd === true
+    && options.allowPrompt
+    && tty.isTty
+    && options.configDir !== undefined
+    && realCwd !== '/'
+    && realCwd !== realHome
+    && realCwd !== realTmp
+
+  if (canOfferInitCwd) {
+    const suggested = suggestWorkspaceIdFromDir(realCwd)
+    type WorkspacePick
+      = | { readonly _tag: 'Existing', readonly ws: ResolvedSurfaceWorkspace }
+        | { readonly _tag: 'InitCwd' }
+
+    const choices: Array<SurfaceSelectChoice<WorkspacePick>> = [
+      ...Array.map(entries, ([wsId, entry]) => ({
+        title: `${wsId} (${entry.rootPath})`,
+        value: {
+          _tag: 'Existing' as const,
+          ws: {
+            workspaceId: wsId as WorkspaceId,
+            rootPath: entry.rootPath,
+            herdrSession: entry.herdrSession,
+          },
+        } satisfies WorkspacePick,
+      })),
+      {
+        title: `+ 初始化并进入当前目录：${suggested} (${realCwd})`,
+        value: { _tag: 'InitCwd' },
+      },
+    ]
+    const picked = yield* prompt.select('当前目录尚未初始化，选择工作区或立即登记当前目录', choices)
+    if (Option.isNone(picked))
+      return Option.none<ResolvedSurfaceWorkspace>()
+    if (picked.value._tag === 'Existing')
+      return Option.some(picked.value.ws)
+
+    let chosenIdStr = suggested
+    if (prompt.text !== undefined) {
+      const nameOpt = yield* prompt.text(`工作区名称（目录：${realCwd}）`, suggested)
+      if (Option.isNone(nameOpt))
+        return Option.none<ResolvedSurfaceWorkspace>()
+      chosenIdStr = Str.trim(nameOpt.value) || suggested
+    }
+    const wsId = yield* decodeWorkspaceId(chosenIdStr).pipe(
+      Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+    )
+    let sessionStr: string | undefined
+    if (surfaceConfig.herdr?.enabled === true) {
+      if (prompt.text !== undefined) {
+        const sessOpt = yield* prompt.text('Herdr session 名称', wsId)
+        if (Option.isNone(sessOpt))
+          return Option.none<ResolvedSurfaceWorkspace>()
+        sessionStr = Str.trim(sessOpt.value) || wsId
+      }
+      else {
+        sessionStr = wsId
+      }
+    }
+    const initialized = yield* initializeWorkspace({
+      workspaceId: wsId,
+      targetDir: realCwd,
+      configDir: options.configDir,
+      nudgePreference: 'on',
+      herdrSession: sessionStr,
+    })
+    yield* Console.log(`initialized workspace=${initialized.workspaceId} config=${initialized.configPath}`)
+    return Option.some<ResolvedSurfaceWorkspace>({
+      workspaceId: initialized.workspaceId,
+      rootPath: initialized.rootPath,
+      herdrSession: initialized.herdrSession,
+    })
+  }
+
   if (entries.length === 0) {
     return yield* Fault.make({
       code: 'WORKSPACE_UNINITIALIZED',
-      message: 'No Anchor workspace found in current directory or surface.json. Run "anchor init <workspaceId>" first.',
+      message: 'No Anchor workspace found in current directory or surface.json. Run "anchor init" inside a project directory first.',
     })
   }
 
@@ -257,8 +301,10 @@ export const runOpenWorkspace = Effect.fn('hosts/cli/surface/runOpenWorkspace')(
 
   const wsOpt = yield* resolveHumanWorkspace({
     surfaceConfig,
+    configDir: paths.configDir,
     explicitWorkspace: Option.getOrUndefined(options.workspaceArg),
     allowPrompt: !options.dryRun,
+    allowInitCwd: !options.dryRun,
     cwd: options.cwd,
   })
   if (Option.isNone(wsOpt))

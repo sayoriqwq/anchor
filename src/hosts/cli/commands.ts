@@ -1,5 +1,5 @@
 import type { TerminalSurfaceShape } from '../surface/terminal'
-import type { CliSurfacePromptShape } from './surface-commands'
+import type { CliSurfacePromptShape } from './common'
 import type { AssignmentHandoverPayload, Caller } from '@/wire'
 import { Array, Console, Effect, Option } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
@@ -18,9 +18,11 @@ import { makeNullTerminalSurface, TerminalSurface } from '../surface/terminal'
 import { askCmd, coordCmd, followupCmd, leaseCmd, noticeAckCmd, wakeSendCmd } from './collab-commands'
 import {
   boardFlag,
+  CliSurfacePrompt,
   CliTty,
   genFlag,
   leaseGenFlag,
+  makeDefaultCliSurfacePrompt,
   opIdFlag,
   runWriteCommand,
   withUdsClient,
@@ -40,11 +42,9 @@ import {
   trackRetireCmd,
 } from './deliver-commands'
 import {
-  CliSurfacePrompt,
   configCmd,
   crewCmd,
   homeCmd,
-  makeDefaultCliSurfacePrompt,
   openCmd,
   runOpenWorkspace,
 } from './surface-commands'

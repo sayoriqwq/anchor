@@ -1,14 +1,13 @@
 import { execPath, kill, cwd as processCwd } from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { Console, Effect, FileSystem, Option, Path, Record, Schema } from 'effect'
+import { Console, Effect, FileSystem, Option, Path, Schema, String as Str } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
-import { Fault, NudgePreference, resolveAnchorPaths, Text, WorkspaceConfig, WorkspaceId } from '@/wire'
-import { EMPTY_SURFACE_CONFIG, loadSurfaceConfig, saveSurfaceConfig } from '../surface/config'
-import { withUdsClient } from './common'
+import { Fault, NudgePreference, resolveAnchorPaths, Text, WorkspaceId } from '@/wire'
+import { EMPTY_SURFACE_CONFIG, initializeWorkspace, loadSurfaceConfig, suggestWorkspaceIdFromDir } from '../surface/config'
+import { CliSurfacePrompt, CliTty, withUdsClient } from './common'
 
-const encodeWorkspaceConfig = Schema.encodeEffect(Schema.fromJsonString(WorkspaceConfig))
-const decodeText = Schema.decodeEffect(Text)
+const decodeWorkspaceId = Schema.decodeEffect(WorkspaceId)
 
 function runStatus() {
   return withUdsClient({
@@ -200,7 +199,7 @@ export const daemonCmd = Command.make('daemon').pipe(
 export const initCmd = Command.make(
   'init',
   {
-    workspaceId: Argument.String('workspaceId').pipe(Argument.withSchema(WorkspaceId)),
+    workspaceId: Argument.String('workspaceId').pipe(Argument.withSchema(WorkspaceId), Argument.optional),
     dir: Flag.String('dir').pipe(Flag.optional),
     nudge: Flag.Literals('nudge', ['on', 'urgent-only', 'off']).pipe(
       Flag.withSchema(NudgePreference),
@@ -212,70 +211,65 @@ export const initCmd = Command.make(
   },
   ({ workspaceId, dir, nudge, herdrSession, noHerdr, force }) =>
     Effect.gen(function* () {
-      const sessionVal = Option.getOrUndefined(herdrSession)
-      if (noHerdr && sessionVal !== undefined) {
-        return yield* Fault.make({
-          code: 'INVALID_STATE',
-          message: 'Cannot pass both --no-herdr and --herdr-session.',
-        })
-      }
-
-      const fs = yield* FileSystem.FileSystem
+      const tty = yield* CliTty
+      const prompt = yield* CliSurfacePrompt
       const path = yield* Path.Path
-      const targetRoot = path.resolve(Option.getOrElse(dir, () => processCwd()))
-      const anchorDir = path.join(targetRoot, '.anchor')
-      const configPath = path.join(anchorDir, 'config.json')
-      const exists = yield* fs.exists(configPath).pipe(Effect.orElseSucceed(() => false))
-      if (exists && !force) {
-        return yield* Fault.make({
-          code: 'CONFLICT',
-          message: `${configPath} already exists (pass --force to overwrite).`,
-        })
-      }
-
+      const targetDir = path.resolve(Option.getOrElse(dir, () => processCwd()))
       const paths = yield* resolveAnchorPaths().pipe(
         Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
       )
       const currentSurface = yield* loadSurfaceConfig(paths.configDir)
-      const encoded = yield* encodeWorkspaceConfig({ workspaceId, nudgePreference: nudge }).pipe(
-        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
-      )
 
-      yield* fs.makeDirectory(anchorDir, { recursive: true, mode: 0o700 }).pipe(
-        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
-      )
-      yield* fs.writeFileString(configPath, `${encoded}\n`).pipe(
-        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
-      )
-      yield* fs.chmod(configPath, 0o600).pipe(Effect.orElseSucceed(() => undefined))
+      let resolvedId: WorkspaceId
+      let askedInteractively = false
+      if (Option.isSome(workspaceId)) {
+        resolvedId = workspaceId.value
+      }
+      else {
+        const suggested = suggestWorkspaceIdFromDir(targetDir)
+        if (tty.isTty && prompt.text !== undefined) {
+          askedInteractively = true
+          const inputOpt = yield* prompt.text(`工作区名称（目录：${targetDir}）`, suggested)
+          if (Option.isNone(inputOpt))
+            return
+          const rawId = Str.trim(inputOpt.value) || suggested
+          resolvedId = yield* decodeWorkspaceId(rawId).pipe(
+            Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+          )
+        }
+        else {
+          resolvedId = yield* decodeWorkspaceId(suggested).pipe(
+            Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
+          )
+        }
+      }
 
-      const realRoot = yield* fs.realPath(targetRoot).pipe(Effect.orElseSucceed(() => targetRoot))
-      const rootText = yield* decodeText(realRoot).pipe(
-        Effect.mapError(err => Fault.make({ code: 'INVALID_STATE', message: err.message })),
-      )
-      const nextWorkspaces = Record.set(currentSurface.workspaces, workspaceId, {
-        rootPath: rootText,
-        ...(sessionVal !== undefined
-          ? { herdrSession: sessionVal }
-          : {}),
+      let resolvedSession = Option.getOrUndefined(herdrSession)
+      if (
+        resolvedSession === undefined
+        && !noHerdr
+        && currentSurface.herdr?.enabled === true
+        && askedInteractively
+        && prompt.text !== undefined
+      ) {
+        const sessOpt = yield* prompt.text('Herdr session 名称', resolvedId)
+        if (Option.isNone(sessOpt))
+          return
+        resolvedSession = Str.trim(sessOpt.value) || resolvedId
+      }
+
+      const initialized = yield* initializeWorkspace({
+        workspaceId: resolvedId,
+        targetDir,
+        configDir: paths.configDir,
+        nudgePreference: nudge,
+        herdrSession: resolvedSession,
+        noHerdr,
+        force,
       })
-      const nextHerdr = noHerdr
-        ? {
-            enabled: false,
-            ...(currentSurface.herdr?.session !== undefined
-              ? { session: currentSurface.herdr.session }
-              : {}),
-          }
-        : currentSurface.herdr
-      yield* saveSurfaceConfig(paths.configDir, {
-        ...(nextHerdr !== undefined
-          ? { herdr: nextHerdr }
-          : {}),
-        ...(currentSurface.roles !== undefined
-          ? { roles: currentSurface.roles }
-          : {}),
-        workspaces: nextWorkspaces,
-      })
-      yield* Console.log(`initialized workspace=${workspaceId} config=${configPath}`)
+      const sessionSuffix = initialized.herdrSession !== undefined
+        ? ` herdrSession=${initialized.herdrSession}`
+        : ''
+      yield* Console.log(`initialized workspace=${initialized.workspaceId}${sessionSuffix} config=${initialized.configPath}`)
     }),
 )
