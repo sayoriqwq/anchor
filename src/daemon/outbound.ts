@@ -30,7 +30,6 @@ function extractOutboundBinding(assignment: import('@/wire').Assignment): Option
   const binding = assignment.state._tag === 'Managed'
     ? assignment.state.handle.binding
     : assignment.state.binding
-  // Online Pi consumes wakes via Seam 1 SSE; outbound worker handles CodexApp, AntigravityApp, AgyCli.
   if (binding._tag === 'Pi')
     return Option.none()
   return Option.some(binding)

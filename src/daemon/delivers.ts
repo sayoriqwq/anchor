@@ -19,7 +19,7 @@ import type {
   WorkspaceId,
 } from '@/wire'
 import { Array, Effect, Option, Schema } from 'effect'
-import { authorizeControlWrite } from '@/core/auth'
+import { authorizeControlWrite, authorizeMateUpdate } from '@/core/auth'
 import { authorizeAndPrepareDecisionBatch } from '@/core/decisions'
 import {
   prepareDeliverEscalate,
@@ -531,24 +531,20 @@ export const handleTrackRetire = Effect.fn('daemon/delivers/handleTrackRetire')(
       const ownerAssignment = Option.isSome(trackOpt)
         ? yield* ws.store.getAssignment(trackOpt.value.mateId)
         : Option.none()
+      if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
+        return yield* Fault.make({ code: 'FORBIDDEN', message: 'track.retire requires explicit caller.' })
+      if (caller.value._tag === 'Firstmate' || caller.value._tag === 'Board') {
+        yield* authorizeControlWrite(caller, activeLease)
+      }
+      else {
+        const callerAssign = yield* ws.store.getAssignment(caller.value.mateId)
+        yield* authorizeMateUpdate(caller, caller.value.mateId, false, callerAssign, activeLease)
+      }
+
       const fingerprint = {
-        caller: Option.getOrNull(caller),
+        caller: caller.value,
         trackId,
         expectedRevision: payload.expectedRevision,
-      }
-      const cached = yield* ws.store.lookupOperation({
-        opId: payload.opId,
-        verb: 'track.retire',
-        fingerprint,
-        responseSchema: TrackRetireResponse,
-      })
-      if (Option.isSome(cached)) {
-        // Still enforce caller auth before returning cached receipt
-        if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly')
-          return yield* Fault.make({ code: 'FORBIDDEN', message: 'track.retire requires explicit caller.' })
-        if (caller.value._tag === 'Firstmate' || caller.value._tag === 'Board')
-          yield* authorizeControlWrite(caller, activeLease)
-        return cached.value
       }
 
       return yield* ws.store.runIdempotent({

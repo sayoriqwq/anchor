@@ -38,13 +38,11 @@ import {
   MateId,
   OpId,
   Text,
-  TrackId,
   WorkspaceId,
 } from '@/wire'
 
 const decodeWs = Schema.decodeEffect(WorkspaceId)
 const decodeMateId = Schema.decodeEffect(MateId)
-const decodeTrackId = Schema.decodeEffect(TrackId)
 const decodeOpId = Schema.decodeEffect(OpId)
 const decodeId = Schema.decodeEffect(Id)
 const decodeText = Schema.decodeEffect(Text)
@@ -297,8 +295,8 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
             },
           } as unknown as ExtensionAPI
 
-          let activeRole: { readonly _tag: 'Mate', readonly mateId: MateId, readonly generation: typeof agyCliAttach.assignment.generation } = {
-            _tag: 'Mate',
+          const activeRole = {
+            _tag: 'Mate' as const,
             mateId: agyCliMate,
             generation: agyCliAttach.assignment.generation,
           }
@@ -436,9 +434,6 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
               ),
             ).toBe(true)
           }
-
-          // Silence unused local reassign lint while keeping role switch clean
-          activeRole = { ...activeRole }
         }),
       ))
   })
@@ -517,9 +512,5 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
       expect(emitted.length).toBe(1)
       expect(emitted[0]?.ids).toEqual(['new-1', 'new-2'])
       expect(emitted[0]?.count).toBe(2)
-
-      // TrackId unused check avoided
-      const _t = yield* decodeTrackId('t-unused-check')
-      expect(_t).toBe('t-unused-check')
     }))
 })

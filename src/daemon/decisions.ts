@@ -1,9 +1,10 @@
 import type { WorkspaceRuntime } from './workspaces'
 import type { Caller, DecisionRecordPayload, MateId, TrackId, WorkspaceId } from '@/wire'
 import { Array, Effect, Option } from 'effect'
+import { authorizeControlWrite, authorizeMateUpdate } from '@/core/auth'
 import { authorizeAndPrepareDecisionBatch } from '@/core/decisions'
 import { deriveActiveDecisions } from '@/core/projections'
-import { DecisionRecordResponse } from '@/wire'
+import { DecisionRecordResponse, Fault } from '@/wire'
 
 export const handleDecisionRecord = Effect.fn('daemon/decisions/handleDecisionRecord')(function* (input: {
   readonly ws: WorkspaceRuntime
@@ -18,48 +19,39 @@ export const handleDecisionRecord = Effect.fn('daemon/decisions/handleDecisionRe
         ? yield* ws.store.getAssignment(caller.value.mateId)
         : Option.none()
 
-      // Validate caller auth and batch semantics before idempotency lookup?
-      // Check idempotency after auth so unauthorized/stale callers cannot probe receipts.
-      const at = yield* ws.store.nowMillis
-      const fingerprint = {
-        caller: Option.getOrNull(caller),
-        items: payload.items,
+      if (Option.isNone(caller) || caller.value._tag === 'NoticeOnly') {
+        return yield* Fault.make({
+          code: 'FORBIDDEN',
+          message: 'decision.record requires explicit caller identity.',
+        })
       }
-      const cached = yield* ws.store.lookupOperation({
-        opId: payload.opId,
-        verb: 'decision.record',
-        fingerprint,
-        responseSchema: DecisionRecordResponse,
-      })
-
-      const prepared = yield* authorizeAndPrepareDecisionBatch({
-        caller,
-        items: payload.items,
-        callerAssignment,
-        activeLeaseGen: activeLease,
-        env: {
-          getMate: ws.store.getMate,
-          getTrack: ws.store.getTrack,
-          getDecision: ws.store.getDecision,
-        },
-        at,
-      }).pipe(
-        Effect.catchTag('Fault', (fault) => {
-          if (Option.isSome(cached) && fault.code === 'CONFLICT')
-            return Effect.succeed<ReadonlyArray<import('@/wire').Decision>>([])
-          return Effect.fail(fault)
-        }),
-      )
-
-      if (Option.isSome(cached))
-        return cached.value
+      if (caller.value._tag === 'Board' || caller.value._tag === 'Firstmate')
+        yield* authorizeControlWrite(caller, activeLease)
+      else
+        yield* authorizeMateUpdate(caller, caller.value.mateId, false, callerAssignment, activeLease)
 
       return yield* ws.store.runIdempotent({
         opId: payload.opId,
         verb: 'decision.record',
-        fingerprint,
+        fingerprint: {
+          caller: caller.value,
+          items: payload.items,
+        },
         responseSchema: DecisionRecordResponse,
         execute: Effect.gen(function* () {
+          const at = yield* ws.store.nowMillis
+          const prepared = yield* authorizeAndPrepareDecisionBatch({
+            caller,
+            items: payload.items,
+            callerAssignment,
+            activeLeaseGen: activeLease,
+            env: {
+              getMate: ws.store.getMate,
+              getTrack: ws.store.getTrack,
+              getDecision: ws.store.getDecision,
+            },
+            at,
+          })
           for (const decision of prepared)
             yield* ws.store.insertDecision(decision)
           const first = prepared[0]
@@ -70,7 +62,6 @@ export const handleDecisionRecord = Effect.fn('daemon/decisions/handleDecisionRe
             caller,
             payload: { decisions: prepared },
           })
-          // Silent by default: zero WakeJobs created, only Reactivity invalidation.
           yield* ws.store.invalidate(['decisions', 'audit'])
           return {
             decisions: [...prepared],
