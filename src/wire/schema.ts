@@ -76,7 +76,7 @@ export const GenerationFromString = Schema.FiniteFromString.pipe(Schema.decodeTo
 export const Station = Schema.Union([
   Schema.TaggedStruct('Firstmate', {}),
   Schema.TaggedStruct('Mate', { mateId: MateId }),
-])
+]).annotate({ identifier: 'Station' })
 export type Station = typeof Station.Type
 
 export const Caller = Schema.Union([
@@ -84,7 +84,7 @@ export const Caller = Schema.Union([
   Schema.TaggedStruct('Firstmate', { leaseGen: Generation }),
   Schema.TaggedStruct('Mate', { mateId: MateId, generation: Generation }),
   Schema.TaggedStruct('NoticeOnly', {}),
-])
+]).annotate({ identifier: 'Caller' })
 export type Caller = typeof Caller.Type
 
 const FaultCode = Schema.Literals([
@@ -97,7 +97,7 @@ const FaultCode = Schema.Literals([
   'WORKSPACE_UNINITIALIZED',
   'UNAVAILABLE',
   'INTERNAL',
-])
+]).annotate({ identifier: 'FaultCode' })
 
 export class Fault extends Schema.TaggedError<Fault, { readonly brand: unique symbol }>()(
   'Fault',
@@ -124,7 +124,7 @@ export type MateStatus = typeof MateStatus.Type
 export const MateContinuity = Schema.Struct({
   summary: ContinuitySummary,
   refs: Schema.Array(Text),
-})
+}).annotate({ identifier: 'MateContinuity' })
 export type MateContinuity = typeof MateContinuity.Type
 
 export const Mate = Schema.Struct({
@@ -133,7 +133,7 @@ export const Mate = Schema.Struct({
   standing: Schema.Boolean,
   status: MateStatus,
   continuity: opt(MateContinuity),
-})
+}).annotate({ identifier: 'Mate' })
 export type Mate = typeof Mate.Type
 
 export const TrackStatus = Schema.Literals(['active', 'retired'])
@@ -145,7 +145,7 @@ export const Track = Schema.Struct({
   title: Text,
   status: TrackStatus,
   summary: opt(Text),
-})
+}).annotate({ identifier: 'Track' })
 export type Track = typeof Track.Type
 
 export const DispatchInput = Schema.Struct({
@@ -164,20 +164,20 @@ const CliHostBinding = Schema.Union([
     herdrTabId: Text,
     conversationId: opt(Text),
   }),
-])
+]).annotate({ identifier: 'CliHostBinding' })
 
 const AppHostBinding = Schema.Union([
   Schema.TaggedStruct('CodexApp', { threadId: Text, cwd: Text }),
   Schema.TaggedStruct('AntigravityApp', { conversationId: Text, workspace: Text }),
-])
+]).annotate({ identifier: 'AppHostBinding' })
 
-export const HostBinding = Schema.Union([CliHostBinding, AppHostBinding])
+export const HostBinding = Schema.Union([CliHostBinding, AppHostBinding]).annotate({ identifier: 'HostBinding' })
 export type HostBinding = typeof HostBinding.Type
 
 export const ManagedCliHandle = Schema.Struct({
   ownedByDaemon: Schema.Literal(true),
   binding: CliHostBinding,
-})
+}).annotate({ identifier: 'ManagedCliHandle' })
 export type ManagedCliHandle = typeof ManagedCliHandle.Type
 
 export const AssignmentTarget = Schema.Union([
@@ -203,7 +203,7 @@ export const AssignmentState = Schema.Union([
   }),
   Schema.TaggedStruct('Companion', { binding: HostBinding }),
   Schema.TaggedStruct('Unbound', { reason: Text }),
-])
+]).annotate({ identifier: 'AssignmentState' })
 export type AssignmentState = typeof AssignmentState.Type
 
 export const Assignment = Schema.Struct({
@@ -211,7 +211,7 @@ export const Assignment = Schema.Struct({
   generation: Generation,
   state: AssignmentState,
   updatedAt: Nat,
-})
+}).annotate({ identifier: 'Assignment' })
 export type Assignment = typeof Assignment.Type
 
 export const DecisionDraft = Schema.Struct({
@@ -222,7 +222,7 @@ export const DecisionDraft = Schema.Struct({
   note: opt(Text),
   heavy: Schema.Boolean,
   supersedes: opt(DecisionId),
-})
+}).annotate({ identifier: 'DecisionDraft' })
 export type DecisionDraft = typeof DecisionDraft.Type
 
 export const Decision = Schema.Struct({
@@ -234,7 +234,7 @@ export const Decision = Schema.Struct({
   heavy: Schema.Boolean,
   supersedes: opt(DecisionId),
   at: Nat,
-})
+}).annotate({ identifier: 'Decision' })
 export type Decision = typeof Decision.Type
 
 const PresetHostKind = Schema.Literals([
@@ -263,19 +263,19 @@ export const AuditEntry = Schema.Struct({
   caller: Schema.NullOr(Caller),
   payload: Schema.Unknown,
   at: Nat,
-})
+}).annotate({ identifier: 'AuditEntry' })
 export type AuditEntry = typeof AuditEntry.Type
 
 export const DecisionContextItem = Schema.Union([
   Schema.TaggedStruct('Full', { decision: Decision }),
   Schema.TaggedStruct('Summary', { decisionId: DecisionId, summary: Text, readRef: Text }),
-])
+]).annotate({ identifier: 'DecisionContextItem' })
 export type DecisionContextItem = typeof DecisionContextItem.Type
 
 export const WakeTarget = Schema.Union([
   Schema.TaggedStruct('Firstmate', { leaseGen: Generation }),
   Schema.TaggedStruct('Mate', { mateId: MateId, generation: Generation }),
-])
+]).annotate({ identifier: 'WakeTarget' })
 export type WakeTarget = typeof WakeTarget.Type
 
 export const EntryVia = Schema.Literals(['board', 'firstmate', 'mate'])
@@ -284,15 +284,16 @@ export type EntryVia = typeof EntryVia.Type
 export const FirstmateLease = Schema.Struct({
   leaseGen: Generation,
   holderId: Text,
+  sessionFile: opt(Text),
   acquiredAt: Nat,
-})
+}).annotate({ identifier: 'FirstmateLease' })
 export type FirstmateLease = typeof FirstmateLease.Type
 
 export const AskOption = Schema.Struct({
   id: Id,
   label: Text,
   tradeoff: Text,
-})
+}).annotate({ identifier: 'AskOption' })
 export type AskOption = typeof AskOption.Type
 
 export const AskReply = Schema.Struct({
@@ -302,21 +303,21 @@ export const AskReply = Schema.Struct({
   selectedOptionId: opt(Id),
   answeredVersion: Generation,
   answeredAt: Nat,
-})
+}).annotate({ identifier: 'AskReply' })
 export type AskReply = typeof AskReply.Type
 
 export const AskCancel = Schema.Struct({
   reason: Text,
   supersededBy: opt(AskId),
   cancelledAt: Nat,
-})
+}).annotate({ identifier: 'AskCancel' })
 export type AskCancel = typeof AskCancel.Type
 
 export const AskState = Schema.Union([
   Schema.TaggedStruct('Open', {}),
   Schema.TaggedStruct('Answered', { reply: AskReply }),
   Schema.TaggedStruct('Cancelled', { cancel: AskCancel }),
-])
+]).annotate({ identifier: 'AskState' })
 export type AskState = typeof AskState.Type
 
 export const Ask = Schema.Struct({
@@ -329,7 +330,7 @@ export const Ask = Schema.Struct({
   state: AskState,
   createdAt: Nat,
   updatedAt: Nat,
-})
+}).annotate({ identifier: 'Ask' })
 export type Ask = typeof Ask.Type
 
 export const FollowupStatus = Schema.Literals(['unclaimed', 'in_progress', 'resolved'])
@@ -348,14 +349,14 @@ export const Followup = Schema.Struct({
   linkedDeliverId: opt(Id),
   createdAt: Nat,
   updatedAt: Nat,
-})
+}).annotate({ identifier: 'Followup' })
 export type Followup = typeof Followup.Type
 
 const CoordState = Schema.Union([
   Schema.TaggedStruct('Open', {}),
   Schema.TaggedStruct('Responded', { response: Text, respondedAt: Nat }),
   Schema.TaggedStruct('Cancelled', { reason: Text, cancelledAt: Nat }),
-])
+]).annotate({ identifier: 'CoordState' })
 
 export const Coordination = Schema.Struct({
   coordId: CoordId,
@@ -366,7 +367,7 @@ export const Coordination = Schema.Struct({
   state: CoordState,
   createdAt: Nat,
   updatedAt: Nat,
-})
+}).annotate({ identifier: 'Coordination' })
 export type Coordination = typeof Coordination.Type
 
 export const DeliverRecipient = Schema.Literals(['user', 'firstmate'])
@@ -392,7 +393,7 @@ export const DeliverProgressEntry = Schema.Union([
     note: opt(Text),
     at: Nat,
   }),
-])
+]).annotate({ identifier: 'DeliverProgressEntry' })
 export type DeliverProgressEntry = typeof DeliverProgressEntry.Type
 
 const DeliverReworkWaiver = Schema.Struct({
@@ -400,7 +401,7 @@ const DeliverReworkWaiver = Schema.Struct({
   via: EntryVia,
   quote: opt(Text),
   waivedAt: Nat,
-})
+}).annotate({ identifier: 'DeliverReworkWaiver' })
 
 export const DeliverState = Schema.Union([
   Schema.TaggedStruct('Open', {
@@ -425,7 +426,7 @@ export const DeliverState = Schema.Union([
     reason: Text,
     cancelledAt: Nat,
   }),
-])
+]).annotate({ identifier: 'DeliverState' })
 export type DeliverState = typeof DeliverState.Type
 
 export const Deliver = Schema.Struct({
@@ -441,7 +442,7 @@ export const Deliver = Schema.Struct({
   state: DeliverState,
   createdAt: Nat,
   updatedAt: Nat,
-})
+}).annotate({ identifier: 'Deliver' })
 export type Deliver = typeof Deliver.Type
 
 export const ContextPack = Schema.Struct({
@@ -460,7 +461,7 @@ export const ContextPack = Schema.Struct({
     Schema.isGreaterThanOrEqualTo(1),
     Schema.isLessThanOrEqualTo(MAX_TEXT_UTF8_BYTES),
   ),
-})
+}).annotate({ identifier: 'ContextPack' })
 export type ContextPack = typeof ContextPack.Type
 
 export const InboxItem = Schema.Union([
@@ -495,7 +496,7 @@ export const InboxItem = Schema.Union([
     kind: Text,
     summary: Text,
   }),
-])
+]).annotate({ identifier: 'InboxItem' })
 export type InboxItem = typeof InboxItem.Type
 
 export const WaitingItem = Schema.Union([
@@ -539,7 +540,7 @@ export const WaitingItem = Schema.Union([
     mateId: MateId,
     reason: Text,
   }),
-])
+]).annotate({ identifier: 'WaitingItem' })
 export type WaitingItem = typeof WaitingItem.Type
 
 export const WakeCause = Schema.Union([
@@ -551,7 +552,7 @@ export const WakeCause = Schema.Union([
   Schema.TaggedStruct('DeliverSubmit', { deliverId: DeliverId, auditSeq: AuditSeq }),
   Schema.TaggedStruct('DeliverEvidence', { deliverId: DeliverId, auditSeq: AuditSeq }),
   Schema.TaggedStruct('DeliverSettle', { deliverId: DeliverId, auditSeq: AuditSeq }),
-])
+]).annotate({ identifier: 'WakeCause' })
 export type WakeCause = typeof WakeCause.Type
 
 export const WakeStatus = Schema.Union([
@@ -562,7 +563,7 @@ export const WakeStatus = Schema.Union([
     queueId: opt(Text),
   }),
   Schema.TaggedStruct('NeedsRelay', { reason: Text }),
-])
+]).annotate({ identifier: 'WakeStatus' })
 export type WakeStatus = typeof WakeStatus.Type
 
 export const WakeJob = Schema.Struct({
@@ -572,7 +573,7 @@ export const WakeJob = Schema.Struct({
   message: Text,
   urgent: Schema.Boolean,
   status: WakeStatus,
-})
+}).annotate({ identifier: 'WakeJob' })
 export type WakeJob = typeof WakeJob.Type
 
 export const Notice = Schema.Struct({
@@ -582,7 +583,7 @@ export const Notice = Schema.Struct({
   kind: Text,
   summary: Text,
   evidence: Text,
-})
+}).annotate({ identifier: 'Notice' })
 export type Notice = typeof Notice.Type
 
 export const NudgePreference = Schema.Literals(['on', 'urgent-only', 'off'])
@@ -610,7 +611,8 @@ export const DaemonStatus = Schema.Struct({
   ok: Schema.Literal(true),
   pid: Nat,
   socketPath: Schema.String,
-})
+}).annotate({ identifier: 'DaemonStatus' })
+export type DaemonStatus = typeof DaemonStatus.Type
 
 export const MateCreatePayload = Schema.Struct({
   opId: OpId,
@@ -646,7 +648,7 @@ const PresenceStatus = Schema.Literals(['online', 'busy', 'stale', 'offline'])
 export const StationPresence = Schema.Struct({
   status: PresenceStatus,
   lastSeenAt: opt(Nat),
-})
+}).annotate({ identifier: 'StationPresence' })
 export type StationPresence = typeof StationPresence.Type
 
 export const WorkspaceMateView = Schema.Struct({
@@ -656,7 +658,7 @@ export const WorkspaceMateView = Schema.Struct({
   assignment: opt(Assignment),
   presence: opt(StationPresence),
   wakes: Schema.Array(WakeJob),
-})
+}).annotate({ identifier: 'WorkspaceMateView' })
 export type WorkspaceMateView = typeof WorkspaceMateView.Type
 
 export const MateShowResponse = Schema.Struct({
@@ -810,6 +812,7 @@ export type NoticeAckResponse = typeof NoticeAckResponse.Type
 export const LeaseAcquirePayload = Schema.Struct({
   opId: OpId,
   holderId: Text,
+  sessionFile: opt(Text),
   takeover: opt(Schema.Boolean),
 })
 export type LeaseAcquirePayload = typeof LeaseAcquirePayload.Type
@@ -1205,8 +1208,40 @@ export const WorkspaceView = Schema.Struct({
   notices: Schema.Array(Notice),
   inbox: Schema.Array(InboxItem),
   waiting: Schema.Array(WaitingItem),
-})
+}).annotate({ identifier: 'WorkspaceView' })
 export type WorkspaceView = typeof WorkspaceView.Type
+
+export const AuditOrder = Schema.Literals(['asc', 'desc']).annotate({ identifier: 'AuditOrder' })
+export type AuditOrder = typeof AuditOrder.Type
+
+export const OverviewWorkspaceEntry = Schema.Union([
+  Schema.TaggedStruct('Ready', {
+    workspaceId: WorkspaceId,
+    rootPath: Text,
+    view: WorkspaceView,
+  }),
+  Schema.TaggedStruct('Unavailable', {
+    workspaceId: WorkspaceId,
+    rootPath: Text,
+    fault: Fault,
+  }),
+]).annotate({ identifier: 'OverviewWorkspaceEntry' })
+export type OverviewWorkspaceEntry = typeof OverviewWorkspaceEntry.Type
+
+export const OverviewResponse = Schema.Struct({
+  daemon: DaemonStatus,
+  workspaces: Schema.Array(OverviewWorkspaceEntry),
+}).annotate({ identifier: 'OverviewResponse' })
+export type OverviewResponse = typeof OverviewResponse.Type
+
+export const LoopbackDescriptor = Schema.Struct({
+  version: Schema.Literal('v1'),
+  host: Schema.Literal('127.0.0.1'),
+  port: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(65535)),
+  token: Text,
+  pid: Nat,
+}).annotate({ identifier: 'LoopbackDescriptor' })
+export type LoopbackDescriptor = typeof LoopbackDescriptor.Type
 
 export const AnchorSseEvent = Schema.Union([
   Schema.TaggedStruct('Connected', {
@@ -1234,3 +1269,36 @@ export type AnchorSseEvent = typeof AnchorSseEvent.Type
 
 export const EventsQueryRole = Schema.Literals(['board', 'firstmate', 'mate'])
 export type EventsQueryRole = typeof EventsQueryRole.Type
+
+export const GlobalEventsQueryRole = Schema.Literals(['desktop', 'observer'])
+export type GlobalEventsQueryRole = typeof GlobalEventsQueryRole.Type
+
+export const GlobalWorkspaceRevision = Schema.Struct({
+  workspaceId: WorkspaceId,
+  revision: Nat,
+})
+export type GlobalWorkspaceRevision = typeof GlobalWorkspaceRevision.Type
+
+export const GlobalSseEvent = Schema.Union([
+  Schema.TaggedStruct('Connected', {
+    daemonPid: Nat,
+    workspaces: Schema.Array(GlobalWorkspaceRevision),
+  }),
+  Schema.TaggedStruct('WorkspaceRegistered', {
+    workspaceId: WorkspaceId,
+    rootPath: Text,
+  }),
+  Schema.TaggedStruct('WorkspaceInvalidated', {
+    workspaceId: WorkspaceId,
+    revision: Nat,
+    reason: Schema.Literals(['store', 'presence']),
+  }),
+  Schema.TaggedStruct('NudgeBatch', {
+    workspaceId: WorkspaceId,
+    ids: Schema.Array(Schema.String),
+    urgent: Schema.Boolean,
+    count: Nat,
+    headline: Schema.String,
+  }),
+])
+export type GlobalSseEvent = typeof GlobalSseEvent.Type

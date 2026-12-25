@@ -31,6 +31,7 @@ import {
   AssignmentUnbindPayload,
   AssignmentUnbindResponse,
   AuditListResponse,
+  AuditOrder,
   BooleanFlagFromString,
   CoordCancelPayload,
   CoordCancelResponse,
@@ -63,6 +64,8 @@ import {
   FollowupUpdatePayload,
   FollowupUpdateResponse,
   GenerationFromString,
+  GlobalEventsQueryRole,
+  GlobalSseEvent,
   Id,
   LeaseAcquirePayload,
   LeaseAcquireResponse,
@@ -81,6 +84,7 @@ import {
   NoticeAckResponse,
   NoticeEmitPayload,
   NoticeEmitResponse,
+  OverviewResponse,
   PresenceReportPayload,
   PresenceReportResponse,
   RuntimeResetPayload,
@@ -125,6 +129,10 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
   .add(
     HttpApiEndpoint.get('status', '/v1/status', {
       success: DaemonStatus,
+      error: Fault,
+    }),
+    HttpApiEndpoint.get('overview', '/v1/overview', {
+      success: OverviewResponse,
       error: Fault,
     }),
     HttpApiEndpoint.post('workspaceOpen', '/v1/workspaces/open', {
@@ -455,6 +463,7 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
         limit: Schema.optional(NatFromString),
         mateId: Schema.optional(MateId),
         trackId: Schema.optional(TrackId),
+        order: Schema.optional(AuditOrder),
       },
       success: AuditListResponse,
       error: Fault,
@@ -495,6 +504,17 @@ class AnchorRestApiGroup extends HttpApiGroup.make('rest')
 
 class AnchorEventsApiGroup extends HttpApiGroup.make('events')
   .add(
+    HttpApiEndpoint.get('subscribeGlobal', '/v1/events', {
+      query: {
+        role: Schema.optional(GlobalEventsQueryRole),
+      },
+      success: HttpApiSchema.StreamSse({
+        data: GlobalSseEvent,
+        error: Fault,
+        keepAlive: '15 seconds',
+      }),
+      error: Fault,
+    }),
     HttpApiEndpoint.get('subscribe', '/v1/workspaces/:workspaceId/events', {
       params: {
         workspaceId: WorkspaceId,

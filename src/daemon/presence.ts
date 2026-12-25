@@ -17,10 +17,12 @@ export interface PresenceMap {
   readonly markDisconnected: (key: StationKey) => Effect.Effect<void>
   readonly report: (key: StationKey, status: 'online' | 'busy') => Effect.Effect<StationPresence>
   readonly get: (key: StationKey) => Effect.Effect<StationPresence>
+  readonly version: Effect.Effect<number>
 }
 
 export function makePresenceMap(staleAfterMs = DEFAULT_STALE_MS): PresenceMap {
   const entries = new Map<StationKey, PresenceEntry>()
+  let changeVersion = 0
 
   const toNat = (ms: number): Nat => {
     const floored = Math.max(0, Math.floor(ms))
@@ -40,6 +42,7 @@ export function makePresenceMap(staleAfterMs = DEFAULT_STALE_MS): PresenceMap {
           lastSeenAt: now,
           connections: (prev?.connections ?? 0) + 1,
         })
+        changeVersion += 1
       }),
 
     markDisconnected: key =>
@@ -53,6 +56,7 @@ export function makePresenceMap(staleAfterMs = DEFAULT_STALE_MS): PresenceMap {
           entries.delete(key)
         else
           entries.set(key, { ...prev, lastSeenAt: now, connections: nextConnections })
+        changeVersion += 1
       }),
 
     report: (key, status) =>
@@ -64,11 +68,14 @@ export function makePresenceMap(staleAfterMs = DEFAULT_STALE_MS): PresenceMap {
           lastSeenAt: now,
           connections: prev?.connections ?? 0,
         })
+        changeVersion += 1
         return {
           status,
           lastSeenAt: toNat(now),
         }
       }),
+
+    version: Effect.sync(() => changeVersion),
 
     get: key =>
       Effect.gen(function* () {

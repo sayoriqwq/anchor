@@ -30,6 +30,7 @@ const OperationRow = Schema.Struct({
 const LeaseRow = Schema.Struct({
   lease_gen: GenerationSchema,
   holder_id: TextSchema,
+  session_file: Schema.NullOr(TextSchema),
   acquired_at: Nat,
 })
 
@@ -85,13 +86,16 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
   })
 
   const getActiveLeaseFull = Effect.fn('storage/operations/getActiveLeaseFull')(function* () {
-    const rows = yield* sql`SELECT lease_gen, holder_id, acquired_at FROM leases WHERE slot = 'firstmate'`.pipe(
+    const rows = yield* sql`SELECT lease_gen, holder_id, session_file, acquired_at FROM leases WHERE slot = 'firstmate'`.pipe(
       Effect.mapError(mapStorageError('Failed to read active Firstmate lease')),
     )
     const row = yield* decodeLeaseOpt(rows)
     return Option.map(row, (r): FirstmateLease => ({
       leaseGen: r.lease_gen,
       holderId: r.holder_id,
+      ...(r.session_file !== null
+        ? { sessionFile: r.session_file }
+        : {}),
       acquiredAt: r.acquired_at,
     }))
   })
@@ -103,11 +107,12 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
 
   const upsertLease = Effect.fn('storage/operations/upsertLease')(function* (lease: FirstmateLease) {
     yield* sql`
-      INSERT INTO leases (slot, lease_gen, holder_id, acquired_at)
-      VALUES ('firstmate', ${lease.leaseGen}, ${lease.holderId}, ${lease.acquiredAt})
+      INSERT INTO leases (slot, lease_gen, holder_id, session_file, acquired_at)
+      VALUES ('firstmate', ${lease.leaseGen}, ${lease.holderId}, ${lease.sessionFile ?? null}, ${lease.acquiredAt})
       ON CONFLICT(slot) DO UPDATE SET
         lease_gen = excluded.lease_gen,
         holder_id = excluded.holder_id,
+        session_file = excluded.session_file,
         acquired_at = excluded.acquired_at
     `.pipe(Effect.mapError(mapStorageError('Failed to upsert Firstmate lease')))
   })
@@ -209,29 +214,52 @@ export function makeOperationsAccess(base: StorageBase, maxOperations: number) {
     readonly limit?: number | undefined
     readonly mateId?: MateId | undefined
     readonly trackId?: TrackId | undefined
+    readonly order?: 'asc' | 'desc' | undefined
   }) {
     const afterSeq = Math.max(0, options.afterSeq ?? 0)
     const limit = Math.min(200, Math.max(1, options.limit ?? 50))
+    const desc = options.order === 'desc'
     const rows = options.trackId !== undefined
-      ? yield* sql`
-          SELECT * FROM audit
-          WHERE seq > ${afterSeq} AND track_id = ${options.trackId}
-          ORDER BY seq ASC
-          LIMIT ${limit}
-        `.pipe(Effect.mapError(mapStorageError('Failed to list track audit')))
+      ? (desc
+          ? yield* sql`
+              SELECT * FROM audit
+              WHERE seq > ${afterSeq} AND track_id = ${options.trackId}
+              ORDER BY seq DESC
+              LIMIT ${limit}
+            `.pipe(Effect.mapError(mapStorageError('Failed to list track audit')))
+          : yield* sql`
+              SELECT * FROM audit
+              WHERE seq > ${afterSeq} AND track_id = ${options.trackId}
+              ORDER BY seq ASC
+              LIMIT ${limit}
+            `.pipe(Effect.mapError(mapStorageError('Failed to list track audit'))))
       : options.mateId !== undefined
-        ? yield* sql`
-            SELECT * FROM audit
-            WHERE seq > ${afterSeq} AND mate_id = ${options.mateId}
-            ORDER BY seq ASC
-            LIMIT ${limit}
-          `.pipe(Effect.mapError(mapStorageError('Failed to list mate audit')))
-        : yield* sql`
-            SELECT * FROM audit
-            WHERE seq > ${afterSeq}
-            ORDER BY seq ASC
-            LIMIT ${limit}
-          `.pipe(Effect.mapError(mapStorageError('Failed to list audit')))
+        ? (desc
+            ? yield* sql`
+                SELECT * FROM audit
+                WHERE seq > ${afterSeq} AND mate_id = ${options.mateId}
+                ORDER BY seq DESC
+                LIMIT ${limit}
+              `.pipe(Effect.mapError(mapStorageError('Failed to list mate audit')))
+            : yield* sql`
+                SELECT * FROM audit
+                WHERE seq > ${afterSeq} AND mate_id = ${options.mateId}
+                ORDER BY seq ASC
+                LIMIT ${limit}
+              `.pipe(Effect.mapError(mapStorageError('Failed to list mate audit'))))
+        : (desc
+            ? yield* sql`
+                SELECT * FROM audit
+                WHERE seq > ${afterSeq}
+                ORDER BY seq DESC
+                LIMIT ${limit}
+              `.pipe(Effect.mapError(mapStorageError('Failed to list audit')))
+            : yield* sql`
+                SELECT * FROM audit
+                WHERE seq > ${afterSeq}
+                ORDER BY seq ASC
+                LIMIT ${limit}
+              `.pipe(Effect.mapError(mapStorageError('Failed to list audit'))))
     const decoded = yield* decodeAuditRows(rows)
     return Array.map(decoded, (row): AuditEntry => ({
       seq: row.seq,

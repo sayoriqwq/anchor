@@ -10,12 +10,14 @@ export const ANCHOR_APP_NAME = 'anchor' as const
 export const ANCHOR_SOCKET_FILENAME = 'anchor.sock' as const
 export const ANCHOR_LOCK_FILENAME = 'daemon.lock' as const
 export const ANCHOR_WORKSPACES_FILENAME = 'workspaces.json' as const
+export const ANCHOR_LOOPBACK_FILENAME = 'loopback.json' as const
 
 export interface AnchorRuntimePaths {
   readonly runtimeDir: string
   readonly socketPath: string
   readonly lockPath: string
   readonly workspacesFile: string
+  readonly loopbackFile?: string | undefined
 }
 
 interface AnchorPaths extends AnchorRuntimePaths {
@@ -72,6 +74,7 @@ export const resolveAnchorPaths = Effect.fn('wire/client/resolveAnchorPaths')(fu
     socketPath: path.join(resolvedRuntime, ANCHOR_SOCKET_FILENAME),
     lockPath: path.join(resolvedRuntime, ANCHOR_LOCK_FILENAME),
     workspacesFile: path.join(resolvedRuntime, ANCHOR_WORKSPACES_FILENAME),
+    loopbackFile: path.join(resolvedRuntime, ANCHOR_LOOPBACK_FILENAME),
   } satisfies AnchorPaths
 })
 
@@ -112,4 +115,36 @@ export const makeScopedAnchorUdsClient = Effect.fn('wire/client/makeScopedAnchor
   return yield* makeAnchorUdsClient(options).pipe(
     Effect.provideService(HttpClient.HttpClient, httpClient),
   )
+})
+
+interface AnchorLoopbackClientOptions {
+  readonly baseUrl: string
+  readonly token: string
+  readonly caller?: Caller | undefined
+}
+
+export const makeScopedAnchorLoopbackClient = Effect.fn('wire/client/makeScopedAnchorLoopbackClient')(function* (
+  options: AnchorLoopbackClientOptions,
+) {
+  let callerHeader = Option.none<string>()
+  if (options.caller !== undefined) {
+    const encoded = yield* encodeCallerHeader(options.caller)
+    callerHeader = Option.some(encoded)
+  }
+
+  const httpServices = yield* Layer.build(NodeHttpClient.layerNodeHttp)
+  const httpClient = Context.get(httpServices, HttpClient.HttpClient)
+
+  return yield* HttpApiClient.make(AnchorDaemonApi, {
+    baseUrl: options.baseUrl,
+    transformClient: client =>
+      client.pipe(
+        HttpClient.mapRequest((request) => {
+          const authed = HttpClientRequest.bearerToken(request, options.token)
+          return Option.isSome(callerHeader)
+            ? HttpClientRequest.setHeader(authed, CALLER_HEADER, callerHeader.value)
+            : authed
+        }),
+      ),
+  }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient))
 })

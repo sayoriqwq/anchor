@@ -38,6 +38,9 @@ export const ALL_REACTIVITY_TOPICS: ReadonlyArray<ReactivityTopic> = [
   'audit',
 ]
 
+export const GLOBAL_OVERVIEW_REACTIVITY_KEY = 'global:overview' as const
+export const GLOBAL_WORKSPACES_REACTIVITY_KEY = 'global:workspaces' as const
+
 export function reactivityKey(workspaceId: WorkspaceId, topic: ReactivityTopic): string {
   return `ws:${workspaceId}:${topic}`
 }
@@ -164,7 +167,10 @@ export function makeStorageBase(
   const invalidate = (
     topics: ReadonlyArray<ReactivityTopic>,
   ): Effect.Effect<void, never, Reactivity.Reactivity> =>
-    Reactivity.invalidate(Array.map(topics, topic => reactivityKey(workspaceId, topic)))
+    Reactivity.invalidate([
+      ...Array.map(topics, topic => reactivityKey(workspaceId, topic)),
+      GLOBAL_OVERVIEW_REACTIVITY_KEY,
+    ])
 
   return {
     workspaceId,

@@ -20,6 +20,7 @@
   },
   "scripts": {
     "build": "tsdown",
+    "export:openapi": "pnpm build && node scripts/export-openapi.mjs",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "check:types": "effect-tsgo tsc@7.0.2 -p tsconfig.tests.json --noEmit",
     "lint": "eslint . --max-warnings 0",

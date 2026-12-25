@@ -1,5 +1,5 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
-import { Config, Effect, FileSystem, Layer, Option, Path } from 'effect'
+import { Config, Effect, FileSystem, Layer, Option, Path, String as Str } from 'effect'
 import { ChildProcessSpawner } from 'effect/process'
 import { makeEffectCommandRunner } from '@/wake/codex-app'
 import { makeHostDeliveryPort } from '@/wake/host-delivery'
@@ -7,6 +7,18 @@ import { makeManagedCliLifecyclePort } from '@/wake/managed-cli'
 import { AnchorPathsEnvLayer, Fault, resolveAnchorPaths } from '@/wire'
 import { loadPresetMap, makePresetResolverFromMap } from './presets'
 import { makeAnchorDaemonLayer } from './server'
+
+function parseLoopbackPort(raw: Option.Option<string>): number | undefined {
+  if (Option.isNone(raw))
+    return undefined
+  const trimmed = Str.trim(raw.value)
+  if (!/^\d+$/.test(trimmed))
+    return undefined
+  const parsed = Number.parseInt(trimmed, 10)
+  return Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535
+    ? parsed
+    : undefined
+}
 
 const DaemonMainLayer = Layer.unwrap(
   Effect.gen(function* () {
@@ -16,6 +28,10 @@ const DaemonMainLayer = Layer.unwrap(
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const herdrEnv = yield* Config.option(Config.String('ANCHOR_HERDR'))
     const herdrEnabled = Option.isSome(herdrEnv) && (herdrEnv.value === '1' || herdrEnv.value === 'true')
+    const loopbackEnv = yield* Config.option(Config.String('ANCHOR_LOOPBACK'))
+    const loopbackEnabled = Option.isSome(loopbackEnv) && (loopbackEnv.value === '1' || loopbackEnv.value === 'true')
+    const loopbackPortEnv = yield* Config.option(Config.String('ANCHOR_LOOPBACK_PORT'))
+    const loopbackPort = parseLoopbackPort(loopbackPortEnv)
     const presets = yield* loadPresetMap(paths.configDir)
     const presetResolver = makePresetResolverFromMap(presets)
     const runner = makeEffectCommandRunner(spawner)
@@ -35,6 +51,16 @@ const DaemonMainLayer = Layer.unwrap(
       presets,
       deliveryPort,
       lifecyclePort,
+      ...(loopbackEnabled
+        ? {
+            loopback: {
+              enabled: true,
+              ...(loopbackPort !== undefined
+                ? { port: loopbackPort }
+                : {}),
+            },
+          }
+        : {}),
     })
   }),
 ).pipe(Layer.provide(Layer.merge(AnchorPathsEnvLayer, NodeServices.layer)))

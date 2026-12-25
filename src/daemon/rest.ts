@@ -54,6 +54,7 @@ import {
   handleMateShow,
   handleMateUpdate,
   handleNoticeEmit,
+  handleOverview,
   handlePresenceReport,
   handleTrackOpen,
   handleTrackSummary,
@@ -104,18 +105,30 @@ export const RestHandlersLive = HttpApiBuilder.group(
     const presetResolver = yield* PresetResolverService
     const reactivity = yield* Reactivity.Reactivity
 
+    const buildDaemonStatus = Effect.gen(function* () {
+      const currentPid = yield* decodeNat(pid).pipe(
+        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+      )
+      return {
+        version: 'v1' as const,
+        ok: true as const,
+        pid: currentPid,
+        socketPath: runtimeInfo.socketPath,
+      }
+    })
+
     return handlers.handleAll({
-      status: () =>
+      status: () => buildDaemonStatus,
+
+      overview: () =>
         Effect.gen(function* () {
-          const currentPid = yield* decodeNat(pid).pipe(
-            Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
-          )
-          return {
-            version: 'v1' as const,
-            ok: true as const,
-            pid: currentPid,
-            socketPath: runtimeInfo.socketPath,
-          }
+          const daemon = yield* buildDaemonStatus
+          const registered = yield* registry.listWorkspaces
+          return yield* handleOverview({
+            daemon,
+            registered,
+            borrowWorkspace: registry.borrowWorkspace,
+          })
         }),
 
       workspaceOpen: ({ payload }) => registry.openWorkspace(payload.rootPath),
@@ -592,6 +605,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
               limit: query.limit,
               mateId: query.mateId,
               trackId: query.trackId,
+              order: query.order,
             })
           }),
         ),

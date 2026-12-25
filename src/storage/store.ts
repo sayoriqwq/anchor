@@ -10,7 +10,13 @@ import { anchorMigrationsLoader } from './migrations'
 import { makeOperationsAccess } from './operations'
 import { makeWakesAccess } from './wakes'
 
-export { acquireExclusiveSqliteLock, ALL_REACTIVITY_TOPICS, reactivityKey } from './internal'
+export {
+  acquireExclusiveSqliteLock,
+  ALL_REACTIVITY_TOPICS,
+  GLOBAL_OVERVIEW_REACTIVITY_KEY,
+  GLOBAL_WORKSPACES_REACTIVITY_KEY,
+  reactivityKey,
+} from './internal'
 
 const OPERATIONS_WINDOW_SIZE = 1000
 

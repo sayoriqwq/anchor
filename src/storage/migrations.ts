@@ -258,4 +258,8 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
     yield* sql`CREATE INDEX idx_delivers_track ON delivers(track_id, created_at)`
     yield* sql`CREATE INDEX idx_delivers_mate ON delivers(mate_id, status)`
   }),
+  '0004_lease_session_file': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+    yield* sql`ALTER TABLE leases ADD COLUMN session_file TEXT`
+  }),
 })

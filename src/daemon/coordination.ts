@@ -326,6 +326,12 @@ export const handleWakeSend = Effect.fn('daemon/coordination/handleWakeSend')(fu
               urgent: payload.urgent ?? false,
               hasUserQuote: payload.userQuote !== undefined,
               hasAgentStatement: payload.agentStatement !== undefined,
+              ...(payload.userQuote !== undefined
+                ? { userQuote: payload.userQuote }
+                : {}),
+              ...(payload.agentStatement !== undefined
+                ? { agentStatement: payload.agentStatement }
+                : {}),
             },
           })
 

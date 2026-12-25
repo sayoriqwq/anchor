@@ -5,9 +5,13 @@ import type { StationLockMap } from '@/wake/dispatcher'
 import type { DeliveryPort } from '@/wake/ports'
 import type { NudgePreference } from '@/wire'
 import { pid } from 'node:process'
-import { Context, Effect, FileSystem, Layer, Option, Path, RcMap, Record, Ref, Schema, Semaphore } from 'effect'
+import { Array, Context, Effect, FileSystem, Layer, Option, Order, Path, RcMap, Record, Ref, Schema, Semaphore } from 'effect'
 import { Reactivity } from 'effect/reactivity'
-import { openWorkspaceStore } from '@/storage/store'
+import {
+  GLOBAL_OVERVIEW_REACTIVITY_KEY,
+  GLOBAL_WORKSPACES_REACTIVITY_KEY,
+  openWorkspaceStore,
+} from '@/storage/store'
 import { makeStationLockMap } from '@/wake/dispatcher'
 import {
   Fault,
@@ -42,13 +46,20 @@ export interface WorkspaceRuntime {
   readonly presence: PresenceMap
 }
 
+export interface RegisteredWorkspaceEntry {
+  readonly workspaceId: WorkspaceId
+  readonly rootPath: Text
+}
+
 interface WorkspaceRegistryService {
   readonly openWorkspace: (
     rootPath: string,
-  ) => Effect.Effect<{ readonly workspaceId: WorkspaceId, readonly rootPath: Text }, Fault>
+  ) => Effect.Effect<RegisteredWorkspaceEntry, Fault>
   readonly borrowWorkspace: (
     workspaceId: WorkspaceId,
   ) => Effect.Effect<WorkspaceRuntime, Fault, Scope.Scope>
+  readonly listWorkspaces: Effect.Effect<ReadonlyArray<RegisteredWorkspaceEntry>>
+  readonly isWorkspaceLoaded: (workspaceId: WorkspaceId) => Effect.Effect<boolean>
 }
 
 export class WorkspaceRegistry extends Context.Service<WorkspaceRegistry, WorkspaceRegistryService>()(
@@ -264,6 +275,10 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
             Effect.andThen(Ref.set(indexRef, updated)),
           ),
         )
+        yield* reactivity.invalidate([
+          GLOBAL_WORKSPACES_REACTIVITY_KEY,
+          GLOBAL_OVERVIEW_REACTIVITY_KEY,
+        ])
       }),
     )
     return {
@@ -271,6 +286,23 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
       rootPath: encodedRoot,
     } as const
   })
+
+  const byWorkspaceIdOrder = Order.mapInput(Order.String, (entry: RegisteredWorkspaceEntry) => entry.workspaceId)
+
+  const listWorkspaces: Effect.Effect<ReadonlyArray<RegisteredWorkspaceEntry>> = Ref.get(indexRef).pipe(
+    Effect.map(index =>
+      Array.sort(
+        Array.map(
+          Record.toEntries(index),
+          ([workspaceId, rootPath]): RegisteredWorkspaceEntry => ({
+            workspaceId: workspaceId as WorkspaceId,
+            rootPath,
+          }),
+        ),
+        byWorkspaceIdOrder,
+      ),
+    ),
+  )
 
   const borrowWorkspace = Effect.fn('daemon/workspaces/borrowWorkspace')(function* (
     workspaceId: WorkspaceId,
@@ -294,9 +326,21 @@ const makeWorkspaceRegistry = Effect.fn('daemon/workspaces/makeWorkspaceRegistry
     return runtime
   })
 
+  const isWorkspaceLoaded = (workspaceId: WorkspaceId): Effect.Effect<boolean> =>
+    Ref.get(indexRef).pipe(
+      Effect.map((index) => {
+        const known = Record.get(index, workspaceId)
+        if (Option.isNone(known))
+          return false
+        return (activeRoots.get(known.value) ?? 0) > 0
+      }),
+    )
+
   return WorkspaceRegistry.of({
     openWorkspace,
     borrowWorkspace,
+    listWorkspaces,
+    isWorkspaceLoaded,
   })
 })
 

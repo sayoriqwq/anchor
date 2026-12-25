@@ -67,6 +67,7 @@ export const handleLeaseAcquire = Effect.fn('daemon/collaboration/handleLeaseAcq
           fingerprint: {
             caller: Option.getOrNull(caller),
             holderId: payload.holderId,
+            sessionFile: payload.sessionFile ?? null,
             takeover,
           },
           responseSchema: LeaseAcquireResponse,
@@ -75,6 +76,27 @@ export const handleLeaseAcquire = Effect.fn('daemon/collaboration/handleLeaseAcq
               const current = activeLeaseFull.value
               const revision = yield* ws.store.getRevision()
               if (current.holderId === payload.holderId) {
+                if (payload.sessionFile !== undefined && current.sessionFile !== payload.sessionFile) {
+                  const updated = { ...current, sessionFile: payload.sessionFile }
+                  const nextRevision = yield* ws.store.appendAudit({
+                    verb: 'lease.acquire',
+                    caller,
+                    payload: {
+                      holderId: payload.holderId,
+                      sessionFile: payload.sessionFile,
+                      takeover: false,
+                      previousHolderId: current.holderId,
+                      previousLeaseGen: current.leaseGen,
+                    },
+                  })
+                  yield* ws.store.upsertLease(updated)
+                  yield* ws.store.invalidate(['leases', 'audit'])
+                  return {
+                    lease: updated,
+                    acquired: true,
+                    revision: nextRevision,
+                  }
+                }
                 return {
                   lease: current,
                   acquired: true,
@@ -98,6 +120,7 @@ export const handleLeaseAcquire = Effect.fn('daemon/collaboration/handleLeaseAcq
               caller,
               payload: {
                 holderId: payload.holderId,
+                sessionFile: payload.sessionFile ?? null,
                 takeover,
                 previousHolderId: previous?.holderId ?? null,
                 previousLeaseGen: previous?.leaseGen ?? null,
@@ -109,6 +132,9 @@ export const handleLeaseAcquire = Effect.fn('daemon/collaboration/handleLeaseAcq
             const lease = {
               leaseGen,
               holderId: payload.holderId,
+              ...(payload.sessionFile !== undefined
+                ? { sessionFile: payload.sessionFile }
+                : {}),
               acquiredAt: at,
             }
             if (previous !== undefined)

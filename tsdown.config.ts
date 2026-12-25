@@ -4,6 +4,7 @@ export default defineConfig({
   entry: {
     'entry/cli': 'src/hosts/cli/index.ts',
     'entry/daemon': 'src/daemon/main.ts',
+    'entry/openapi': 'src/wire/openapi.ts',
     'entry/pi/index': 'src/hosts/pi/index.ts',
   },
   format: 'esm',

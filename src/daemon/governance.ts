@@ -1,12 +1,15 @@
 import type { Reactivity } from 'effect/reactivity'
-import type { WorkspaceRuntime } from './workspaces'
+import type { RegisteredWorkspaceEntry, WorkspaceRuntime } from './workspaces'
 import type {
   Caller,
+  DaemonStatus,
   Mate,
   MateCreatePayload,
   MateId,
   MateUpdatePayload,
   NoticeEmitPayload,
+  OverviewResponse,
+  OverviewWorkspaceEntry,
   PresenceReportPayload,
   Track,
   TrackId,
@@ -34,7 +37,7 @@ import {
   prepareTrackOpen,
   prepareTrackSummary,
 } from '@/core/transitions'
-import { reactivityKey } from '@/storage/store'
+import { GLOBAL_OVERVIEW_REACTIVITY_KEY, reactivityKey } from '@/storage/store'
 import {
   Fault,
   MateCreateResponse,
@@ -151,6 +154,44 @@ export const handleView = Effect.fn('daemon/governance/handleView')(function* (i
       }
     }),
   )
+})
+
+export const handleOverview = Effect.fn('daemon/governance/handleOverview')(function* (input: {
+  readonly daemon: DaemonStatus
+  readonly registered: ReadonlyArray<RegisteredWorkspaceEntry>
+  readonly borrowWorkspace: (
+    workspaceId: WorkspaceId,
+  ) => Effect.Effect<WorkspaceRuntime, Fault, import('effect').Scope.Scope>
+}): Effect.fn.Return<OverviewResponse> {
+  const workspaces: Array<OverviewWorkspaceEntry> = []
+  for (const entry of input.registered) {
+    const item = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const ws = yield* input.borrowWorkspace(entry.workspaceId)
+        const view = yield* handleView({ ws, workspaceId: entry.workspaceId })
+        return {
+          _tag: 'Ready' as const,
+          workspaceId: entry.workspaceId,
+          rootPath: entry.rootPath,
+          view,
+        } satisfies OverviewWorkspaceEntry
+      }),
+    ).pipe(
+      Effect.catch(err =>
+        Effect.succeed<OverviewWorkspaceEntry>({
+          _tag: 'Unavailable' as const,
+          workspaceId: entry.workspaceId,
+          rootPath: entry.rootPath,
+          fault: err,
+        }),
+      ),
+    )
+    workspaces.push(item)
+  }
+  return {
+    daemon: input.daemon,
+    workspaces,
+  }
 })
 
 export const handleMateCreate = Effect.fn('daemon/governance/handleMateCreate')(function* (input: {
@@ -550,6 +591,7 @@ export const handlePresenceReport = Effect.fn('daemon/governance/handlePresenceR
     const presence = yield* ws.presence.report(firstmateStationKey(), payload.status)
     yield* reactivity.invalidate([
       reactivityKey(workspaceId, 'presence'),
+      GLOBAL_OVERVIEW_REACTIVITY_KEY,
     ])
     return {
       station: { _tag: 'Firstmate' as const },
@@ -561,6 +603,7 @@ export const handlePresenceReport = Effect.fn('daemon/governance/handlePresenceR
   const presence = yield* ws.presence.report(mateStationKey(caller.value.mateId), payload.status)
   yield* reactivity.invalidate([
     reactivityKey(workspaceId, 'presence'),
+    GLOBAL_OVERVIEW_REACTIVITY_KEY,
   ])
   return {
     station: { _tag: 'Mate' as const, mateId: caller.value.mateId },

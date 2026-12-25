@@ -135,6 +135,7 @@ export const handleAuditList = Effect.fn('daemon/decisions/handleAuditList')(fun
   readonly limit?: number | undefined
   readonly mateId?: MateId | undefined
   readonly trackId?: TrackId | undefined
+  readonly order?: 'asc' | 'desc' | undefined
 }) {
   return yield* input.ws.store.withReadSnapshot(
     Effect.gen(function* () {
@@ -144,6 +145,7 @@ export const handleAuditList = Effect.fn('daemon/decisions/handleAuditList')(fun
         limit: input.limit,
         mateId: input.mateId,
         trackId: input.trackId,
+        order: input.order,
       })
       const last = entries[entries.length - 1]
       return {
