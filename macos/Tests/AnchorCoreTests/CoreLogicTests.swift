@@ -205,10 +205,10 @@ struct CoreLogicTests {
         let viewZeroReceipt = PiRpcEventDecoder.refineAnchorReceipt(
             existing: nil,
             toolName: "anchor_view",
-            resultText: "workspace=sais rev=3 mates=0 inbox=0 waiting=0 delivers=0 reworks=0",
+            resultText: "workspace=acme rev=3 mates=0 inbox=0 waiting=0 delivers=0 reworks=0",
             isError: false
         )
-        #expect(viewZeroReceipt == AnchorActionReceipt(actionTitle: "已查看工作区", target: "sais", detail: ""))
+        #expect(viewZeroReceipt == AnchorActionReceipt(actionTitle: "已查看工作区", target: "acme", detail: ""))
 
         let viewNonZeroReceipt = PiRpcEventDecoder.refineAnchorReceipt(
             existing: nil,
@@ -361,7 +361,7 @@ struct CoreLogicTests {
                     queueId: "queue-\(idx)"
                 )
             }
-            cards.append(InboxCard(workspaceId: idx % 2 == 0 ? "sayori" : "sais", payload: payload, timestampMs: idx * 1000))
+            cards.append(InboxCard(workspaceId: idx % 2 == 0 ? "alpha" : "beta", payload: payload, timestampMs: idx * 1000))
         }
 
         let sorted = InboxPrioritySorter.sort(cards)
@@ -372,7 +372,7 @@ struct CoreLogicTests {
         #expect(sorted.first?.payload.kind == .unknownCheck)
         #expect(sorted.last?.payload.kind == .deliver)
 
-        let truncated = TextFormatting.middleTruncate("/Users/sayori/workspace/projects/sayori/anchor/macos/Sources/AnchorApp/DotPanelView.swift", maxCharacters: 32)
+        let truncated = TextFormatting.middleTruncate("/Users/example/projects/anchor/macos/Sources/AnchorApp/DotPanelView.swift", maxCharacters: 32)
         #expect(truncated.count == 32)
         #expect(truncated.contains("…"))
 
@@ -444,9 +444,9 @@ struct CoreLogicTests {
         #expect(connected == .connected(daemonPid: 1234, revisions: ["sayori": 7]))
 
         let registered = try GlobalEventDecoder.decode(
-            dataLine: #"{"_tag":"WorkspaceRegistered","workspaceId":"sais","rootPath":"/tmp/sais"}"#
+            dataLine: #"{"_tag":"WorkspaceRegistered","workspaceId":"beta","rootPath":"/tmp/beta"}"#
         )
-        #expect(registered == .workspaceRegistered(workspaceId: "sais", rootPath: "/tmp/sais"))
+        #expect(registered == .workspaceRegistered(workspaceId: "beta", rootPath: "/tmp/beta"))
 
         let invalidated = try GlobalEventDecoder.decode(
             dataLine: #"{"_tag":"WorkspaceInvalidated","workspaceId":"sayori","revision":8,"reason":"store"}"#
@@ -624,9 +624,9 @@ struct CoreLogicTests {
         let discovery = LoopbackDiscovery(runtimeDir: tempDir)
         try JSONEncoder().encode(endpoint).write(to: discovery.loopbackFileURL)
 
-        let saisCard = InboxCard(
-            workspaceId: "sais",
-            payload: .ask(askId: "ask-sais", version: 1, asker: .firstmate, trackId: nil, question: "Sais 确认？", options: []),
+        let betaCard = InboxCard(
+            workspaceId: "beta",
+            payload: .ask(askId: "ask-beta", version: 1, asker: .firstmate, trackId: nil, question: "Beta 确认？", options: []),
             timestampMs: 999
         )
         let fakeTransport = FakeOverviewTransport(
@@ -643,13 +643,13 @@ struct CoreLogicTests {
                     reworkCount: 0
                 ),
                 WorkspaceSnapshot(
-                    workspaceId: "sais",
+                    workspaceId: "beta",
                     rootPath: tempDir.path,
                     revision: 1,
                     firstmateLease: nil,
                     firstmatePresence: StationPresenceInfo(status: .offline),
                     mates: [],
-                    inbox: [saisCard],
+                    inbox: [betaCard],
                     waitingCount: 1,
                     reworkCount: 0
                 ),
@@ -681,16 +681,16 @@ struct CoreLogicTests {
 
         // Clicking a cross-workspace toast opens the decision overlay on that card WITHOUT switching active chat workspace.
         let toast = NudgeToastItem(
-            id: "sais:ask:ask-sais:v1",
-            workspaceId: "sais",
-            headline: "Sais 确认？",
+            id: "beta:ask:ask-beta:v1",
+            workspaceId: "beta",
+            headline: "Beta 确认？",
             count: 1,
             urgent: false,
-            targetCardId: saisCard.id
+            targetCardId: betaCard.id
         )
         store.openCardFromToast(toast)
         #expect(store.isDecisionDeckExpanded == true)
-        #expect(store.focusedCardId == saisCard.id)
+        #expect(store.focusedCardId == betaCard.id)
         #expect(store.activeWorkspace?.workspaceId == "sayori")
         store.isDecisionDeckExpanded = false
 
