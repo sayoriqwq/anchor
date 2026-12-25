@@ -5,3 +5,6 @@ dist/
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store
+macos/.build/
+macos/.swiftpm/
+macos/dist/

@@ -1,0 +1,6471 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anchor REST API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/status": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.status",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "DaemonStatus",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DaemonStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/overview": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.overview",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OverviewResponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/open": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.workspaceOpen",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "workspaceId": {
+                      "type": "string"
+                    },
+                    "rootPath": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "workspaceId",
+                    "rootPath"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "rootPath": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "rootPath"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/view": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.view",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "WorkspaceView",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.mateCreate",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "mate": {
+                      "$ref": "#/components/schemas/Mate"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "mate",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "mateId": {
+                    "type": "string"
+                  },
+                  "mandate": {
+                    "type": "string"
+                  },
+                  "standing": {
+                    "type": "boolean"
+                  },
+                  "continuity": {
+                    "$ref": "#/components/schemas/MateContinuity"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "mateId",
+                  "mandate",
+                  "standing"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.mateShow",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "workspaceId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "mate": {
+                      "$ref": "#/components/schemas/Mate"
+                    },
+                    "activeTrack": {
+                      "$ref": "#/components/schemas/Track"
+                    },
+                    "retiredTracks": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Track"
+                      }
+                    },
+                    "assignment": {
+                      "$ref": "#/components/schemas/Assignment"
+                    },
+                    "wakes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WakeJob"
+                      }
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "workspaceId",
+                    "revision",
+                    "mate",
+                    "retiredTracks",
+                    "wakes"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.mateUpdate",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "mate": {
+                      "$ref": "#/components/schemas/Mate"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "mate",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "mandate": {
+                    "type": "string"
+                  },
+                  "standing": {
+                    "type": "boolean"
+                  },
+                  "continuity": {
+                    "$ref": "#/components/schemas/MateContinuity"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}/end": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.mateEnd",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "mate": {
+                      "$ref": "#/components/schemas/Mate"
+                    },
+                    "releasedHandle": {
+                      "type": "boolean"
+                    },
+                    "cleanupFailedNoticeId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "mate",
+                    "releasedHandle",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/tracks": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.trackOpen",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "mate": {
+                      "$ref": "#/components/schemas/Mate"
+                    },
+                    "track": {
+                      "$ref": "#/components/schemas/Track"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "mate",
+                    "track",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "trackId": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "mateId": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "trackId",
+                  "title"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/tracks/{trackId}/summary": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.trackSummary",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "trackId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "track": {
+                      "$ref": "#/components/schemas/Track"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "track",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "summary"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/tracks/{trackId}/retire-check": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.trackRetireCheck",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "trackId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "trackId": {
+                      "type": "string"
+                    },
+                    "canRetire": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "blockers": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "trackId",
+                    "canRetire",
+                    "revision",
+                    "blockers"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/tracks/{trackId}/retire": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.trackRetire",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "trackId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "track": {
+                      "$ref": "#/components/schemas/Track"
+                    },
+                    "clearedWakes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "track",
+                    "clearedWakes",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "expectedRevision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}/dispatch": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.assignmentDispatch",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "assignment": {
+                      "$ref": "#/components/schemas/Assignment"
+                    },
+                    "contextPack": {
+                      "$ref": "#/components/schemas/ContextPack"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "assignment",
+                    "contextPack",
+                    "wake",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "preset": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "instruction"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}/attach": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.assignmentAttach",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "assignment": {
+                      "$ref": "#/components/schemas/Assignment"
+                    },
+                    "callbackHint": {
+                      "type": "string"
+                    },
+                    "contextPack": {
+                      "$ref": "#/components/schemas/ContextPack"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "assignment",
+                    "callbackHint",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "binding": {
+                    "$ref": "#/components/schemas/HostBinding"
+                  },
+                  "instruction": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "binding"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}/session": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.assignmentBindSession",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "assignment": {
+                      "$ref": "#/components/schemas/Assignment"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "assignment",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "conversationId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}/handover": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.assignmentHandover",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "assignment": {
+                      "$ref": "#/components/schemas/Assignment"
+                    },
+                    "contextPack": {
+                      "$ref": "#/components/schemas/ContextPack"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "assignment",
+                    "contextPack",
+                    "wake",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "expectedGeneration": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "_tag": {
+                            "type": "string",
+                            "enum": [
+                              "Managed"
+                            ]
+                          },
+                          "preset": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object",
+                        "required": [
+                          "_tag"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "properties": {
+                          "_tag": {
+                            "type": "string",
+                            "enum": [
+                              "Companion"
+                            ]
+                          },
+                          "binding": {
+                            "$ref": "#/components/schemas/HostBinding"
+                          }
+                        },
+                        "type": "object",
+                        "required": [
+                          "_tag",
+                          "binding"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "expectedGeneration",
+                  "instruction",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/mates/{mateId}/unbind": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.assignmentUnbind",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "mateId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "assignment": {
+                      "$ref": "#/components/schemas/Assignment"
+                    },
+                    "releasedHandle": {
+                      "type": "boolean"
+                    },
+                    "cleanupFailedNoticeId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "assignment",
+                    "releasedHandle",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/wakes/done": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.wakeDone",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "wakeId": {
+                      "type": "string"
+                    },
+                    "cleared": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "wakeId",
+                    "cleared",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "wakeId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "wakeId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/wakes": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.wakeSend",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "wake",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "$ref": "#/components/schemas/Station"
+                  },
+                  "agentStatement": {
+                    "type": "string"
+                  },
+                  "userQuote": {
+                    "type": "string"
+                  },
+                  "quoteOrigin": {
+                    "type": "string"
+                  },
+                  "urgent": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/lease": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.leaseAcquire",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "lease": {
+                      "$ref": "#/components/schemas/FirstmateLease"
+                    },
+                    "acquired": {
+                      "type": "boolean"
+                    },
+                    "yieldedTo": {
+                      "type": "string"
+                    },
+                    "previousHolderId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "lease",
+                    "acquired",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "holderId": {
+                    "type": "string"
+                  },
+                  "sessionFile": {
+                    "type": "string"
+                  },
+                  "takeover": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "holderId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/lease/release": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.leaseRelease",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "released": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "released",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/asks": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.askOpen",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ask": {
+                      "$ref": "#/components/schemas/Ask"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "ask",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "askId": {
+                    "type": "string"
+                  },
+                  "trackId": {
+                    "type": "string"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/AskOption"
+                    }
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "askId",
+                  "question"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/asks/{askId}/reply": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.askReply",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "askId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ask": {
+                      "$ref": "#/components/schemas/Ask"
+                    },
+                    "followups": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Followup"
+                      }
+                    },
+                    "decisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Decision"
+                      }
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "ask",
+                    "followups",
+                    "decisions",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "quote": {
+                    "type": "string"
+                  },
+                  "origin": {
+                    "type": "string"
+                  },
+                  "selectedOptionId": {
+                    "type": "string"
+                  },
+                  "followups": {
+                    "type": "array",
+                    "items": {
+                      "properties": {
+                        "followupId": {
+                          "type": "string"
+                        },
+                        "owner": {
+                          "$ref": "#/components/schemas/Station"
+                        },
+                        "trackId": {
+                          "type": "string"
+                        },
+                        "summary": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object",
+                      "required": [
+                        "followupId",
+                        "summary"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "decisions": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DecisionDraft"
+                    }
+                  },
+                  "wakeRequester": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "expectedVersion",
+                  "quote"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/asks/{askId}/cancel": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.askCancel",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "askId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ask": {
+                      "$ref": "#/components/schemas/Ask"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "ask",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "supersededBy": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/asks/{askId}/reopen": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.askReopen",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "askId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ask": {
+                      "$ref": "#/components/schemas/Ask"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "ask",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/followups/{followupId}": {
+      "patch": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.followupUpdate",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "followupId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "followup": {
+                      "$ref": "#/components/schemas/Followup"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "followup",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "in_progress",
+                      "resolved"
+                    ]
+                  },
+                  "disposition": {
+                    "type": "string"
+                  },
+                  "linkedCoordId": {
+                    "type": "string"
+                  },
+                  "linkedDeliverId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "status"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/coords": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.coordOpen",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "coord": {
+                      "$ref": "#/components/schemas/Coordination"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "coord",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "coordId": {
+                    "type": "string"
+                  },
+                  "trackId": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "relatedAskId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "coordId",
+                  "summary"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/coords/{coordId}/respond": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.coordRespond",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "coordId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "coord": {
+                      "$ref": "#/components/schemas/Coordination"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "coord",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "response": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "response"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/coords/{coordId}/cancel": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.coordCancel",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "coordId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "coord": {
+                      "$ref": "#/components/schemas/Coordination"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "coord",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/decisions": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.decisionRecord",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "decisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Decision"
+                      }
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "decisions",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "items": {
+                    "type": "array",
+                    "prefixItems": [
+                      {
+                        "$ref": "#/components/schemas/DecisionDraft"
+                      }
+                    ],
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/components/schemas/DecisionDraft"
+                    }
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "items"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      },
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.decisionList",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "trackId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "mateId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "includeSuperseded",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "required": false
+          },
+          {
+            "name": "heavyOnly",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "workspaceId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "decisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Decision"
+                      }
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "workspaceId",
+                    "revision",
+                    "decisions"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/decisions/export": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.decisionExport",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "trackId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "workspaceId": {
+                      "type": "string"
+                    },
+                    "trackId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "activeDecisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Decision"
+                      }
+                    },
+                    "allDecisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Decision"
+                      }
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "workspaceId",
+                    "revision",
+                    "activeDecisions",
+                    "allDecisions"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/delivers": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.deliverSubmit",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deliver": {
+                      "$ref": "#/components/schemas/Deliver"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "deliver",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "deliverId": {
+                    "type": "string"
+                  },
+                  "trackId": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "firstmate"
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "assumptions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "reworkOf": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "deliverId",
+                  "trackId",
+                  "to",
+                  "body",
+                  "evidence",
+                  "assumptions"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/delivers/{deliverId}/evidence": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.deliverEvidence",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "deliverId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deliver": {
+                      "$ref": "#/components/schemas/Deliver"
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "deliver",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "_tag": {
+                        "type": "string",
+                        "enum": [
+                          "Request"
+                        ]
+                      },
+                      "opId": {
+                        "type": "string"
+                      },
+                      "request": {
+                        "type": "string"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object",
+                    "required": [
+                      "_tag",
+                      "opId",
+                      "request"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "properties": {
+                      "_tag": {
+                        "type": "string",
+                        "enum": [
+                          "Provide"
+                        ]
+                      },
+                      "opId": {
+                        "type": "string"
+                      },
+                      "note": {
+                        "type": "string"
+                      },
+                      "evidence": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "type": "object",
+                    "required": [
+                      "_tag",
+                      "opId",
+                      "note",
+                      "evidence"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/delivers/{deliverId}/escalate": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.deliverEscalate",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "deliverId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deliver": {
+                      "$ref": "#/components/schemas/Deliver"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "deliver",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/delivers/{deliverId}/settle": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.deliverSettle",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "deliverId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deliver": {
+                      "$ref": "#/components/schemas/Deliver"
+                    },
+                    "decisions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Decision"
+                      }
+                    },
+                    "wake": {
+                      "$ref": "#/components/schemas/WakeJob"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "deliver",
+                    "decisions",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "verdict": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "_tag": {
+                            "type": "string",
+                            "enum": [
+                              "Accept"
+                            ]
+                          },
+                          "judgedBy": {
+                            "type": "string",
+                            "enum": [
+                              "user"
+                            ]
+                          },
+                          "quote": {
+                            "type": "string"
+                          },
+                          "note": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object",
+                        "required": [
+                          "_tag",
+                          "judgedBy"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "properties": {
+                          "_tag": {
+                            "type": "string",
+                            "enum": [
+                              "Reject"
+                            ]
+                          },
+                          "judgedBy": {
+                            "type": "string",
+                            "enum": [
+                              "user",
+                              "firstmate"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string"
+                          },
+                          "quote": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object",
+                        "required": [
+                          "_tag",
+                          "judgedBy",
+                          "reason"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "decisions": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DecisionDraft"
+                    }
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "verdict"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/delivers/{deliverId}/cancel": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.deliverCancel",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "deliverId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deliver": {
+                      "$ref": "#/components/schemas/Deliver"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "deliver",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "_tag": {
+                        "type": "string",
+                        "enum": [
+                          "Withdraw"
+                        ]
+                      },
+                      "opId": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object",
+                    "required": [
+                      "_tag",
+                      "opId",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "properties": {
+                      "_tag": {
+                        "type": "string",
+                        "enum": [
+                          "WaiveRework"
+                        ]
+                      },
+                      "opId": {
+                        "type": "string"
+                      },
+                      "judgedBy": {
+                        "type": "string",
+                        "enum": [
+                          "user"
+                        ]
+                      },
+                      "disposition": {
+                        "type": "string"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object",
+                    "required": [
+                      "_tag",
+                      "opId",
+                      "judgedBy",
+                      "disposition"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/delivers/{deliverId}/reopen": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.deliverReopen",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "deliverId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deliver": {
+                      "$ref": "#/components/schemas/Deliver"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "deliver",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/runtime/reset": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.runtimeReset",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "clearedLease": {
+                      "type": "boolean"
+                    },
+                    "clearedQueuedWakes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "preservedUnknownChecks": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WakeJob"
+                      }
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "clearedLease",
+                    "clearedQueuedWakes",
+                    "preservedUnknownChecks",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/audit": {
+      "get": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.auditList",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "afterSeq",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "mateId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "trackId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/AuditOrder"
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "workspaceId": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AuditEntry"
+                      }
+                    },
+                    "nextAfterSeq": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "workspaceId",
+                    "revision",
+                    "entries"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/notices": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.noticeEmit",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "notice": {
+                      "$ref": "#/components/schemas/Notice"
+                    },
+                    "duplicate": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "notice",
+                    "duplicate"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "noticeId": {
+                    "type": "string"
+                  },
+                  "trackId": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "noticeId",
+                  "kind",
+                  "summary",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/notices/{noticeId}/ack": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.noticeAck",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "noticeId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "noticeId": {
+                      "type": "string"
+                    },
+                    "acked": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "noticeId",
+                    "acked",
+                    "revision"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "opId": {
+                    "type": "string"
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "opId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/v1/workspaces/{workspaceId}/presence": {
+      "post": {
+        "tags": [
+          "Anchor REST API"
+        ],
+        "operationId": "rest.presenceReport",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "station": {
+                      "$ref": "#/components/schemas/Station"
+                    },
+                    "presence": {
+                      "$ref": "#/components/schemas/StationPresence"
+                    }
+                  },
+                  "type": "object",
+                  "required": [
+                    "station",
+                    "presence"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fault",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaultEncoded"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "online",
+                      "busy"
+                    ]
+                  }
+                },
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "FaultEncoded": {
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": [
+              "Fault"
+            ]
+          },
+          "code": {
+            "$ref": "#/components/schemas/FaultCode"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "_tag",
+          "code",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "FaultCode": {
+        "type": "string",
+        "enum": [
+          "FORBIDDEN",
+          "STALE_GENERATION",
+          "NOT_FOUND",
+          "CONFLICT",
+          "INVALID_STATE",
+          "IDEMPOTENCY_MISMATCH",
+          "WORKSPACE_UNINITIALIZED",
+          "UNAVAILABLE",
+          "INTERNAL"
+        ]
+      },
+      "StationPresence": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "online",
+              "busy",
+              "stale",
+              "offline"
+            ]
+          },
+          "lastSeenAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "Station": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Firstmate"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Mate"
+                ]
+              },
+              "mateId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "mateId"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Notice": {
+        "properties": {
+          "noticeId": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "noticeId",
+          "workspace",
+          "kind",
+          "summary",
+          "evidence"
+        ],
+        "additionalProperties": false
+      },
+      "AuditEntry": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "verb": {
+            "type": "string"
+          },
+          "mateId": {
+            "type": "string"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "caller": {
+            "$ref": "#/components/schemas/Caller"
+          },
+          "payload": {},
+          "at": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "verb",
+          "payload",
+          "at"
+        ],
+        "additionalProperties": false
+      },
+      "Caller": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Board"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Firstmate"
+                ]
+              },
+              "leaseGen": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "leaseGen"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Mate"
+                ]
+              },
+              "mateId": {
+                "type": "string"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "mateId",
+              "generation"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "NoticeOnly"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AuditOrder": {
+        "type": "string",
+        "enum": [
+          "asc",
+          "desc"
+        ]
+      },
+      "WakeJob": {
+        "properties": {
+          "wakeId": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/WakeTarget"
+          },
+          "cause": {
+            "$ref": "#/components/schemas/WakeCause"
+          },
+          "message": {
+            "type": "string"
+          },
+          "urgent": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WakeStatus"
+          }
+        },
+        "type": "object",
+        "required": [
+          "wakeId",
+          "target",
+          "cause",
+          "message",
+          "urgent",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "WakeStatus": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Queued"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Sending"
+                ]
+              },
+              "claimedAt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "claimedAt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "UnknownCheck"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "queueId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "NeedsRelay"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "WakeCause": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Boot"
+                ]
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "ExplicitWake"
+                ]
+              },
+              "opId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "opId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "AskReply"
+                ]
+              },
+              "askId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "askId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "CoordOpen"
+                ]
+              },
+              "coordId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "coordId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "CoordRespond"
+                ]
+              },
+              "coordId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "coordId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "DeliverSubmit"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "DeliverEvidence"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "DeliverSettle"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "auditSeq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "auditSeq"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "WakeTarget": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Firstmate"
+                ]
+              },
+              "leaseGen": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "leaseGen"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Mate"
+                ]
+              },
+              "mateId": {
+                "type": "string"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "mateId",
+              "generation"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Deliver": {
+        "properties": {
+          "deliverId": {
+            "type": "string"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "mateId": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string",
+            "enum": [
+              "user",
+              "firstmate"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "assumptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reworkOf": {
+            "type": "string"
+          },
+          "progression": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeliverProgressEntry"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeliverState"
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "deliverId",
+          "trackId",
+          "mateId",
+          "to",
+          "body",
+          "evidence",
+          "assumptions",
+          "progression",
+          "state",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "DeliverState": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Open"
+                ]
+              },
+              "currentTurn": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "firstmate",
+                  "mate"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "currentTurn"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Accepted"
+                ]
+              },
+              "judgedBy": {
+                "type": "string",
+                "enum": [
+                  "user"
+                ]
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "board",
+                  "firstmate",
+                  "mate"
+                ]
+              },
+              "quote": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              },
+              "settledAt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "judgedBy",
+              "via",
+              "settledAt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Rejected"
+                ]
+              },
+              "judgedBy": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "firstmate"
+                ]
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "board",
+                  "firstmate",
+                  "mate"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "quote": {
+                "type": "string"
+              },
+              "settledAt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "waived": {
+                "$ref": "#/components/schemas/DeliverReworkWaiver"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "judgedBy",
+              "via",
+              "reason",
+              "settledAt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Cancelled"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "cancelledAt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "reason",
+              "cancelledAt"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "DeliverReworkWaiver": {
+        "properties": {
+          "disposition": {
+            "type": "string"
+          },
+          "via": {
+            "type": "string",
+            "enum": [
+              "board",
+              "firstmate",
+              "mate"
+            ]
+          },
+          "quote": {
+            "type": "string"
+          },
+          "waivedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "disposition",
+          "via",
+          "waivedAt"
+        ],
+        "additionalProperties": false
+      },
+      "DeliverProgressEntry": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "EvidenceRequested"
+                ]
+              },
+              "by": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "firstmate"
+                ]
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "board",
+                  "firstmate",
+                  "mate"
+                ]
+              },
+              "request": {
+                "type": "string"
+              },
+              "returnTo": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "firstmate"
+                ]
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "by",
+              "via",
+              "request",
+              "returnTo",
+              "at"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "EvidenceProvided"
+                ]
+              },
+              "note": {
+                "type": "string"
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "returnedTo": {
+                "type": "string",
+                "enum": [
+                  "user",
+                  "firstmate"
+                ]
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "note",
+              "evidence",
+              "returnedTo",
+              "at"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "EscalatedToUser"
+                ]
+              },
+              "note": {
+                "type": "string"
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "at"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Decision": {
+        "properties": {
+          "decisionId": {
+            "type": "string"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "mateId": {
+            "type": "string"
+          },
+          "quote": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "heavy": {
+            "type": "boolean"
+          },
+          "supersedes": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "decisionId",
+          "quote",
+          "heavy",
+          "at"
+        ],
+        "additionalProperties": false
+      },
+      "DecisionDraft": {
+        "properties": {
+          "decisionId": {
+            "type": "string"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "mateId": {
+            "type": "string"
+          },
+          "quote": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "heavy": {
+            "type": "boolean"
+          },
+          "supersedes": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "decisionId",
+          "quote",
+          "heavy"
+        ],
+        "additionalProperties": false
+      },
+      "Coordination": {
+        "properties": {
+          "coordId": {
+            "type": "string"
+          },
+          "requesterMateId": {
+            "type": "string"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "relatedAskId": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CoordState"
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "coordId",
+          "requesterMateId",
+          "summary",
+          "state",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CoordState": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Open"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Responded"
+                ]
+              },
+              "response": {
+                "type": "string"
+              },
+              "respondedAt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "response",
+              "respondedAt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Cancelled"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "cancelledAt": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "reason",
+              "cancelledAt"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Followup": {
+        "properties": {
+          "followupId": {
+            "type": "string"
+          },
+          "askId": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Station"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "replyQuote": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "unclaimed",
+              "in_progress",
+              "resolved"
+            ]
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "linkedCoordId": {
+            "type": "string"
+          },
+          "linkedDeliverId": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "followupId",
+          "askId",
+          "owner",
+          "summary",
+          "replyQuote",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "Ask": {
+        "properties": {
+          "askId": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "asker": {
+            "$ref": "#/components/schemas/Station"
+          },
+          "trackId": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AskOption"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/AskState"
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "askId",
+          "version",
+          "asker",
+          "question",
+          "options",
+          "state",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "AskState": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Open"
+                ]
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Answered"
+                ]
+              },
+              "reply": {
+                "$ref": "#/components/schemas/AskReply"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "reply"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Cancelled"
+                ]
+              },
+              "cancel": {
+                "$ref": "#/components/schemas/AskCancel"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "cancel"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AskCancel": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "supersededBy": {
+            "type": "string"
+          },
+          "cancelledAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason",
+          "cancelledAt"
+        ],
+        "additionalProperties": false
+      },
+      "AskReply": {
+        "properties": {
+          "via": {
+            "type": "string",
+            "enum": [
+              "board",
+              "firstmate",
+              "mate"
+            ]
+          },
+          "quote": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "selectedOptionId": {
+            "type": "string"
+          },
+          "answeredVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "answeredAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "via",
+          "quote",
+          "answeredVersion",
+          "answeredAt"
+        ],
+        "additionalProperties": false
+      },
+      "AskOption": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "tradeoff": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "tradeoff"
+        ],
+        "additionalProperties": false
+      },
+      "FirstmateLease": {
+        "properties": {
+          "leaseGen": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "holderId": {
+            "type": "string"
+          },
+          "sessionFile": {
+            "type": "string"
+          },
+          "acquiredAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "leaseGen",
+          "holderId",
+          "acquiredAt"
+        ],
+        "additionalProperties": false
+      },
+      "Assignment": {
+        "properties": {
+          "mateId": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "state": {
+            "$ref": "#/components/schemas/AssignmentState"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "type": "object",
+        "required": [
+          "mateId",
+          "generation",
+          "state",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "AssignmentState": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Managed"
+                ]
+              },
+              "handle": {
+                "$ref": "#/components/schemas/ManagedCliHandle"
+              },
+              "preset": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "handle"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Companion"
+                ]
+              },
+              "binding": {
+                "$ref": "#/components/schemas/HostBinding"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "binding"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Unbound"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "HostBinding": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CliHostBinding"
+          },
+          {
+            "$ref": "#/components/schemas/AppHostBinding"
+          }
+        ]
+      },
+      "AppHostBinding": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "CodexApp"
+                ]
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "threadId",
+              "cwd"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "AntigravityApp"
+                ]
+              },
+              "conversationId": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "conversationId",
+              "workspace"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "CliHostBinding": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Pi"
+                ]
+              },
+              "sessionFile": {
+                "type": "string"
+              },
+              "herdrTabId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "sessionFile"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "AgyCli"
+                ]
+              },
+              "herdrTabId": {
+                "type": "string"
+              },
+              "conversationId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "herdrTabId"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "ManagedCliHandle": {
+        "properties": {
+          "ownedByDaemon": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "binding": {
+            "$ref": "#/components/schemas/CliHostBinding"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ownedByDaemon",
+          "binding"
+        ],
+        "additionalProperties": false
+      },
+      "ContextPack": {
+        "properties": {
+          "mate": {
+            "$ref": "#/components/schemas/Mate"
+          },
+          "track": {
+            "$ref": "#/components/schemas/Track"
+          },
+          "callbackHint": {
+            "type": "string"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "heavyDecisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionContextItem"
+            }
+          },
+          "openAsks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ask"
+            }
+          },
+          "unresolvedFollowups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Followup"
+            }
+          },
+          "openCoords": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Coordination"
+            }
+          },
+          "openDelivers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Deliver"
+            }
+          },
+          "reworkObligations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Deliver"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "utf8BudgetBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32768
+          }
+        },
+        "type": "object",
+        "required": [
+          "mate",
+          "callbackHint",
+          "instruction",
+          "heavyDecisions",
+          "openAsks",
+          "unresolvedFollowups",
+          "openCoords",
+          "openDelivers",
+          "reworkObligations",
+          "truncated",
+          "utf8BudgetBytes"
+        ],
+        "additionalProperties": false
+      },
+      "DecisionContextItem": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Full"
+                ]
+              },
+              "decision": {
+                "$ref": "#/components/schemas/Decision"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "decision"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Summary"
+                ]
+              },
+              "decisionId": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "readRef": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "decisionId",
+              "summary",
+              "readRef"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Track": {
+        "properties": {
+          "trackId": {
+            "type": "string"
+          },
+          "mateId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "retired"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "trackId",
+          "mateId",
+          "title",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "Mate": {
+        "properties": {
+          "mateId": {
+            "type": "string"
+          },
+          "mandate": {
+            "type": "string"
+          },
+          "standing": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "ended"
+            ]
+          },
+          "continuity": {
+            "$ref": "#/components/schemas/MateContinuity"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mateId",
+          "mandate",
+          "standing",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "MateContinuity": {
+        "properties": {
+          "summary": {
+            "type": "string"
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "summary",
+          "refs"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceView": {
+        "properties": {
+          "workspaceId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "firstmateLease": {
+            "$ref": "#/components/schemas/FirstmateLease"
+          },
+          "firstmatePresence": {
+            "$ref": "#/components/schemas/StationPresence"
+          },
+          "firstmateWakes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WakeJob"
+            }
+          },
+          "mates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceMateView"
+            }
+          },
+          "asks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ask"
+            }
+          },
+          "followups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Followup"
+            }
+          },
+          "coords": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Coordination"
+            }
+          },
+          "delivers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Deliver"
+            }
+          },
+          "reworkObligations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Deliver"
+            }
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Notice"
+            }
+          },
+          "inbox": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxItem"
+            }
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WaitingItem"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "workspaceId",
+          "revision",
+          "firstmateWakes",
+          "mates",
+          "asks",
+          "followups",
+          "coords",
+          "delivers",
+          "reworkObligations",
+          "notices",
+          "inbox",
+          "waiting"
+        ],
+        "additionalProperties": false
+      },
+      "WaitingItem": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingUserAnswer"
+                ]
+              },
+              "askId": {
+                "type": "string"
+              },
+              "asker": {
+                "$ref": "#/components/schemas/Station"
+              },
+              "trackId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "askId",
+              "asker"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingFollowup"
+                ]
+              },
+              "followupId": {
+                "type": "string"
+              },
+              "askId": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/components/schemas/Station"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unclaimed",
+                  "in_progress"
+                ]
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "followupId",
+              "askId",
+              "owner",
+              "status",
+              "summary"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingFirstmateCoord"
+                ]
+              },
+              "coordId": {
+                "type": "string"
+              },
+              "requesterMateId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "coordId",
+              "requesterMateId",
+              "summary"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingFirstmateReview"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "mateId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "trackId",
+              "mateId"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingUserAcceptance"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "mateId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "trackId",
+              "mateId"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingMateEvidence"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "mateId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "trackId",
+              "mateId"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WaitingMateRework"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "mateId": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "trackId",
+              "mateId",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "InboxItem": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "AskWaitingUser"
+                ]
+              },
+              "askId": {
+                "type": "string"
+              },
+              "asker": {
+                "$ref": "#/components/schemas/Station"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "question": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "askId",
+              "asker",
+              "question"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "DeliverWaitingUser"
+                ]
+              },
+              "deliverId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "mateId": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "assumptions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "deliverId",
+              "trackId",
+              "mateId",
+              "body",
+              "assumptions"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WakeNeedsRelay"
+                ]
+              },
+              "wakeId": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/components/schemas/WakeTarget"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "wakeId",
+              "target",
+              "reason",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "WakeUnknownCheck"
+                ]
+              },
+              "wakeId": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/components/schemas/WakeTarget"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "queueId": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "wakeId",
+              "target",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "NoticeUnacked"
+                ]
+              },
+              "noticeId": {
+                "type": "string"
+              },
+              "trackId": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "noticeId",
+              "kind",
+              "summary"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "WorkspaceMateView": {
+        "properties": {
+          "mate": {
+            "$ref": "#/components/schemas/Mate"
+          },
+          "activeTrack": {
+            "$ref": "#/components/schemas/Track"
+          },
+          "retiredTracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Track"
+            }
+          },
+          "assignment": {
+            "$ref": "#/components/schemas/Assignment"
+          },
+          "presence": {
+            "$ref": "#/components/schemas/StationPresence"
+          },
+          "wakes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WakeJob"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "mate",
+          "retiredTracks",
+          "wakes"
+        ],
+        "additionalProperties": false
+      },
+      "OverviewResponse": {
+        "properties": {
+          "daemon": {
+            "$ref": "#/components/schemas/DaemonStatus"
+          },
+          "workspaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverviewWorkspaceEntry"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "daemon",
+          "workspaces"
+        ],
+        "additionalProperties": false
+      },
+      "OverviewWorkspaceEntry": {
+        "anyOf": [
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Ready"
+                ]
+              },
+              "workspaceId": {
+                "type": "string"
+              },
+              "rootPath": {
+                "type": "string"
+              },
+              "view": {
+                "$ref": "#/components/schemas/WorkspaceView"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "workspaceId",
+              "rootPath",
+              "view"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Unavailable"
+                ]
+              },
+              "workspaceId": {
+                "type": "string"
+              },
+              "rootPath": {
+                "type": "string"
+              },
+              "fault": {
+                "$ref": "#/components/schemas/FaultEncoded"
+              }
+            },
+            "type": "object",
+            "required": [
+              "_tag",
+              "workspaceId",
+              "rootPath",
+              "fault"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "DaemonStatus": {
+        "properties": {
+          "version": {
+            "type": "string",
+            "enum": [
+              "v1"
+            ]
+          },
+          "ok": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "pid": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "socketPath": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version",
+          "ok",
+          "pid",
+          "socketPath"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "securitySchemes": {}
+  },
+  "security": [],
+  "tags": [
+    {
+      "name": "Anchor REST API",
+      "description": "Pure JSON endpoints compatible with Swift OpenAPI code generation."
+    }
+  ]
+}
