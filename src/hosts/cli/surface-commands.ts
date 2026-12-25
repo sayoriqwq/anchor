@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { cwd as processCwd } from 'node:process'
 import { Array, Console, Effect, FileSystem, Option, Path, Record, Schema, String as Str } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
-import { Fault, Id as IdSchema, resolveAnchorPaths, Text, WorkspaceId as WorkspaceIdSchema } from '@/wire'
+import { Fault, Id as IdSchema, NatFromString, resolveAnchorPaths, Text, WorkspaceId as WorkspaceIdSchema } from '@/wire'
 import {
   buildPiArgsForPreset,
   discoverWorkspaceConfig,
@@ -285,6 +285,7 @@ const resolveHumanWorkspace = Effect.fn('hosts/cli/surface/resolveHumanWorkspace
 export const runOpenWorkspace = Effect.fn('hosts/cli/surface/runOpenWorkspace')(function* (options: {
   readonly workspaceArg: Option.Option<string>
   readonly presetArg: Option.Option<Id>
+  readonly sessionArg?: Option.Option<string> | undefined
   readonly dryRun: boolean
   readonly noAttach: boolean
   readonly cwd?: string | undefined
@@ -317,6 +318,8 @@ export const runOpenWorkspace = Effect.fn('hosts/cli/surface/runOpenWorkspace')(
   if (!options.dryRun) {
     yield* ensureDaemonRunning({
       herdrEnabled: effectiveHerdr.enabled,
+      loopbackEnabled: surfaceConfig.loopback?.enabled === true,
+      loopbackPort: surfaceConfig.loopback?.port,
     })
     const view = yield* withUdsClient(
       {
@@ -377,13 +380,22 @@ export const runOpenWorkspace = Effect.fn('hosts/cli/surface/runOpenWorkspace')(
   }
 
   const presetSnap = Option.getOrUndefined(resolvePresetOption(piPresets, selectedPresetId))
-  const piArgs = buildPiArgsForPreset(presetSnap)
+  const explicitSession = options.sessionArg !== undefined && Option.isSome(options.sessionArg) && Str.trim(options.sessionArg.value).length > 0
+    ? Str.trim(options.sessionArg.value)
+    : undefined
+  const piArgs = [
+    ...buildPiArgsForPreset(presetSnap),
+    ...(explicitSession !== undefined
+      ? ['--session', explicitSession]
+      : []),
+  ]
 
   const outcome = yield* terminalSurface.openOrFocusFirstmate({
     workspaceId: ws.workspaceId,
     workspaceRoot: ws.rootPath,
     piArgs,
     alreadyOnline,
+    explicitSessionFile: explicitSession,
     herdrSession,
     dryRun: options.dryRun,
     noAttach: options.noAttach,
@@ -409,13 +421,15 @@ export const openCmd = Command.make(
   {
     workspace: Argument.String('workspace').pipe(Argument.optional),
     preset: Flag.String('preset').pipe(Flag.withSchema(IdSchema), Flag.optional),
+    session: Flag.String('session').pipe(Flag.optional),
     dryRun: Flag.Boolean('dry-run').pipe(Flag.withDefault(false)),
     noAttach: Flag.Boolean('no-attach').pipe(Flag.withDefault(false)),
   },
-  ({ workspace, preset, dryRun, noAttach }) =>
+  ({ workspace, preset, session, dryRun, noAttach }) =>
     runOpenWorkspace({
       workspaceArg: workspace,
       presetArg: preset,
+      sessionArg: session,
       dryRun,
       noAttach,
     }),
@@ -452,6 +466,8 @@ export const crewCmd = Command.make(
 
       yield* ensureDaemonRunning({
         herdrEnabled: effectiveHerdr.enabled,
+        loopbackEnabled: surfaceConfig.loopback?.enabled === true,
+        loopbackPort: surfaceConfig.loopback?.port,
       })
 
       if (pretty || !tty.isTty) {
@@ -588,6 +604,63 @@ const configHerdrCmd = Command.make(
     }),
 )
 
+const configLoopbackCmd = Command.make(
+  'loopback',
+  {
+    mode: Argument.String('mode').pipe(Argument.optional),
+    enable: Flag.Boolean('enable').pipe(Flag.withDefault(false)),
+    disable: Flag.Boolean('disable').pipe(Flag.withDefault(false)),
+    port: Flag.String('port').pipe(Flag.withSchema(NatFromString), Flag.optional),
+  },
+  ({ mode, enable, disable, port }) =>
+    Effect.gen(function* () {
+      const modeVal = Option.getOrUndefined(mode)
+      if (modeVal !== undefined && modeVal !== 'on' && modeVal !== 'off') {
+        return yield* Fault.make({
+          code: 'INVALID_STATE',
+          message: `Invalid loopback mode "${modeVal}"; expected "on" or "off".`,
+        })
+      }
+      const wantsEnable = enable || modeVal === 'on'
+      const wantsDisable = disable || modeVal === 'off'
+      if (wantsEnable && wantsDisable) {
+        return yield* Fault.make({
+          code: 'INVALID_STATE',
+          message: 'Cannot specify both enable/on and disable/off.',
+        })
+      }
+      const requestedPort = Option.getOrUndefined(port)
+      if (requestedPort !== undefined && (requestedPort < 0 || requestedPort > 65535)) {
+        return yield* Fault.make({
+          code: 'INVALID_STATE',
+          message: `Invalid loopback port ${requestedPort}; expected 0..65535.`,
+        })
+      }
+      const paths = yield* resolveAnchorPaths().pipe(
+        Effect.mapError(err => Fault.make({ code: 'INTERNAL', message: err.message })),
+      )
+      const current = yield* loadSurfaceConfig(paths.configDir)
+      const nextEnabled = wantsEnable
+        ? true
+        : wantsDisable
+          ? false
+          : (current.loopback?.enabled ?? false)
+      const nextPort = requestedPort ?? current.loopback?.port
+      const file = yield* saveSurfaceConfig(paths.configDir, {
+        ...current,
+        loopback: {
+          enabled: nextEnabled,
+          ...(nextPort !== undefined
+            ? { port: nextPort }
+            : {}),
+        },
+      })
+      yield* Console.log(
+        `updated loopback enabled=${nextEnabled} port=${nextPort ?? 0} file=${file}`,
+      )
+    }),
+)
+
 const configRoleCmd = Command.make(
   'role',
   {
@@ -718,6 +791,7 @@ export const configCmd = Command.make('config').pipe(
   Command.withSubcommands([
     configShowCmd,
     configHerdrCmd,
+    configLoopbackCmd,
     configRoleCmd,
     configWorkspaceCmd,
   ]),

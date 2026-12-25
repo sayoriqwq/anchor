@@ -23,9 +23,17 @@ function resolveDaemonEntryScript() {
   return fileURLToPath(new URL('./daemon.js', import.meta.url))
 }
 
-function buildDaemonEnv(herdrEnabled: boolean): Readonly<Record<string, string | undefined>> {
+function buildDaemonEnv(options: {
+  readonly herdrEnabled: boolean
+  readonly loopbackEnabled: boolean
+  readonly loopbackPort?: number | undefined
+}): Readonly<Record<string, string | undefined>> {
   return {
-    ANCHOR_HERDR: herdrEnabled ? '1' : undefined,
+    ANCHOR_HERDR: options.herdrEnabled ? '1' : undefined,
+    ANCHOR_LOOPBACK: options.loopbackEnabled ? '1' : undefined,
+    ANCHOR_LOOPBACK_PORT: options.loopbackEnabled && options.loopbackPort !== undefined
+      ? `${options.loopbackPort}`
+      : undefined,
   }
 }
 
@@ -50,6 +58,8 @@ const prepareDaemonLaunch = Effect.fnUntraced(function* () {
 
 export interface EnsureDaemonOptions {
   readonly herdrEnabled?: boolean | undefined
+  readonly loopbackEnabled?: boolean | undefined
+  readonly loopbackPort?: number | undefined
 }
 
 export const ensureDaemonRunning = Effect.fn('hosts/cli/daemon/ensureDaemonRunning')(function* (
@@ -65,6 +75,12 @@ export const ensureDaemonRunning = Effect.fn('hosts/cli/daemon/ensureDaemonRunni
 
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const { daemonScript, paths } = yield* prepareDaemonLaunch()
+  const surface = yield* loadSurfaceConfig(paths.configDir).pipe(
+    Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
+  )
+  const herdrEnabled = options?.herdrEnabled ?? (surface.herdr?.enabled === true)
+  const loopbackEnabled = options?.loopbackEnabled ?? (surface.loopback?.enabled === true)
+  const loopbackPort = options?.loopbackPort ?? surface.loopback?.port
 
   yield* Effect.scoped(
     Effect.gen(function* () {
@@ -74,7 +90,11 @@ export const ensureDaemonRunning = Effect.fn('hosts/cli/daemon/ensureDaemonRunni
           stdin: 'ignore',
           stdout: 'ignore',
           stderr: 'ignore',
-          env: buildDaemonEnv(options?.herdrEnabled === true),
+          env: buildDaemonEnv({
+            herdrEnabled,
+            loopbackEnabled,
+            loopbackPort,
+          }),
           extendEnv: true,
         }),
       )
@@ -118,6 +138,8 @@ const daemonStartCmd = Command.make(
         Effect.orElseSucceed(() => EMPTY_SURFACE_CONFIG),
       )
       const herdrEnabled = surface.herdr?.enabled === true
+      const loopbackEnabled = surface.loopback?.enabled === true
+      const loopbackPort = surface.loopback?.port
 
       if (foreground) {
         const { daemonScript } = yield* prepareDaemonLaunch()
@@ -128,7 +150,11 @@ const daemonStartCmd = Command.make(
                 stdin: 'inherit',
                 stdout: 'inherit',
                 stderr: 'inherit',
-                env: buildDaemonEnv(herdrEnabled),
+                env: buildDaemonEnv({
+                  herdrEnabled,
+                  loopbackEnabled,
+                  loopbackPort,
+                }),
                 extendEnv: true,
               }),
             )
@@ -146,7 +172,11 @@ const daemonStartCmd = Command.make(
         return
       }
 
-      const res = yield* ensureDaemonRunning({ herdrEnabled })
+      const res = yield* ensureDaemonRunning({
+        herdrEnabled,
+        loopbackEnabled,
+        loopbackPort,
+      })
       yield* Console.log(
         `${res.started ? 'started' : 'already running'} version=${res.status.version} pid=${res.status.pid} socket=${res.status.socketPath}`,
       )

@@ -37,6 +37,7 @@ export interface OpenFirstmateSpec {
   readonly workspaceRoot: string
   readonly piArgs: ReadonlyArray<string>
   readonly alreadyOnline: boolean
+  readonly explicitSessionFile?: string | undefined
   readonly herdrSession?: string | undefined
   readonly dryRun?: boolean | undefined
   readonly noAttach?: boolean | undefined
@@ -514,7 +515,7 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
 
     const snapOpt = yield* fetchSnapshot(activeSession)
 
-    if (Option.isSome(snapOpt)) {
+    if (Option.isSome(snapOpt) && spec.explicitSessionFile === undefined) {
       const liveTabOpt = findLiveFirstmateTabInSnapshot(snapOpt.value, {
         workspaceRoot: spec.workspaceRoot,
       })
@@ -530,7 +531,7 @@ export const makeHerdrTerminalSurface = Effect.fn('hosts/surface/terminal/makeHe
       }
     }
 
-    if (spec.alreadyOnline) {
+    if (spec.alreadyOnline && spec.explicitSessionFile === undefined) {
       const focused = yield* focusStation({
         workspaceRoot: spec.workspaceRoot,
         displayAgent: 'firstmate',

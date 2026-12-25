@@ -43,6 +43,7 @@ type ExtensionModeConfig
     readonly mode: 'firstmate'
     readonly workspaceId: WorkspaceId
     readonly holderId: string | undefined
+    readonly forceTakeover: boolean
   }
   | {
     readonly mode: 'mate'
@@ -66,10 +67,15 @@ const readExplicitExtensionConfig: Effect.Effect<
 
   if (Option.isSome(roleOpt) && roleOpt.value === 'firstmate') {
     const holderOpt = yield* Config.option(Config.String('ANCHOR_HOLDER_ID'))
+    const takeoverOpt = yield* Config.option(Config.String('ANCHOR_TAKEOVER'))
+    const takeoverRaw = Option.isSome(takeoverOpt)
+      ? String.toLowerCase(String.trim(takeoverOpt.value))
+      : ''
     return Option.some<ExtensionModeConfig>({
       mode: 'firstmate',
       workspaceId,
       holderId: Option.getOrUndefined(holderOpt),
+      forceTakeover: takeoverRaw === '1' || takeoverRaw === 'true',
     })
   }
 
@@ -133,7 +139,9 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
 
   let activeFiber: Fiber.Fiber<void, never> | undefined
   let lifecycleQueue: Promise<void> = Promise.resolve()
+  let presenceQueue: Promise<void> = Promise.resolve()
   let activeToken = 0
+  let explicitlyReleased = false
   let activeToolContext: Option.Option<ActivePiToolContext> = Option.none()
 
   const initialCfg = runtime.runSync(
@@ -346,36 +354,39 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
   pi.registerCommand('release', {
     description: 'Release active Anchor Firstmate lease and switch this session to read-only Observer',
     handler: (_args, ctx) => {
-      lifecycleQueue = lifecycleQueue.then(() =>
-        runtime.runPromise(
-          Effect.gen(function* () {
-            const currentOpt = activeToolContext
-            if (Option.isNone(currentOpt) || currentOpt.value.role._tag !== 'Firstmate') {
-              ctx.ui.notify('当前会话未持有 Firstmate 租约。', 'info')
-              return
-            }
-            const prev = currentOpt.value
-            const running = activeFiber
-            activeFiber = undefined
-            activeToken += 1
-            const observerRole: PiToolRole = { _tag: 'Observer' }
-            activeToolContext = Option.some({
-              ...prev,
-              role: observerRole,
-            })
-            syncAnchorActiveTools(pi, registeredTools, observerRole)
-            if (running !== undefined)
-              yield* Fiber.interrupt(running).pipe(Effect.orElseSucceed(() => undefined))
-            yield* Effect.promise(() =>
-              Promise.all([
-                releaseFirstmateLeaseIfHeld(prev),
-                clearHerdrLabelIfActive(prev),
-              ]),
-            )
-            ctx.ui.notify(`已退租 ${prev.workspaceId} Firstmate，当前会话切换为只读 Observer。`, 'info')
-          }),
-        ),
-      )
+      lifecycleQueue = lifecycleQueue
+        .then(() =>
+          runtime.runPromise(
+            Effect.gen(function* () {
+              const currentOpt = activeToolContext
+              if (Option.isNone(currentOpt) || currentOpt.value.role._tag !== 'Firstmate') {
+                ctx.ui.notify('当前会话未持有 Firstmate 租约。', 'info')
+                return
+              }
+              const prev = currentOpt.value
+              explicitlyReleased = true
+              const running = activeFiber
+              activeFiber = undefined
+              activeToken += 1
+              const observerRole: PiToolRole = { _tag: 'Observer' }
+              activeToolContext = Option.some({
+                ...prev,
+                role: observerRole,
+              })
+              syncAnchorActiveTools(pi, registeredTools, observerRole)
+              if (running !== undefined)
+                yield* Fiber.interrupt(running).pipe(Effect.orElseSucceed(() => undefined))
+              yield* Effect.promise(() =>
+                Promise.all([
+                  releaseFirstmateLeaseIfHeld(prev),
+                  clearHerdrLabelIfActive(prev),
+                ]),
+              )
+              ctx.ui.notify(`已退租 ${prev.workspaceId} Firstmate，当前会话切换为只读 Observer。`, 'info')
+            }),
+          ),
+        )
+        .then(() => undefined, () => undefined)
       return lifecycleQueue
     },
   })
@@ -429,14 +440,18 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
                 yield* client.rest.workspaceOpen({
                   payload: { rootPath },
                 })
+                const sessionFileOpt = decodeTextOption(ctx.sessionManager.getSessionFile())
                 if (baseCtx.role._tag === 'Firstmate') {
                   const currentLeaseGen = baseCtx.role.leaseGen
                   const currentViewOpt = yield* client.rest.view({
                     params: { workspaceId: baseCtx.workspaceId },
                   }).pipe(Effect.option)
+                  const existingLease = Option.isSome(currentViewOpt)
+                    ? currentViewOpt.value.firstmateLease
+                    : undefined
                   if (
-                    Option.isSome(currentViewOpt)
-                    && currentViewOpt.value.firstmateLease?.leaseGen === currentLeaseGen
+                    existingLease?.leaseGen === currentLeaseGen
+                    && (Option.isNone(sessionFileOpt) || existingLease.sessionFile === sessionFileOpt.value)
                   ) {
                     return { _tag: 'AlreadyHeld' as const, leaseGen: currentLeaseGen }
                   }
@@ -445,7 +460,14 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
                 const holderId = yield* decodeText(resolvedHolder)
                 const acquired = yield* client.rest.leaseAcquire({
                   params: { workspaceId: baseCtx.workspaceId },
-                  payload: { opId, holderId, takeover: true },
+                  payload: {
+                    opId,
+                    holderId,
+                    ...(Option.isSome(sessionFileOpt)
+                      ? { sessionFile: sessionFileOpt.value }
+                      : {}),
+                    takeover: true,
+                  },
                 })
                 if (!acquired.acquired)
                   return { _tag: 'Failed' as const, message: `未能接管 Firstmate 租约（当前持有者：${acquired.yieldedTo ?? 'unknown'}）。` }
@@ -469,6 +491,7 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
             }
 
             if (leaseOutcome._tag === 'Acquired') {
+              explicitlyReleased = false
               const running = activeFiber
               activeFiber = undefined
               const myToken = ++activeToken
@@ -514,12 +537,13 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
               ctx.ui.notify(`Anchor: ${warn}`, 'warning')
           }),
         ),
-      )
+      ).then(() => undefined, () => undefined)
       return lifecycleQueue
     },
   })
 
   pi.on('session_start', (_event, ctx: ExtensionContext) => {
+    explicitlyReleased = false
     lifecycleQueue = lifecycleQueue
       .then(() => interruptActive())
       .then(() => {
@@ -575,6 +599,9 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
                 const currentViewOpt = yield* client.rest.view({
                   params: { workspaceId: cfg.workspaceId },
                 }).pipe(Effect.option)
+                const anotherHolderBusy = Option.isSome(currentViewOpt)
+                  && currentViewOpt.value.firstmateLease !== undefined
+                  && currentViewOpt.value.firstmatePresence?.status === 'busy'
                 const anotherHolderOnline = Option.isSome(currentViewOpt)
                   && currentViewOpt.value.firstmateLease !== undefined
                   && (
@@ -583,9 +610,17 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
                   )
                 const opId = yield* makeUniqueOpId(`pi-fm-lease-${cfg.workspaceId}`)
                 const holderId = yield* decodeText(resolvedHolder)
+                const sessionFileOpt = decodeTextOption(ctx.sessionManager.getSessionFile())
                 const acquired = yield* client.rest.leaseAcquire({
                   params: { workspaceId: cfg.workspaceId },
-                  payload: { opId, holderId, takeover: !anotherHolderOnline },
+                  payload: {
+                    opId,
+                    holderId,
+                    ...(Option.isSome(sessionFileOpt)
+                      ? { sessionFile: sessionFileOpt.value }
+                      : {}),
+                    takeover: !anotherHolderBusy && (cfg.forceTakeover || !anotherHolderOnline),
+                  },
                 })
                 if (acquired.acquired) {
                   const fmClient = yield* makeScopedAnchorUdsClient({
@@ -734,7 +769,19 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
           )
           return Option.some(bgEffect)
         }).pipe(
-          Effect.tapError(err => Effect.logError(`Anchor Pi extension startup failed: ${globalThis.String(err)}`)),
+          Effect.tapError((err) => {
+            if (activeToken === myToken) {
+              activeToolContext = Option.none()
+              syncAnchorActiveTools(pi, registeredTools, undefined)
+            }
+            if (initialMode === 'firstmate') {
+              ctx.ui.notify(
+                'Anchor Firstmate 连接或抢占租约失败，请检查并重启本地 anchor daemon。',
+                'error',
+              )
+            }
+            return Effect.logError(`Anchor Pi extension startup failed: ${globalThis.String(err)}`)
+          }),
           Effect.orElseSucceed(() => Option.none<Effect.Effect<void, never, never>>()),
         )
 
@@ -743,12 +790,158 @@ export default function anchorPiExtension(pi: ExtensionAPI, options?: AnchorPiEx
             activeFiber = runtime.runFork(bgOpt.value)
         })
       })
+      .then(() => undefined, () => undefined)
     return lifecycleQueue
+  })
+
+  const reportLivePresence = (status: 'online' | 'busy'): void => {
+    if (Option.isNone(activeToolContext))
+      return
+    const current = activeToolContext.value
+    if (current.role._tag === 'Observer')
+      return
+    const snapshotToken = activeToken
+    const caller = current.role._tag === 'Firstmate'
+      ? { _tag: 'Firstmate' as const, leaseGen: current.role.leaseGen }
+      : { _tag: 'Mate' as const, mateId: current.role.mateId, generation: current.role.generation }
+    presenceQueue = presenceQueue
+      .then(() => {
+        if (activeToken !== snapshotToken)
+          return Promise.resolve()
+        return runtime
+          .runPromise(
+            Effect.scoped(
+              Effect.gen(function* () {
+                const client = yield* makeScopedAnchorUdsClient({
+                  socketPath: current.socketPath,
+                  caller,
+                })
+                yield* client.rest.presenceReport({
+                  params: { workspaceId: current.workspaceId },
+                  payload: { status },
+                })
+              }),
+            ).pipe(
+              Effect.timeoutOption('1500 millis'),
+              Effect.orElseSucceed(() => undefined),
+            ),
+          )
+          .then(() => undefined, () => undefined)
+      })
+      .then(() => undefined, () => undefined)
+  }
+
+  pi.on('before_agent_start', (_event, ctx: ExtensionContext) => {
+    if (
+      initialMode !== 'firstmate'
+      || explicitlyReleased
+      || Option.isNone(activeToolContext)
+      || activeToolContext.value.role._tag !== 'Observer'
+    ) {
+      return
+    }
+    lifecycleQueue = lifecycleQueue
+      .then(() =>
+        runtime.runPromise(
+          Effect.gen(function* () {
+            if (
+              explicitlyReleased
+              || Option.isNone(activeToolContext)
+              || activeToolContext.value.role._tag !== 'Observer'
+            ) {
+              return
+            }
+            const baseCtx = activeToolContext.value
+            const reacquireOutcome = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const client = yield* makeScopedAnchorUdsClient({
+                  socketPath: baseCtx.socketPath,
+                  caller: { _tag: 'Board' },
+                })
+                const view = yield* client.rest.view({
+                  params: { workspaceId: baseCtx.workspaceId },
+                })
+                if (view.firstmatePresence?.status === 'busy')
+                  return Option.none<Generation>()
+                const opId = yield* makeUniqueOpId(`pi-fm-auto-${baseCtx.workspaceId}`)
+                const holderId = yield* decodeText(
+                  baseCtx.holderIdHint
+                  ?? `pi-firstmate-${baseCtx.workspaceId}-${ctx.sessionManager.getSessionFile() ?? pid}`,
+                )
+                const sessionFileOpt = decodeTextOption(ctx.sessionManager.getSessionFile())
+                const acquired = yield* client.rest.leaseAcquire({
+                  params: { workspaceId: baseCtx.workspaceId },
+                  payload: {
+                    opId,
+                    holderId,
+                    ...(Option.isSome(sessionFileOpt)
+                      ? { sessionFile: sessionFileOpt.value }
+                      : {}),
+                    takeover: true,
+                  },
+                })
+                if (!acquired.acquired)
+                  return Option.none<Generation>()
+                const fmClient = yield* makeScopedAnchorUdsClient({
+                  socketPath: baseCtx.socketPath,
+                  caller: { _tag: 'Firstmate', leaseGen: acquired.lease.leaseGen },
+                })
+                yield* fmClient.rest.presenceReport({
+                  params: { workspaceId: baseCtx.workspaceId },
+                  payload: { status: 'online' },
+                }).pipe(Effect.orElseSucceed(() => undefined))
+                return Option.some(acquired.lease.leaseGen)
+              }),
+            ).pipe(
+              Effect.timeoutOption('1500 millis'),
+              Effect.orElseSucceed(() => Option.none<Option.Option<Generation>>()),
+            )
+
+            if (Option.isNone(reacquireOutcome) || Option.isNone(reacquireOutcome.value))
+              return
+
+            const leaseGen = reacquireOutcome.value.value
+            const running = activeFiber
+            activeFiber = undefined
+            const myToken = ++activeToken
+            if (running !== undefined)
+              yield* Fiber.interrupt(running).pipe(Effect.orElseSucceed(() => undefined))
+
+            const firstmateRole: PiToolRole = { _tag: 'Firstmate', leaseGen }
+            const nextToolCtx: ActivePiToolContext = {
+              ...baseCtx,
+              role: firstmateRole,
+            }
+            activeToolContext = Option.some(nextToolCtx)
+            syncAnchorActiveTools(pi, registeredTools, firstmateRole)
+            activeFiber = runtime.runFork(
+              buildFirstmateSubscriptionEffect({
+                toolCtx: nextToolCtx,
+                leaseGen,
+                myToken,
+                ctx,
+                workspaceRoot: baseCtx.workspaceRoot,
+              }),
+            )
+          }),
+        ),
+      )
+      .then(() => undefined, () => undefined)
+    return lifecycleQueue
+  })
+
+  pi.on('agent_start', () => {
+    reportLivePresence('busy')
+  })
+
+  pi.on('agent_settled', () => {
+    reportLivePresence('online')
   })
 
   pi.on('session_shutdown', () => {
     lifecycleQueue = lifecycleQueue
       .then(() => interruptActive())
+      .then(() => presenceQueue)
       .then(() => runtime.dispose().then(() => undefined, () => undefined))
     return lifecycleQueue
   })

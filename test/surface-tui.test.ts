@@ -1541,5 +1541,251 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
         const pluginFiles = yield* fs.readDirectory(pluginDir)
         expect(pluginFiles).toEqual(['herdr-plugin.toml'])
       }))
+
+    it.effect('persists lease sessionFile, tracks busy/online turns, honors ANCHOR_TAKEOVER, and forwards open --session', () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const sandbox = yield* fs.makeTempDirectoryScoped({ prefix: 'anchor-handoff-contract-' })
+        const runtimeDir = path.join(sandbox, 'runtime')
+        const configHome = path.join(sandbox, 'config')
+        const configDir = path.join(configHome, 'anchor')
+        const wsRoot = path.join(sandbox, 'ws-handoff')
+        yield* fs.makeDirectory(path.join(wsRoot, '.anchor'), { recursive: true })
+        yield* fs.makeDirectory(configDir, { recursive: true })
+        const wsId = yield* decodeWs('handoff')
+        yield* fs.writeFileString(path.join(wsRoot, '.anchor', 'config.json'), `{"workspaceId":"${wsId}"}`)
+        yield* fs.writeFileString(
+          path.join(configDir, SURFACE_CONFIG_FILENAME),
+          `{"herdr":{"enabled":true},"workspaces":{"${wsId}":{"rootPath":"${wsRoot}"}}}`,
+        )
+
+        const paths: AnchorRuntimePaths = {
+          runtimeDir,
+          socketPath: path.join(runtimeDir, 'anchor.sock'),
+          lockPath: path.join(runtimeDir, 'daemon.lock'),
+          workspacesFile: path.join(runtimeDir, 'workspaces.json'),
+        }
+        const daemonScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(daemonScope, Exit.void))
+        yield* Layer.buildWithScope(
+          makeAnchorDaemonLayer({
+            paths,
+            deliveryPort: makeHostDeliveryPort({
+              runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+              herdrEnabled: false,
+            }),
+          }),
+          daemonScope,
+        )
+
+        const env1 = Layer.succeed(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnv({
+            env: {
+              ANCHOR_RUNTIME: runtimeDir,
+              XDG_CONFIG_HOME: configHome,
+              ANCHOR_WORKSPACE: wsId,
+              ANCHOR_ROLE: 'firstmate',
+            },
+          }),
+        )
+        const session1 = path.join(sandbox, 'fm-1.jsonl')
+        const host1 = makeFakePiHost({ cwd: wsRoot, sessionFile: session1 })
+        const spy1 = makeMemoryTerminalSurface({ enabled: false })
+        anchorPiExtension(host1.pi, { surface: spy1.surface, extraLayer: env1 })
+        yield* Effect.addFinalizer(() =>
+          host1.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
+        )
+        yield* host1.emit('session_start')
+
+        const board = yield* makeScopedAnchorUdsClient({
+          socketPath: paths.socketPath,
+          caller: { _tag: 'Board' },
+        })
+        const view1 = yield* board.rest.view({
+          params: { workspaceId: wsId },
+        })
+        expect(view1.firstmateLease?.sessionFile).toBe(session1)
+        expect(view1.firstmatePresence?.status).toBe('online')
+
+        yield* host1.emit('agent_start')
+        let seenBusy = false
+        for (let i = 0; i < 40; i++) {
+          const v = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          if (v.firstmatePresence?.status === 'busy') {
+            seenBusy = true
+            break
+          }
+          yield* Effect.sleep('25 millis')
+        }
+        expect(seenBusy).toBe(true)
+
+        yield* host1.emit('agent_settled')
+        let seenOnlineAgain = false
+        for (let i = 0; i < 40; i++) {
+          const v = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          if (v.firstmatePresence?.status === 'online') {
+            seenOnlineAgain = true
+            break
+          }
+          yield* Effect.sleep('25 millis')
+        }
+        expect(seenOnlineAgain).toBe(true)
+
+        const envTakeover = Layer.succeed(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnv({
+            env: {
+              ANCHOR_RUNTIME: runtimeDir,
+              XDG_CONFIG_HOME: configHome,
+              ANCHOR_WORKSPACE: wsId,
+              ANCHOR_ROLE: 'firstmate',
+              ANCHOR_TAKEOVER: '1',
+            },
+          }),
+        )
+        const session2 = path.join(sandbox, 'fm-2.jsonl')
+        const host2 = makeFakePiHost({ cwd: wsRoot, sessionFile: session2 })
+        const spy2 = makeMemoryTerminalSurface({ enabled: false })
+        anchorPiExtension(host2.pi, { surface: spy2.surface, extraLayer: envTakeover })
+        yield* Effect.addFinalizer(() =>
+          host2.emit('session_shutdown').pipe(Effect.orElseSucceed(() => undefined)),
+        )
+        yield* host2.emit('session_start')
+
+        const view2 = yield* board.rest.view({
+          params: { workspaceId: wsId },
+        })
+        expect(view2.firstmateLease?.sessionFile).toBe(session2)
+        expect(view2.firstmateLease?.leaseGen).toBeGreaterThan(view1.firstmateLease!.leaseGen)
+
+        // Wait for host1 to settle into Observer after losing its SSE stream.
+        for (let i = 0; i < 40; i++) {
+          if (!host1.getActiveTools().includes('anchor_wake'))
+            break
+          yield* Effect.sleep('25 millis')
+        }
+        expect(host1.getActiveTools().includes('anchor_wake')).toBe(false)
+
+        // While host2 is busy, host1 before_agent_start must NOT steal the lease.
+        yield* host2.emit('agent_start')
+        for (let i = 0; i < 40; i++) {
+          const v = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          if (v.firstmatePresence?.status === 'busy')
+            break
+          yield* Effect.sleep('25 millis')
+        }
+        yield* host1.emit('before_agent_start')
+        const viewWhileBusy = yield* board.rest.view({
+          params: { workspaceId: wsId },
+        })
+        expect(viewWhileBusy.firstmateLease?.leaseGen).toBe(view2.firstmateLease!.leaseGen)
+        expect(host1.getActiveTools().includes('anchor_wake')).toBe(false)
+
+        // Once host2 settles back to online (idle), host1 silently reacquires Firstmate on before_agent_start.
+        yield* host2.emit('agent_settled')
+        for (let i = 0; i < 40; i++) {
+          const v = yield* board.rest.view({
+            params: { workspaceId: wsId },
+          })
+          if (v.firstmatePresence?.status === 'online')
+            break
+          yield* Effect.sleep('25 millis')
+        }
+        yield* host1.emit('before_agent_start')
+        const viewReacquired = yield* board.rest.view({
+          params: { workspaceId: wsId },
+        })
+        expect(viewReacquired.firstmateLease?.leaseGen).toBeGreaterThan(view2.firstmateLease!.leaseGen)
+        expect(viewReacquired.firstmateLease?.sessionFile).toBe(session1)
+        expect(host1.getActiveTools().includes('anchor_wake')).toBe(true)
+
+        // Explicit /release must NOT auto-reacquire on before_agent_start.
+        yield* Effect.promise(() => host1.commands.release!.handler('', host1.ctx))
+        expect(host1.getActiveTools().includes('anchor_wake')).toBe(false)
+        yield* host1.emit('before_agent_start')
+        expect(host1.getActiveTools().includes('anchor_wake')).toBe(false)
+
+        // Explicit /takeover restores Firstmate lease cleanly.
+        yield* Effect.promise(() => host1.commands.takeover!.handler('keep', host1.ctx))
+        expect(host1.getActiveTools().includes('anchor_wake')).toBe(true)
+        const viewAfterTakeover = yield* board.rest.view({
+          params: { workspaceId: wsId },
+        })
+        const leaseIdemOpId = yield* decodeOpId('op-lease-session-idem')
+        const holderText = yield* decodeText(viewAfterTakeover.firstmateLease!.holderId)
+        const session3 = yield* decodeText(path.join(sandbox, 'fm-3.jsonl'))
+        const session4 = yield* decodeText(path.join(sandbox, 'fm-4.jsonl'))
+        const updatedLease = yield* board.rest.leaseAcquire({
+          params: { workspaceId: wsId },
+          payload: {
+            opId: leaseIdemOpId,
+            holderId: holderText,
+            sessionFile: session3,
+            takeover: false,
+          },
+        })
+        expect(updatedLease.acquired).toBe(true)
+        expect(updatedLease.lease.sessionFile).toBe(session3)
+        expect(updatedLease.revision).toBeGreaterThan(viewAfterTakeover.revision)
+
+        const replayedLease = yield* board.rest.leaseAcquire({
+          params: { workspaceId: wsId },
+          payload: {
+            opId: leaseIdemOpId,
+            holderId: holderText,
+            sessionFile: session3,
+            takeover: false,
+          },
+        })
+        expect(replayedLease.revision).toBe(updatedLease.revision)
+        expect(replayedLease.lease.sessionFile).toBe(session3)
+
+        const mismatchExit = yield* Effect.exit(
+          board.rest.leaseAcquire({
+            params: { workspaceId: wsId },
+            payload: {
+              opId: leaseIdemOpId,
+              holderId: holderText,
+              sessionFile: session4,
+              takeover: false,
+            },
+          }),
+        )
+        expect(Exit.isFailure(mismatchExit)).toBe(true)
+
+        const openSpy = makeMemoryTerminalSurface({ enabled: true })
+        yield* runOpenWorkspace({
+          workspaceArg: Option.some(wsId),
+          presetArg: Option.none(),
+          sessionArg: Option.some(session2),
+          dryRun: true,
+          noAttach: true,
+          cwd: wsRoot,
+        }).pipe(
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromEnv({
+              env: { ANCHOR_RUNTIME: runtimeDir, XDG_CONFIG_HOME: configHome },
+            }),
+          ),
+          Effect.provideService(TerminalSurface, openSpy.surface),
+          Effect.provideService(CliTty, { isTty: false }),
+          Effect.provideService(CliSurfacePrompt, {
+            select: () => Effect.succeedNone,
+          }),
+        )
+        expect(openSpy.opened.length).toBe(1)
+        expect(openSpy.opened[0]?.explicitSessionFile).toBe(session2)
+        expect(openSpy.opened[0]?.piArgs).toContain('--session')
+        expect(openSpy.opened[0]?.piArgs).toContain(session2)
+      }))
   })
 })

@@ -24,6 +24,16 @@ const SurfaceHerdrConfig = Schema.Struct({
   session: opt(Text),
 })
 
+const SurfaceLoopbackPort = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(0),
+  Schema.isLessThanOrEqualTo(65535),
+)
+
+const SurfaceLoopbackConfig = Schema.Struct({
+  enabled: Schema.Boolean,
+  port: opt(SurfaceLoopbackPort),
+})
+
 const SurfaceRolesConfig = Schema.Struct({
   firstmate: opt(IdSchema),
   mate: opt(IdSchema),
@@ -31,6 +41,7 @@ const SurfaceRolesConfig = Schema.Struct({
 
 export const SurfaceConfig = Schema.Struct({
   herdr: opt(SurfaceHerdrConfig),
+  loopback: opt(SurfaceLoopbackConfig),
   roles: opt(SurfaceRolesConfig),
   workspaces: Schema.Record(WorkspaceIdSchema, SurfaceWorkspaceEntry),
 })
@@ -308,6 +319,9 @@ export const initializeWorkspace = Effect.fn('hosts/surface/config/initializeWor
   yield* saveSurfaceConfig(options.configDir, {
     ...(nextHerdr !== undefined
       ? { herdr: nextHerdr }
+      : {}),
+    ...(currentSurface.loopback !== undefined
+      ? { loopback: currentSurface.loopback }
       : {}),
     ...(currentSurface.roles !== undefined
       ? { roles: currentSurface.roles }
