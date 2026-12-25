@@ -163,6 +163,7 @@ export const prepareDeliverSubmit = Effect.fn('core/delivers/prepareDeliverSubmi
       wakeId,
       target: wakeTarget,
       cause: { _tag: 'DeliverSubmit', deliverId: deliver.deliverId, auditSeq: input.auditSeq },
+      authority: 'context-only',
       message,
       urgent: false,
       status: { _tag: 'Queued' },
@@ -272,6 +273,9 @@ export const prepareDeliverEvidenceRequest = Effect.fn('core/delivers/prepareDel
       wakeId,
       target: wakeTarget,
       cause: { _tag: 'DeliverEvidence', deliverId: input.deliver.deliverId, auditSeq: input.auditSeq },
+      authority: (via === 'board' || input.quote !== undefined)
+        ? 'has-user-quote'
+        : 'context-only',
       message,
       urgent: false,
       status: { _tag: 'Queued' },
@@ -358,6 +362,7 @@ export const prepareDeliverEvidenceProvide = Effect.fn('core/delivers/prepareDel
       wakeId,
       target: wakeTarget,
       cause: { _tag: 'DeliverEvidence', deliverId: input.deliver.deliverId, auditSeq: input.auditSeq },
+      authority: 'context-only',
       message,
       urgent: false,
       status: { _tag: 'Queued' },
@@ -533,6 +538,9 @@ export const prepareDeliverSettle = Effect.fn('core/delivers/prepareDeliverSettl
         wakeId,
         target: wakeTarget,
         cause: { _tag: 'DeliverSettle', deliverId: input.deliver.deliverId, auditSeq: input.auditSeq },
+        authority: (via === 'board' || input.verdict.quote !== undefined)
+          ? 'has-user-quote'
+          : 'context-only',
         message,
         urgent: false,
         status: { _tag: 'Queued' },

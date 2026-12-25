@@ -1,7 +1,7 @@
 import type { PresetResolver } from './presets'
 import type { WorkspaceRuntime } from './workspaces'
 import type { WorkspaceStore } from '@/storage/store'
-import type { ManagedLifecyclePort } from '@/wake/ports'
+import type { AppProvisionPort, ManagedLifecyclePort } from '@/wake/ports'
 import type {
   Assignment,
   AssignmentAttachPayload,
@@ -11,8 +11,12 @@ import type {
   AssignmentTarget,
   Caller,
   DispatchInput,
+  HostBinding,
+  Id,
   ManagedCliHandle,
   MateId,
+  PresetModelSnapshot,
+  Text,
   WorkspaceId,
 } from '@/wire'
 import { Array, Effect, Option } from 'effect'
@@ -35,49 +39,127 @@ import {
   Fault,
 } from '@/wire'
 
-function releasePreparedOnAbort(lifecycle: ManagedLifecyclePort, handle: ManagedCliHandle) {
-  return lifecycle.release(handle).pipe(
-    Effect.tapError(err => Effect.logWarning(`Failed to release prepared managed handle after abort: ${err.message}`)),
-    Effect.orElseSucceed(() => undefined),
-  )
+interface PreparedTarget {
+  readonly target: AssignmentTarget
+  readonly binding: HostBinding
+  readonly markTransferred: () => void
 }
 
-interface PreparedManagedState {
-  readonly handle: ManagedCliHandle
-  transferred: boolean
+function isAppPreset(preset: Option.Option<PresetModelSnapshot>): preset is Option.Some<PresetModelSnapshot> {
+  return Option.isSome(preset)
+    && (preset.value.host === 'CodexApp' || preset.value.host === 'AntigravityApp')
 }
 
-const acquireManagedHandle = Effect.fn('daemon/assignments/acquireManagedHandle')(function* (
+function acquireCheckedResource<T>(
   store: WorkspaceStore,
-  lifecycle: ManagedLifecyclePort,
-  input: DispatchInput,
+  prepare: Effect.Effect<T, Fault>,
+  bindingOf: (value: T) => HostBinding,
+  cleanup: (value: T) => Effect.Effect<void, Fault>,
+  label: string,
 ) {
-  return yield* Effect.acquireRelease(
-    lifecycle.prepare(input).pipe(
-      Effect.map((handle): PreparedManagedState => ({
-        handle,
-        transferred: false,
-      })),
+  return Effect.acquireRelease(
+    prepare.pipe(
+      Effect.map(value => ({ value, transferred: false })),
     ),
     state =>
       state.transferred
         ? Effect.void
         : store
-            .findActiveAssignmentBySession(hostSessionKey(state.handle.binding))
+            .findActiveAssignmentBySession(hostSessionKey(bindingOf(state.value)))
             .pipe(
               Effect.flatMap(activeOwner =>
                 Option.isSome(activeOwner)
                   ? Effect.void
-                  : releasePreparedOnAbort(lifecycle, state.handle),
+                  : cleanup(state.value).pipe(
+                      Effect.tapError(err => Effect.logWarning(`Failed to clean up prepared ${label} after abort: ${err.message}`)),
+                      Effect.orElseSucceed(() => undefined),
+                    ),
               ),
               Effect.tapError(err =>
                 Effect.logWarning(
-                  `Skipped releasing prepared handle after abort because active-session lookup failed: ${err.message}`,
+                  `Skipped cleaning up prepared ${label} after abort because active-session lookup failed: ${err.message}`,
                 ),
               ),
               Effect.orElseSucceed(() => undefined),
             ),
   )
+}
+
+const acquireProvisionedTarget = Effect.fn('daemon/assignments/acquireProvisionedTarget')(function* (input: {
+  readonly ws: WorkspaceRuntime
+  readonly workspaceId: WorkspaceId
+  readonly mateId: MateId
+  readonly instruction: Text
+  readonly preset?: Id | undefined
+  readonly verbLabel: string
+  readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+  readonly appProvisionOpt: Option.Option<AppProvisionPort>
+  readonly presetResolver: PresetResolver
+}): Effect.fn.Return<PreparedTarget, Fault, import('effect').Scope.Scope> {
+  const presetOpt = input.preset !== undefined
+    ? yield* input.presetResolver.getPreset(input.preset)
+    : Option.none<PresetModelSnapshot>()
+
+  if (isAppPreset(presetOpt)) {
+    if (Option.isNone(input.appProvisionOpt)) {
+      return yield* Fault.make({
+        code: 'UNAVAILABLE',
+        message: `${input.verbLabel} for ${presetOpt.value.host} requires a configured AppProvisionPort.`,
+      })
+    }
+    const provision = input.appProvisionOpt.value
+    const activeTrackOpt = yield* input.ws.store.getActiveTrackByMate(input.mateId)
+    const title = Option.isSome(activeTrackOpt)
+      ? `[Anchor] ${input.mateId}: ${activeTrackOpt.value.title}`
+      : `[Anchor] ${input.mateId}`
+    const state = yield* acquireCheckedResource<HostBinding>(
+      input.ws.store,
+      provision.prepare({
+        workspaceId: input.workspaceId,
+        workspaceRoot: input.ws.rootPath,
+        mateId: input.mateId,
+        title,
+        preset: presetOpt.value,
+      }),
+      binding => binding,
+      binding => provision.abort(binding),
+      'app session',
+    )
+    return {
+      target: { _tag: 'Companion', binding: state.value },
+      binding: state.value,
+      markTransferred: () => {
+        state.transferred = true
+      },
+    }
+  }
+
+  if (Option.isNone(input.lifecycleOpt)) {
+    return yield* Fault.make({
+      code: 'UNAVAILABLE',
+      message: `${input.verbLabel} requires a configured ManagedLifecyclePort.`,
+    })
+  }
+  const lifecycle = input.lifecycleOpt.value
+  const dispatchInput: DispatchInput = input.preset !== undefined
+    ? { mateId: input.mateId, instruction: input.instruction, preset: input.preset }
+    : { mateId: input.mateId, instruction: input.instruction }
+  const state = yield* acquireCheckedResource<ManagedCliHandle>(
+    input.ws.store,
+    lifecycle.prepare(dispatchInput),
+    handle => handle.binding,
+    handle => lifecycle.release(handle),
+    'managed handle',
+  )
+  return {
+    target: input.preset !== undefined
+      ? { _tag: 'Managed', handle: state.value, preset: input.preset }
+      : { _tag: 'Managed', handle: state.value },
+    binding: state.value.binding,
+    markTransferred: () => {
+      state.transferred = true
+    },
+  }
 })
 
 export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssignmentDispatch')(function* (input: {
@@ -87,9 +169,10 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
   readonly caller: Option.Option<Caller>
   readonly payload: AssignmentDispatchPayload
   readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+  readonly appProvisionOpt: Option.Option<AppProvisionPort>
   readonly presetResolver: PresetResolver
 }) {
-  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt, presetResolver } = input
+  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt, appProvisionOpt, presetResolver } = input
   const activeLease = yield* ws.store.getActiveLease()
   yield* authorizeControlWrite(caller, activeLease)
 
@@ -130,21 +213,20 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
     return yield* Effect.failCause(preExit.cause)
   }
 
-  if (payload.preset !== undefined)
-    yield* presetResolver.getPreset(payload.preset)
-
-  if (Option.isNone(lifecycleOpt)) {
-    return yield* Fault.make({
-      code: 'UNAVAILABLE',
-      message: 'assignment.dispatch requires a configured ManagedLifecyclePort.',
-    })
-  }
-  const lifecycle = lifecycleOpt.value
-  const dispatchInput: DispatchInput = payload.preset !== undefined
-    ? { mateId, instruction: payload.instruction, preset: payload.preset }
-    : { mateId, instruction: payload.instruction }
-  const prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
-  const modelSnapshot = yield* presetResolver.resolveForBinding(prepared.handle.binding, payload.preset)
+  const prepared = yield* acquireProvisionedTarget({
+    ws,
+    workspaceId,
+    mateId,
+    instruction: payload.instruction,
+    preset: payload.preset,
+    verbLabel: 'assignment.dispatch',
+    lifecycleOpt,
+    appProvisionOpt,
+    presetResolver,
+  })
+  const dispatchTarget = prepared.target
+  const targetBinding = prepared.binding
+  const modelSnapshot = yield* presetResolver.resolveForBinding(targetBinding, payload.preset)
 
   return yield* ws.store.withWriteTx(
     Effect.gen(function* () {
@@ -158,7 +240,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
         execute: Effect.gen(function* () {
           const mateOpt = yield* ws.store.getMate(mateId)
           const existingAssignment = yield* ws.store.getAssignment(mateId)
-          const conflictingOwner = yield* ws.store.findActiveAssignmentConflict(prepared.handle.binding)
+          const conflictingOwner = yield* ws.store.findActiveAssignmentConflict(targetBinding)
           const mate = yield* validateDispatchPreconditions({
             mate: mateOpt,
             mateId,
@@ -183,7 +265,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
             caller,
             payload: {
               instruction: payload.instruction,
-              binding: prepared.handle.binding,
+              binding: targetBinding,
               preset: payload.preset ?? null,
               modelSnapshot,
             },
@@ -195,8 +277,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
             auditSeq: revision,
             updatedAt,
             instruction: payload.instruction,
-            handle: prepared.handle,
-            preset: payload.preset,
+            target: dispatchTarget,
             decisions,
             openAsks,
             unresolvedFollowups,
@@ -210,7 +291,7 @@ export const handleAssignmentDispatch = Effect.fn('daemon/assignments/handleAssi
           yield* ws.store.invalidate(['assignments', 'wakes', 'audit'])
           yield* ws.store.afterCommit(
             Effect.sync(() => {
-              prepared.transferred = true
+              prepared.markTransferred()
             }),
           )
           return {
@@ -232,9 +313,10 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
   readonly caller: Option.Option<Caller>
   readonly payload: AssignmentHandoverPayload
   readonly lifecycleOpt: Option.Option<ManagedLifecyclePort>
+  readonly appProvisionOpt: Option.Option<AppProvisionPort>
   readonly presetResolver: PresetResolver
 }) {
-  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt, presetResolver } = input
+  const { ws, workspaceId, mateId, caller, payload, lifecycleOpt, appProvisionOpt, presetResolver } = input
   const activeLease = yield* ws.store.getActiveLease()
   yield* authorizeControlWrite(caller, activeLease)
 
@@ -277,25 +359,21 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
     return yield* Effect.failCause(preExit.cause)
   }
 
-  let prepared: PreparedManagedState | undefined
+  let prepared: PreparedTarget | undefined
   let resolvedTarget: AssignmentTarget
   if (payload.target._tag === 'Managed') {
-    if (payload.target.preset !== undefined)
-      yield* presetResolver.getPreset(payload.target.preset)
-    if (Option.isNone(lifecycleOpt)) {
-      return yield* Fault.make({
-        code: 'UNAVAILABLE',
-        message: 'Managed handover requires a configured ManagedLifecyclePort.',
-      })
-    }
-    const lifecycle = lifecycleOpt.value
-    const dispatchInput: DispatchInput = payload.target.preset !== undefined
-      ? { mateId, instruction: payload.instruction, preset: payload.target.preset }
-      : { mateId, instruction: payload.instruction }
-    prepared = yield* acquireManagedHandle(ws.store, lifecycle, dispatchInput)
-    resolvedTarget = payload.target.preset !== undefined
-      ? { _tag: 'Managed', handle: prepared.handle, preset: payload.target.preset }
-      : { _tag: 'Managed', handle: prepared.handle }
+    prepared = yield* acquireProvisionedTarget({
+      ws,
+      workspaceId,
+      mateId,
+      instruction: payload.instruction,
+      preset: payload.target.preset,
+      verbLabel: 'Managed handover',
+      lifecycleOpt,
+      appProvisionOpt,
+      presetResolver,
+    })
+    resolvedTarget = prepared.target
   }
   else {
     resolvedTarget = { _tag: 'Companion', binding: payload.target.binding }
@@ -304,8 +382,8 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
   const targetBinding = resolvedTarget._tag === 'Managed'
     ? resolvedTarget.handle.binding
     : resolvedTarget.binding
-  const presetName = resolvedTarget._tag === 'Managed'
-    ? resolvedTarget.preset
+  const presetName = payload.target._tag === 'Managed'
+    ? payload.target.preset
     : undefined
   const modelSnapshot = yield* presetResolver.resolveForBinding(targetBinding, presetName)
 
@@ -385,7 +463,7 @@ export const handleAssignmentHandover = Effect.fn('daemon/assignments/handleAssi
               const owned = prepared
               yield* ws.store.afterCommit(
                 Effect.sync(() => {
-                  owned.transferred = true
+                  owned.markTransferred()
                 }),
               )
             }

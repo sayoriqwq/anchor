@@ -11,6 +11,7 @@ import { Duration, Effect, Option, Predicate, Schedule, Schema, Stream } from 'e
 import { HttpClientError } from 'effect/http'
 import {
   Fault,
+  formatHostWakeEnvelope,
   Generation as GenerationSchema,
   makeScopedAnchorUdsClient,
   MateId as MateIdSchema,
@@ -243,7 +244,7 @@ export const deliverWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverWake
       input.host.sendMessage(
         {
           customType: ANCHOR_WAKE_CUSTOM_TYPE,
-          content: input.job.message,
+          content: formatHostWakeEnvelope(input.job, 'host-system'),
           display: true,
           details: {
             workspaceId: input.workspaceId,
@@ -306,7 +307,7 @@ const deliverFirstmateWakeToPiHost = Effect.fn('hosts/pi/wake-consumer/deliverFi
       input.host.sendMessage(
         {
           customType: ANCHOR_WAKE_CUSTOM_TYPE,
-          content: input.job.message,
+          content: formatHostWakeEnvelope(input.job, 'host-system'),
           display: true,
           details: {
             workspaceId: input.workspaceId,

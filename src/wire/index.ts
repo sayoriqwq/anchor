@@ -9,6 +9,18 @@ export {
 } from './api'
 
 export {
+  BridgeClientMessage,
+  type BridgeCreateConversationParams,
+  BridgeDaemonRequest,
+  type BridgeDeliverWakeParams,
+  type BridgeSidecarResponse,
+  decodeBridgeClientMessageOption,
+  decodeBridgeDaemonRequestOption,
+  encodeBridgeClientMessageOption,
+  encodeBridgeDaemonRequest,
+} from './bridge-protocol'
+
+export {
   ANCHOR_APP_NAME,
   ANCHOR_LOCK_FILENAME,
   ANCHOR_LOOPBACK_FILENAME,
@@ -157,6 +169,7 @@ export {
   utf8ByteLength,
   Utf8Text,
   WaitingItem,
+  WakeAuthority,
   WakeCause,
   type WakeDonePayload,
   WakeDoneResponse,
@@ -171,3 +184,9 @@ export {
   WorkspaceMateView,
   WorkspaceView,
 } from './schema'
+
+export {
+  ANCHOR_WAKE_DEVELOPER_INSTRUCTIONS,
+  formatHostWakeEnvelope,
+  formatHostWakeEnvelopeParts,
+} from './wake-envelope'

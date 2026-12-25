@@ -4244,6 +4244,9 @@
           "cause": {
             "$ref": "#/components/schemas/WakeCause"
           },
+          "authority": {
+            "$ref": "#/components/schemas/WakeAuthority"
+          },
           "message": {
             "type": "string"
           },
@@ -4344,6 +4347,13 @@
             ],
             "additionalProperties": false
           }
+        ]
+      },
+      "WakeAuthority": {
+        "type": "string",
+        "enum": [
+          "context-only",
+          "has-user-quote"
         ]
       },
       "WakeCause": {

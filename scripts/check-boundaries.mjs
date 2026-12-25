@@ -101,6 +101,7 @@ else {
   const distEntry = path.join(distRoot, 'entry')
   const entryTargets = [
     'cli.js',
+    'antigravity-bridge.js',
     path.join('pi', 'index.js'),
   ]
   const queue = []

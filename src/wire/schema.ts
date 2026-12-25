@@ -566,10 +566,16 @@ export const WakeStatus = Schema.Union([
 ]).annotate({ identifier: 'WakeStatus' })
 export type WakeStatus = typeof WakeStatus.Type
 
+export const WakeAuthority = Schema.Literals(['context-only', 'has-user-quote']).annotate({
+  identifier: 'WakeAuthority',
+})
+export type WakeAuthority = typeof WakeAuthority.Type
+
 export const WakeJob = Schema.Struct({
   wakeId: WakeId,
   target: WakeTarget,
   cause: WakeCause,
+  authority: opt(WakeAuthority),
   message: Text,
   urgent: Schema.Boolean,
   status: WakeStatus,

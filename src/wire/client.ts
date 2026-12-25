@@ -11,6 +11,7 @@ export const ANCHOR_SOCKET_FILENAME = 'anchor.sock' as const
 export const ANCHOR_LOCK_FILENAME = 'daemon.lock' as const
 export const ANCHOR_WORKSPACES_FILENAME = 'workspaces.json' as const
 export const ANCHOR_LOOPBACK_FILENAME = 'loopback.json' as const
+const ANCHOR_ANTIGRAVITY_BRIDGE_SOCKET_FILENAME = 'bridge.sock' as const
 
 export interface AnchorRuntimePaths {
   readonly runtimeDir: string
@@ -18,6 +19,7 @@ export interface AnchorRuntimePaths {
   readonly lockPath: string
   readonly workspacesFile: string
   readonly loopbackFile?: string | undefined
+  readonly antigravityBridgeSocketPath?: string | undefined
 }
 
 interface AnchorPaths extends AnchorRuntimePaths {
@@ -75,6 +77,7 @@ export const resolveAnchorPaths = Effect.fn('wire/client/resolveAnchorPaths')(fu
     lockPath: path.join(resolvedRuntime, ANCHOR_LOCK_FILENAME),
     workspacesFile: path.join(resolvedRuntime, ANCHOR_WORKSPACES_FILENAME),
     loopbackFile: path.join(resolvedRuntime, ANCHOR_LOOPBACK_FILENAME),
+    antigravityBridgeSocketPath: path.join(resolvedRuntime, ANCHOR_ANTIGRAVITY_BRIDGE_SOCKET_FILENAME),
   } satisfies AnchorPaths
 })
 

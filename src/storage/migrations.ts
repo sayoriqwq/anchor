@@ -262,4 +262,12 @@ export const anchorMigrationsLoader = SqliteMigrator.fromRecord({
     const sql = yield* SqlClient.SqlClient
     yield* sql`ALTER TABLE leases ADD COLUMN session_file TEXT`
   }),
+  '0005_wake_authority': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+    yield* sql`
+      ALTER TABLE wakes
+      ADD COLUMN authority TEXT NOT NULL DEFAULT 'context-only'
+      CHECK (authority IN ('context-only', 'has-user-quote'))
+    `
+  }),
 })

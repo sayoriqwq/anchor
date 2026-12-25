@@ -1,8 +1,9 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Config, Effect, FileSystem, Layer, Option, Path, String as Str } from 'effect'
 import { ChildProcessSpawner } from 'effect/process'
+import { makeDeferredAntigravityBridge } from '@/wake/antigravity-bridge'
 import { makeEffectCommandRunner } from '@/wake/codex-app'
-import { makeHostDeliveryPort } from '@/wake/host-delivery'
+import { makeAppProvisionPort, makeHostDeliveryPort } from '@/wake/host-delivery'
 import { makeManagedCliLifecyclePort } from '@/wake/managed-cli'
 import { AnchorPathsEnvLayer, Fault, resolveAnchorPaths } from '@/wire'
 import { loadPresetMap, makePresetResolverFromMap } from './presets'
@@ -32,10 +33,31 @@ const DaemonMainLayer = Layer.unwrap(
     const loopbackEnabled = Option.isSome(loopbackEnv) && (loopbackEnv.value === '1' || loopbackEnv.value === 'true')
     const loopbackPortEnv = yield* Config.option(Config.String('ANCHOR_LOOPBACK_PORT'))
     const loopbackPort = parseLoopbackPort(loopbackPortEnv)
+    const codexBinEnv = yield* Config.option(Config.String('ANCHOR_CODEX_BIN'))
+    const codexHomeEnv = yield* Config.option(Config.String('CODEX_HOME'))
+    const pathEnv = yield* Config.option(Config.String('PATH'))
+    const codexAutoDaemonEnv = yield* Config.option(Config.String('ANCHOR_CODEX_AUTO_DAEMON'))
+    const codexAutoStartDaemon = Option.isNone(codexAutoDaemonEnv)
+      || (codexAutoDaemonEnv.value !== '0' && codexAutoDaemonEnv.value !== 'false')
     const presets = yield* loadPresetMap(paths.configDir)
     const presetResolver = makePresetResolverFromMap(presets)
     const runner = makeEffectCommandRunner(spawner)
-    const deliveryPort = makeHostDeliveryPort({ runner, herdrEnabled })
+    const antigravityBridge = makeDeferredAntigravityBridge()
+    const appHosts = {
+      codex: {
+        runner,
+        codexBin: Option.getOrUndefined(codexBinEnv),
+        codexHome: Option.getOrUndefined(codexHomeEnv),
+        pathEnv: Option.getOrUndefined(pathEnv),
+        autoStartDaemon: codexAutoStartDaemon,
+      },
+      antigravityBridge: antigravityBridge.handle,
+    }
+    const deliveryPort = makeHostDeliveryPort({
+      ...appHosts,
+      herdrEnabled,
+    })
+    const appProvisionPort = makeAppProvisionPort(appHosts)
     const lifecyclePort = makeManagedCliLifecyclePort({
       runner,
       herdrEnabled,
@@ -50,7 +72,9 @@ const DaemonMainLayer = Layer.unwrap(
       paths,
       presets,
       deliveryPort,
+      appProvisionPort,
       lifecyclePort,
+      startAntigravityBridge: antigravityBridge.listen(paths.antigravityBridgeSocketPath),
       ...(loopbackEnabled
         ? {
             loopback: {

@@ -731,7 +731,8 @@ describe('step 1 minimal Mate vertical path and fault acceptance over real UDS +
           yield* Deferred.await(injected3)
           expect(piHost3.sentMessages.length).toBe(1)
           const g3Content = piHost3.sentMessages[0]?.message.content ?? ''
-          expect(String.startsWith(`-w ${wsId} --mate ${mateId} --gen ${gen3} --track ${trackId}\n`)(g3Content)).toBe(true)
+          expect(g3Content).toContain('transport="host-system"')
+          expect(g3Content).toContain(`<body>\n-w ${wsId} --mate ${mateId} --gen ${gen3} --track ${trackId}\n`)
           expect(g3Content).toContain('g1 completed WAL verification')
           expect(g3Content).toContain(wake1Id)
           expect(g3Content).toContain('UnknownCheck')

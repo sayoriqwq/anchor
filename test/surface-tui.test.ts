@@ -322,7 +322,9 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             makeAnchorDaemonLayer({
               paths,
               deliveryPort: makeHostDeliveryPort({
-                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                codex: {
+                  runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                },
                 herdrEnabled: false,
               }),
             }),
@@ -505,7 +507,7 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           expect(spy.opened.length).toBe(4)
           expect(spy.opened[3]?.workspaceId).toBe('beta')
 
-          expect(suggestWorkspaceIdFromDir('/Users/example/sais-workspace')).toBe('sais')
+          expect(suggestWorkspaceIdFromDir('/Users/example/acme-workspace')).toBe('acme')
           expect(suggestWorkspaceIdFromDir('/Users/example/my-app/')).toBe('my-app')
 
           const newProjectDir = path.join(sandbox, 'gamma-workspace')
@@ -599,7 +601,9 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             makeAnchorDaemonLayer({
               paths,
               deliveryPort: makeHostDeliveryPort({
-                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                codex: {
+                  runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                },
                 herdrEnabled: false,
               }),
             }),
@@ -1102,7 +1106,9 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
             makeAnchorDaemonLayer({
               paths,
               deliveryPort: makeHostDeliveryPort({
-                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                codex: {
+                  runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+                },
                 herdrEnabled: false,
               }),
             }),
@@ -1572,7 +1578,9 @@ describe('anchor v2 human TUI surface, Pi auto-discovery, and Herdr plugin contr
           makeAnchorDaemonLayer({
             paths,
             deliveryPort: makeHostDeliveryPort({
-              runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+              codex: {
+                runner: () => Effect.succeed({ exitCode: 0, stdout: '', stderr: '' }),
+              },
               herdrEnabled: false,
             }),
           }),

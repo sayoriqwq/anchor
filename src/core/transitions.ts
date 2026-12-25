@@ -1,31 +1,37 @@
 import type {
   Ask,
   Assignment,
-  AssignmentState,
   AssignmentTarget,
   AuditSeq,
+  ContextPack,
   Coordination,
   Decision,
   Deliver,
   Followup,
-  Id,
-  ManagedCliHandle,
   Mate,
   MateContinuity,
   MateId,
   Nat,
   Track,
   TrackId,
+  WakeAuthority,
   WakeJob,
   WorkspaceId,
 } from '@/wire'
-import { Effect, Option, Schema } from 'effect'
+import { Array, Effect, Option, Schema } from 'effect'
 import { Fault, Generation, Text, WakeId } from '@/wire'
 import { buildContextPack } from './context-pack'
 
 const decodeGeneration = Schema.decodeEffect(Generation)
 const decodeWakeId = Schema.decodeEffect(WakeId)
 const decodeText = Schema.decodeEffect(Text)
+
+function bootWakeAuthority(pack: ContextPack): WakeAuthority {
+  return pack.unresolvedFollowups.length > 0
+    || Array.some(pack.heavyDecisions, d => d._tag === 'Full')
+    ? 'has-user-quote'
+    : 'context-only'
+}
 
 interface AssignmentTransitionContext {
   readonly workspaceId: WorkspaceId
@@ -251,26 +257,15 @@ export const validateDispatchPreconditions = Effect.fn('core/transitions/validat
 
 export const buildDispatchTransition = Effect.fn('core/transitions/buildDispatchTransition')(function* (
   input: AssignmentTransitionContext & {
-    readonly handle: ManagedCliHandle
-    readonly preset?: Id | undefined
+    readonly target: AssignmentTarget
   },
 ) {
   const generation = yield* auditSeqToGeneration(input.auditSeq)
   const wakeId = yield* wakeIdFromAuditSeq(input.auditSeq)
-  const state: AssignmentState = input.preset !== undefined
-    ? {
-        _tag: 'Managed',
-        handle: input.handle,
-        preset: input.preset,
-      }
-    : {
-        _tag: 'Managed',
-        handle: input.handle,
-      }
   const assignment: Assignment = {
     mateId: input.mate.mateId,
     generation,
-    state,
+    state: input.target,
     updatedAt: input.updatedAt,
   }
   const built = yield* buildContextPack({
@@ -291,6 +286,7 @@ export const buildDispatchTransition = Effect.fn('core/transitions/buildDispatch
     wakeId,
     target: { _tag: 'Mate', mateId: input.mate.mateId, generation },
     cause: { _tag: 'Boot', auditSeq: input.auditSeq },
+    authority: bootWakeAuthority(built.contextPack),
     message: built.message,
     urgent: false,
     status: { _tag: 'Queued' },
@@ -360,6 +356,7 @@ export const buildAttachTransition = Effect.fn('core/transitions/buildAttachTran
     wakeId,
     target: { _tag: 'Mate', mateId: input.mate.mateId, generation },
     cause: { _tag: 'Boot', auditSeq: input.auditSeq },
+    authority: bootWakeAuthority(built.contextPack),
     message: built.message,
     urgent: false,
     status: { _tag: 'Queued' },
@@ -492,6 +489,7 @@ export const buildHandoverTransition = Effect.fn('core/transitions/buildHandover
     wakeId,
     target: { _tag: 'Mate', mateId: input.mate.mateId, generation },
     cause: { _tag: 'Boot', auditSeq: input.auditSeq },
+    authority: bootWakeAuthority(built.contextPack),
     message: built.message,
     urgent: false,
     status: { _tag: 'Queued' },

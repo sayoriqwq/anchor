@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { ChildProcessSpawner } from 'effect/process'
-import type { CommandExecResult, CommandRunner } from '@/wake/codex-app'
+import type { CommandRunner } from '@/wake/codex-app'
+import type { CodexRpcConnector } from '@/wake/codex-rpc'
 import type { AnchorRuntimePaths, WakeJob, WorkspaceView } from '@/wire'
 import { NodeServices } from '@effect/platform-node'
 import { describe, expect, it } from '@effect/vitest'
@@ -27,6 +28,7 @@ import { makeAnchorDaemonLayer } from '@/daemon/server'
 import { runWithAutoBackground } from '@/hosts/pi/bg-command'
 import { registerAnchorPiTools } from '@/hosts/pi/tools'
 import { createCrewBoardState, handleCrewBoardKey, renderCrewBoardLines } from '@/hosts/tui/crew-view'
+import { CodexRpcError } from '@/wake/codex-rpc'
 import { makeHostDeliveryPort } from '@/wake/host-delivery'
 import { makeManagedCliLifecyclePort } from '@/wake/managed-cli'
 import { coalesceNudgeStream } from '@/wake/nudge'
@@ -72,25 +74,56 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
             `{"workspaceId":"${wsId}"}`,
           )
 
-          const codexResponses: Array<CommandExecResult> = [
-            // 1. Confirmed not enqueued -> NeedsRelay
-            { exitCode: 1, stdout: '', stderr: 'error: queue/add rejected: thread not found' },
-            // 2. Exit 0 with resume write-lock warning + queue_id -> UnknownCheck (never retried!)
-            { exitCode: 0, stdout: 'queued as queue_id=q-lock-88\nWarning: could not resume due to write lock', stderr: '' },
-            // 3. Clean exit 0 -> Delivered (wake deleted + audit wake.delivered)
-            { exitCode: 0, stdout: 'queued and resumed cleanly', stderr: '' },
-          ]
+          const codexQueueCalls: Array<{ readonly threadId: string, readonly text: string, readonly clientUserMessageId: string }> = []
+          const codexResumeCalls: Array<{ readonly threadId: string, readonly developerInstructions: string }> = []
+          let codexAttempt = 0
+          const stubCodexRpc: CodexRpcConnector = (_endpoint, use) =>
+            use({
+              threadStart: () => Effect.succeed({ threadId: 'thread-started-stub' }),
+              threadNameSet: () => Effect.void,
+              threadDelete: () => Effect.void,
+              threadQueueAdd: (input) => {
+                codexAttempt += 1
+                codexQueueCalls.push(input)
+                if (codexAttempt === 1) {
+                  return Effect.fail(CodexRpcError.make({
+                    kind: 'RpcError',
+                    rpcCode: -32603,
+                    message: 'failed to read thread: no rollout found for thread id thread-energy-1',
+                  }))
+                }
+                if (codexAttempt === 2)
+                  return Effect.succeed({ queueId: 'q-lock-88' })
+                return Effect.succeed({ queueId: 'q-clean-99' })
+              },
+              threadResume: (input) => {
+                codexResumeCalls.push({
+                  threadId: input.threadId,
+                  developerInstructions: input.developerInstructions,
+                })
+                if (codexAttempt === 2) {
+                  return Effect.fail(CodexRpcError.make({
+                    kind: 'RpcError',
+                    rpcCode: -32600,
+                    message: 'thread thread-energy-1 already has an active writer',
+                  }))
+                }
+                return Effect.void
+              },
+            })
+
           const runnerCalls: Array<{ readonly cmd: string, readonly args: ReadonlyArray<string> }> = []
           const stubRunner: CommandRunner = (cmd, args) =>
             Effect.sync(() => {
               runnerCalls.push({ cmd, args })
-              if (cmd === 'codex')
-                return codexResponses.shift() ?? { exitCode: 0, stdout: 'ok', stderr: '' }
               return { exitCode: 0, stdout: 'tab-99', stderr: '' }
             })
 
           const deliveryPort = makeHostDeliveryPort({
-            runner: stubRunner,
+            codex: {
+              runner: stubRunner,
+              rpcConnector: stubCodexRpc,
+            },
             herdrEnabled: false,
           })
 
@@ -197,7 +230,11 @@ describe('step 5 real host adapters, outbound wake worker, in-memory presence/nu
           })
           const afterB3 = yield* waitForMateWakeState(codexMate, wakes => wakes.length === 0)
           expect(afterB3.wakes.length).toBe(0)
-          expect(Array.filter(runnerCalls, c => c.cmd === 'codex').length).toBe(3)
+          expect(codexQueueCalls.length).toBe(3)
+          expect(codexQueueCalls[0]?.text).toContain('transport="user-wrapped"')
+          expect(codexQueueCalls[2]?.text).toContain('authority="has-user-quote"')
+          expect(codexResumeCalls.length).toBe(2)
+          expect(codexResumeCalls[0]?.developerInstructions).toContain('<anchor-wake')
 
           // 2. AntigravityApp companion attach -> honest NeedsRelay card (zero subprocess calls)
           const agyAppMate = yield* decodeMateId('agy-app-mate')

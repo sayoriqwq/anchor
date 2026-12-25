@@ -243,6 +243,7 @@ export const prepareAskReply = Effect.fn('core/collaboration/prepareAskReply')(f
         wakeId,
         target: wakeTarget,
         cause: { _tag: 'AskReply', askId: input.ask.askId, auditSeq: input.auditSeq },
+        authority: 'has-user-quote',
         message,
         urgent: false,
         status: { _tag: 'Queued' },
@@ -419,6 +420,7 @@ export const prepareCoordOpen = Effect.fn('core/collaboration/prepareCoordOpen')
       wakeId,
       target: wakeTarget,
       cause: { _tag: 'CoordOpen', coordId: coord.coordId, auditSeq: input.auditSeq },
+      authority: 'context-only',
       message,
       urgent: false,
       status: { _tag: 'Queued' },
@@ -473,6 +475,7 @@ export const prepareCoordRespond = Effect.fn('core/collaboration/prepareCoordRes
       wakeId,
       target: wakeTarget,
       cause: { _tag: 'CoordRespond', coordId: input.coord.coordId, auditSeq: input.auditSeq },
+      authority: 'context-only',
       message,
       urgent: false,
       status: { _tag: 'Queued' },
@@ -548,6 +551,9 @@ export const prepareVerticalWake = Effect.fn('core/collaboration/prepareVertical
     wakeId,
     target: input.target,
     cause: { _tag: 'ExplicitWake', opId: input.opId, auditSeq: input.auditSeq },
+    authority: input.userQuote !== undefined
+      ? 'has-user-quote'
+      : 'context-only',
     message,
     urgent: input.urgent,
     status: { _tag: 'Queued' },

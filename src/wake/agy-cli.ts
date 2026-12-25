@@ -2,7 +2,7 @@ import type { CommandRunner } from './codex-app'
 import type { DeliveryOutcome, DeliveryPort } from './ports'
 import type { HostBinding, WakeJob } from '@/wire'
 import { Effect, String } from 'effect'
-import { RetryableDeliveryError } from '@/wire'
+import { formatHostWakeEnvelope, RetryableDeliveryError } from '@/wire'
 
 export interface AgyCliAdapterOptions {
   readonly runner: CommandRunner
@@ -26,6 +26,7 @@ export function makeAgyCliDeliveryPort(options: AgyCliAdapterOptions): DeliveryP
           reason: `Herdr container integration disabled; paste wake manually into AgyCli tab ${binding.herdrTabId}.`,
         })
       }
+      const payload = formatHostWakeEnvelope(job, 'user-wrapped')
       return options
         .runner(herdrBin, [
           'pane',
@@ -33,7 +34,7 @@ export function makeAgyCliDeliveryPort(options: AgyCliAdapterOptions): DeliveryP
           '--pane',
           binding.herdrTabId,
           '--text',
-          `${job.message}\n`,
+          `${payload}\n`,
         ])
         .pipe(
           Effect.map((res): DeliveryOutcome => {

@@ -1,4 +1,4 @@
-import type { ManagedLifecyclePort } from '@/wake/ports'
+import type { AppProvisionPort, ManagedLifecyclePort } from '@/wake/ports'
 import { pid } from 'node:process'
 import { Context, Effect, Layer, Option, Schema } from 'effect'
 import { Headers, HttpServerRequest } from 'effect/http'
@@ -81,6 +81,11 @@ export class ManagedLifecycleService extends Context.Service<
   Option.Option<ManagedLifecyclePort>
 >()('anchor/daemon/rest/ManagedLifecycleService') {}
 
+export class AppProvisionService extends Context.Service<
+  AppProvisionService,
+  Option.Option<AppProvisionPort>
+>()('anchor/daemon/rest/AppProvisionService') {}
+
 const decodeNat = Schema.decodeEffect(Nat)
 
 export const CallerAuthLive = Layer.succeed(
@@ -102,6 +107,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
     const registry = yield* WorkspaceRegistry
     const runtimeInfo = yield* DaemonRuntimeInfo
     const lifecycleOpt = yield* ManagedLifecycleService
+    const appProvisionOpt = yield* AppProvisionService
     const presetResolver = yield* PresetResolverService
     const reactivity = yield* Reactivity.Reactivity
 
@@ -245,6 +251,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
               caller,
               payload,
               lifecycleOpt,
+              appProvisionOpt,
               presetResolver,
             })
           }),
@@ -292,6 +299,7 @@ export const RestHandlersLive = HttpApiBuilder.group(
               caller,
               payload,
               lifecycleOpt,
+              appProvisionOpt,
               presetResolver,
             })
           }),

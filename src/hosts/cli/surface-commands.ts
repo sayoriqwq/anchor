@@ -3,9 +3,10 @@ import type { SurfaceSelectChoice } from './common'
 import type { Id, WorkspaceId, WorkspaceView } from '@/wire'
 import { homedir, tmpdir } from 'node:os'
 import { cwd as processCwd } from 'node:process'
-import { Array, Console, Effect, FileSystem, Option, Path, Record, Schema, String as Str } from 'effect'
+import { Array, Config, Console, Effect, FileSystem, Option, Path, Record, Schema, String as Str } from 'effect'
 import { Argument, Command, Flag } from 'effect/cli'
 import { Fault, Id as IdSchema, NatFromString, resolveAnchorPaths, Text, WorkspaceId as WorkspaceIdSchema } from '@/wire'
+import { installAntigravityBridgePlugin, uninstallAntigravityBridgePlugin } from '../antigravity-bridge/install'
 import {
   buildPiArgsForPreset,
   discoverWorkspaceConfig,
@@ -787,6 +788,57 @@ const configWorkspaceCmd = Command.make('workspace').pipe(
   ]),
 )
 
+const configAntigravityBridgeInstallCmd = Command.make(
+  'install',
+  {
+    pluginsDir: Flag.String('plugins-dir').pipe(Flag.optional),
+    runtime: Flag.String('runtime').pipe(Flag.optional),
+  },
+  ({ pluginsDir, runtime }) =>
+    Effect.gen(function* () {
+      const explicitRuntime = Option.getOrUndefined(runtime)
+      const runtimeEnv = yield* Config.option(Config.String('ANCHOR_RUNTIME'))
+      const xdgStateEnv = yield* Config.option(Config.String('XDG_STATE_HOME'))
+      const paths = yield* resolveAnchorPaths()
+      const anchorRuntime = explicitRuntime ?? (
+        (Option.isSome(runtimeEnv) && Str.trim(runtimeEnv.value).length > 0)
+        || (Option.isSome(xdgStateEnv) && Str.trim(xdgStateEnv.value).length > 0)
+          ? paths.runtimeDir
+          : undefined
+      )
+      const installed = yield* installAntigravityBridgePlugin({
+        pluginsDir: Option.getOrUndefined(pluginsDir),
+        anchorRuntime,
+      })
+      yield* Console.log(
+        `installed plugin=anchor-antigravity-bridge dir=${installed.pluginDir} bridge=${installed.bridgeScript}${anchorRuntime !== undefined
+          ? ` runtime=${anchorRuntime}`
+          : ''}`,
+      )
+    }),
+)
+
+const configAntigravityBridgeUninstallCmd = Command.make(
+  'uninstall',
+  {
+    pluginsDir: Flag.String('plugins-dir').pipe(Flag.optional),
+  },
+  ({ pluginsDir }) =>
+    Effect.gen(function* () {
+      const removed = yield* uninstallAntigravityBridgePlugin({
+        pluginsDir: Option.getOrUndefined(pluginsDir),
+      })
+      yield* Console.log(`uninstalled plugin=anchor-antigravity-bridge dir=${removed.pluginDir}`)
+    }),
+)
+
+const configAntigravityBridgeCmd = Command.make('antigravity-bridge').pipe(
+  Command.withSubcommands([
+    configAntigravityBridgeInstallCmd,
+    configAntigravityBridgeUninstallCmd,
+  ]),
+)
+
 export const configCmd = Command.make('config').pipe(
   Command.withSubcommands([
     configShowCmd,
@@ -794,5 +846,6 @@ export const configCmd = Command.make('config').pipe(
     configLoopbackCmd,
     configRoleCmd,
     configWorkspaceCmd,
+    configAntigravityBridgeCmd,
   ]),
 )

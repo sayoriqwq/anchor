@@ -1,5 +1,6 @@
+import type { Scope } from 'effect'
 import type { PresetMap } from './presets'
-import type { DeliveryPort, ManagedLifecyclePort } from '@/wake/ports'
+import type { AppProvisionPort, DeliveryPort, ManagedLifecyclePort } from '@/wake/ports'
 import type { AnchorRuntimePaths } from '@/wire'
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import { randomBytes, timingSafeEqual } from 'node:crypto'
@@ -23,7 +24,7 @@ import { EventsHandlersLive } from './events'
 import { acquireDaemonLock } from './lock'
 import { NudgeArbiterLive } from './nudge-arbiter'
 import { layerPresetResolver } from './presets'
-import { CallerAuthLive, DaemonRuntimeInfo, ManagedLifecycleService, RestHandlersLive } from './rest'
+import { AppProvisionService, CallerAuthLive, DaemonRuntimeInfo, ManagedLifecycleService, RestHandlersLive } from './rest'
 import { layerWorkspaceRegistry } from './workspaces'
 
 interface LoopbackServerOptions {
@@ -36,7 +37,9 @@ export interface StartAnchorDaemonOptions {
   readonly configDir?: string | undefined
   readonly presets?: PresetMap | undefined
   readonly lifecyclePort?: ManagedLifecyclePort | undefined
+  readonly appProvisionPort?: AppProvisionPort | undefined
   readonly deliveryPort?: DeliveryPort | undefined
+  readonly startAntigravityBridge?: Effect.Effect<void, Fault, Scope.Scope> | undefined
   readonly loopback?: LoopbackServerOptions | undefined
 }
 
@@ -136,6 +139,14 @@ export function makeAnchorDaemonLayer(options: StartAnchorDaemonOptions) {
           : Option.none(),
       ),
     ),
+    Layer.provide(
+      Layer.succeed(
+        AppProvisionService,
+        options.appProvisionPort !== undefined
+          ? Option.some(options.appProvisionPort)
+          : Option.none(),
+      ),
+    ),
   )
 
   const ServeAllLayer = Layer.effectDiscard(
@@ -144,6 +155,8 @@ export function makeAnchorDaemonLayer(options: StartAnchorDaemonOptions) {
       const path = yield* Path.Path
 
       yield* acquireDaemonLock(paths)
+      if (options.startAntigravityBridge !== undefined)
+        yield* options.startAntigravityBridge
       const loopbackFile = paths.loopbackFile ?? path.join(paths.runtimeDir, ANCHOR_LOOPBACK_FILENAME)
       yield* fs.remove(loopbackFile, { force: true }).pipe(Effect.orElseSucceed(() => undefined))
 

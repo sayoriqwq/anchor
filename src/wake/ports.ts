@@ -1,4 +1,14 @@
-import type { DispatchInput, Fault, HostBinding, ManagedCliHandle, RetryableDeliveryError, WakeJob } from '@/wire'
+import type {
+  DispatchInput,
+  Fault,
+  HostBinding,
+  ManagedCliHandle,
+  MateId,
+  PresetModelSnapshot,
+  RetryableDeliveryError,
+  WakeJob,
+  WorkspaceId,
+} from '@/wire'
 import { Effect, Schedule } from 'effect'
 
 export type DeliveryOutcome
@@ -17,6 +27,19 @@ export interface ManagedLifecyclePort {
   readonly prepare: (input: DispatchInput) => Effect.Effect<ManagedCliHandle, Fault>
   readonly resume: (handle: ManagedCliHandle) => Effect.Effect<ManagedCliHandle, Fault>
   readonly release: (handle: ManagedCliHandle) => Effect.Effect<void, Fault>
+}
+
+export interface AppProvisionInput {
+  readonly workspaceId: WorkspaceId
+  readonly workspaceRoot: string
+  readonly mateId: MateId
+  readonly title: string
+  readonly preset: PresetModelSnapshot
+}
+
+export interface AppProvisionPort {
+  readonly prepare: (input: AppProvisionInput) => Effect.Effect<HostBinding, Fault>
+  readonly abort: (binding: HostBinding) => Effect.Effect<void, Fault>
 }
 
 export function deliverWithBoundedRetry(

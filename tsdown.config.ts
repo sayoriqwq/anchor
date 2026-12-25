@@ -6,6 +6,7 @@ export default defineConfig({
     'entry/daemon': 'src/daemon/main.ts',
     'entry/openapi': 'src/wire/openapi.ts',
     'entry/pi/index': 'src/hosts/pi/index.ts',
+    'entry/antigravity-bridge': 'src/hosts/antigravity-bridge/main.ts',
   },
   format: 'esm',
   fixedExtension: false,

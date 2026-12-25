@@ -1,26 +1,28 @@
-import type { CommandRunner } from './codex-app'
-import type { DeliveryOutcome, DeliveryPort } from './ports'
+import type { AntigravityBridgeHandle } from './antigravity-bridge'
+import type { CodexAppAdapterOptions } from './codex-app'
+import type { AppProvisionInput, AppProvisionPort, DeliveryOutcome, DeliveryPort } from './ports'
 import type { HostBinding, WakeJob } from '@/wire'
 import { Effect } from 'effect'
+import { Fault } from '@/wire'
 import { makeAgyCliDeliveryPort } from './agy-cli'
-import { makeAntigravityAppDeliveryPort } from './antigravity-app'
-import { makeCodexAppDeliveryPort } from './codex-app'
+import { makeAntigravityAppDeliveryPort, makeAntigravityAppProvisioner } from './antigravity-app'
+import { makeCodexAppDeliveryPort, makeCodexAppProvisioner } from './codex-app'
 
-export interface HostDeliveryOptions {
-  readonly runner: CommandRunner
+export interface AppHostsOptions {
+  readonly codex: CodexAppAdapterOptions
+  readonly antigravityBridge?: AntigravityBridgeHandle | undefined
+}
+
+export interface HostDeliveryOptions extends AppHostsOptions {
   readonly herdrEnabled: boolean
-  readonly codexBin?: string | undefined
   readonly herdrBin?: string | undefined
 }
 
 export function makeHostDeliveryPort(options: HostDeliveryOptions): DeliveryPort {
-  const codex = makeCodexAppDeliveryPort({
-    runner: options.runner,
-    codexBin: options.codexBin,
-  })
-  const antigravity = makeAntigravityAppDeliveryPort()
+  const codex = makeCodexAppDeliveryPort(options.codex)
+  const antigravity = makeAntigravityAppDeliveryPort(options.antigravityBridge)
   const agy = makeAgyCliDeliveryPort({
-    runner: options.runner,
+    runner: options.codex.runner,
     herdrEnabled: options.herdrEnabled,
     herdrBin: options.herdrBin,
   })
@@ -40,6 +42,31 @@ export function makeHostDeliveryPort(options: HostDeliveryOptions): DeliveryPort
             reason: `Pi session ${binding.sessionFile} is offline (online Pi consumes wakes via SSE).`,
           })
       }
+    },
+  }
+}
+
+export function makeAppProvisionPort(options: AppHostsOptions): AppProvisionPort {
+  const codex = makeCodexAppProvisioner(options.codex)
+  const antigravity = makeAntigravityAppProvisioner(options.antigravityBridge)
+
+  return {
+    prepare: (input: AppProvisionInput) => {
+      if (input.preset.host === 'CodexApp')
+        return codex.prepare(input)
+      if (input.preset.host === 'AntigravityApp')
+        return antigravity.prepare(input)
+      return Effect.fail(Fault.make({
+        code: 'INVALID_STATE',
+        message: `Host ${input.preset.host} is not an App/GUI host.`,
+      }))
+    },
+    abort: (binding: HostBinding) => {
+      if (binding._tag === 'CodexApp')
+        return codex.abort(binding)
+      if (binding._tag === 'AntigravityApp')
+        return antigravity.abort(binding)
+      return Effect.void
     },
   }
 }
